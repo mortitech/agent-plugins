@@ -70,6 +70,39 @@ test('Claude CLI runs (claude -p or --print) are found as Codex runs are, with t
     expect(await findRuns(command, 'D:/repo', read)).toEqual([])
 })
 
+test("a run is the program a pipeline stage starts, read from its words: quoted text and heredocs are data", async () => {
+  const run = (command: string, read = async (_: string) => undefined as string | undefined) => findRuns(command, 'D:/repo', read)
+  const one = (family: 'codex' | 'claude', model?: string, effort?: string, output?: string) => [{ family, model, effort, output }]
+  expect(await run('codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix it"')).toEqual(one('codex', 'gpt-6.2-sol', 'high'))
+  expect(await run('cd D:/repo && codex -m gpt-6-luna exec resume --last')).toEqual(one('codex', 'gpt-6-luna'))
+  expect(await run(`codex exec -c 'model="gpt-6.2-astra"' "review"`)).toEqual(one('codex', 'gpt-6.2-astra'))
+  expect(await run('& "C:\\Tools\\codex.exe" exec --model=gpt-6.2-astra "review"')).toEqual(one('codex', 'gpt-6.2-astra'))
+  expect(await run('node "C:/plugins/codex/scripts/codex-companion.mjs" task --effort medium')).toEqual(one('codex', undefined, 'medium'))
+  // A program path with spaces, each stage of a pipeline, a run behind nohup.
+  expect(await run(`& 'C:\\Program Files\\Claude\\claude.exe' -p hello`)).toEqual(one('claude'))
+  expect((await run('codex exec "draft" | claude -p "review" > review.md')).map(f => [f.family, f.output])).toEqual([['codex', undefined], ['claude', 'D:/repo/review.md']])
+  expect(await run('nohup claude -p --model opus "go" > out.md &')).toEqual(one('claude', 'opus', undefined, 'D:/repo/out.md'))
+  // Quoted words are the prompt: the flags and the redirect are the real ones after it.
+  expect(await run('claude -p "use --model haiku --effort low > x.md" --model opus --effort high > real.md')).toEqual(one('claude', 'opus', 'high', 'D:/repo/real.md'))
+  expect(await run('claude -p "Explain codex-companion and codex exec"')).toEqual(one('claude'))
+  // Lines after a heredoc are read again.
+  expect(await run("cat > notes.md <<'EOF'\ncodex exec -m gpt-6.2-sol\nEOF\ncodex exec -m gpt-6-luna go")).toEqual(one('codex', 'gpt-6-luna'))
+  // Text that only names a run, another program's options, a heredoc's body, and -c text of a program that is no shell.
+  for (const command of [
+    'Select-String -Path "C:\\Users\\me\\.codex\\config.toml" -Pattern exec',
+    'git commit -m "codex exec notes"',
+    'claude "Explain the -p flag"',
+    'echo "example: cat brief | claude -p < brief.md"',
+    'ls ~/.claude/plugins/codex/scripts/codex-companion.mjs',
+    'claude mcp add web -- npx server -p 3000',
+    "cat > notes.md <<'EOF'\nRun codex exec -m gpt-6.2-sol for this.\nclaude -p hello\nEOF",
+    `python -c "import os; os.system('codex exec go')"`,
+  ])
+    expect(await run(command)).toEqual([])
+  // A program started as ./x is not read as shell text, whatever its bytes spell.
+  expect(await run('./tool --go', async path => (path === 'D:/repo/tool' ? 'MZ\0\0\ncodex exec -m gpt-6.2-sol go\n' : undefined))).toEqual([])
+})
+
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {
   expect(statements('a && b; c || d & e\n# note\nf > x 2>&1 &')).toEqual(['a', 'b', 'c', 'd', 'e', 'f > x 2>&1'])
   expect(statements(`x 'a; b' "c && d"`)).toEqual([`x 'a; b' "c && d"`])

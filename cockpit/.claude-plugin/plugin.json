@@ -1,7 +1,7 @@
 {
   "name": "cockpit",
-  "version": "1.0.2",
-  "description": "A glance above the prompt and a map beside it: the prompt cache draining to its expiry, every agent Claude runs (its own subagents and the Codex and Claude CLI runs it starts, also through scripts) as a live tree you open and close, with model, effort, status, time and current step, and a timeline beside it in a wide pane, the context fill and the plan's usage windows. An optional Keep warm switch renews an idle session's prompt cache before it expires.",
+  "version": "1.0.3",
+  "description": "A glance above the prompt and a map beside it: the prompt cache draining to its expiry, every agent Claude runs (its own subagents and the Codex and Claude CLI runs it starts, also through scripts) as a live tree you open and close, with model, effort, status and time, the current step of subagents and Codex runs, and a timeline beside it in a wide pane, the context fill and the plan's usage windows. An optional Keep warm switch renews an idle session's prompt cache before it expires.",
   "author": {
     "name": "Mortitech"
   },

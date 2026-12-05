@@ -75,10 +75,23 @@ let tick: Timer | undefined
 // The session's working folder, where a command's relative script paths start (session.start sets it, a reload too).
 let cwd = ''
 // The runs one tool call started: one keeps the call's id, several add :1, :2 …
-const ofCall = (id: string) => (r: Agent) => r.id === id || r.id.startsWith(`${id}:`)
-// Background calls that ran a script not on disk yet: the command writes it itself, so the next ticks read it again.
-let late: (Call & { command: string; taskId: string; outputPath?: string })[] = []
+const ofCall = (id: string) => (r: { id: string }) => r.id === id || r.id.startsWith(`${id}:`)
+// Calls that write a launcher they run: their runs go on the map together once it is written (`settle`). Kept in the
+// module, so a reload drops what still waits.
+type Pending = Call & {
+  command: string
+  // Each held launcher and what it held when the call started (undefined: not there yet).
+  before: Map<string, string | undefined>
+  taskId?: string
+  outputPath?: string
+  // The task's own end, when its notice came first.
+  ended?: { status: string; at: number; exitCode?: number }
+  nextAt: number
+}
+let late: Pending[] = []
+// A launcher still missing is looked for this long; one that stands unchanged this long is taken as it is.
 const LATE = 30_000
+const GRACE = 5_000
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
@@ -91,15 +104,49 @@ const faulted = new Set<string>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
-// The runs a command starts, and whether a script it runs was missing, which the command may be about to write.
+// The runs a command starts, leaving out the launchers it writes itself, which come back held with what they hold now.
 async function look($: EngineInterface, command: string) {
-  let missed = false
-  const read = (path: string) =>
-    $.fs.read(path, { length: SCRIPT }).catch(() => {
-      missed = true
-      return undefined
-    })
-  return { found: await findRuns(command, cwd, read).catch((): Found[] => []), missed }
+  const held = new Map<string, string | undefined>()
+  const read = async (path: string) => {
+    const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+    if (text !== undefined && !isWritten(command, path)) return text
+    held.set(path, text)
+    return undefined
+  }
+  return { found: await findRuns(command, cwd, read).catch((): Found[] => []), held }
+}
+
+// A launcher the command writes: one not there yet, or one the command names again, as a write to it does.
+const isWritten = (command: string, path: string) => {
+  const name = path.split('/').pop() ?? ''
+  return name !== '' && command.split(name).length > 2
+}
+
+// Reads a call's held launchers again. Once each is written (it appeared or changed) or has stood unchanged for GRACE,
+// or the call has ended or run past LATE, the call's runs go on the map together; until then it answers false.
+async function settle($: EngineInterface, p: Pending, now: number): Promise<boolean> {
+  const isFinal = p.taskId === undefined || p.ended !== undefined || now - p.startedAt >= LATE
+  let isWaiting = false
+  const read = async (path: string) => {
+    const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+    const was = p.before.get(path)
+    if (!isFinal && p.before.has(path) && (text === undefined || (text === was && now - p.startedAt < GRACE))) isWaiting = true
+    return text
+  }
+  const found = await findRuns(p.command, cwd, read).catch((): Found[] => [])
+  if (isWaiting) return false
+  if (found.length === 0) return true
+  // Its end is read as the cards go in: a notice may have come while the launchers were read.
+  await update($, runs, list => [
+    ...list,
+    ...cards(found, p).map(r => ({
+      ...r,
+      taskId: p.taskId,
+      outputPath: r.outputPath ?? p.outputPath,
+      ...(p.ended ? { status: p.ended.status, endedAt: p.ended.at, exitCode: p.ended.exitCode } : {}),
+    })),
+  ])
+  return true
 }
 
 // One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
@@ -121,6 +168,35 @@ const cards = (found: Found[], call: Call): Agent[] =>
       samples: [],
     }
   })
+
+// A shell call about to run: its runs go on the map, unless it writes a launcher it runs; those runs wait for it.
+type Start = { call: Call; command: string; held: Map<string, string | undefined> }
+async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string }): Promise<Start | undefined> {
+  const { found, held } = await look($, e.command)
+  if (found.length === 0 && held.size === 0) return undefined
+  const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
+  if (held.size === 0) await update($, runs, list => [...list, ...cards(found, call)])
+  return { call, command: e.command, held }
+}
+
+// The call has run: a background run takes its task, a foreground one ends with the call. A call that wrote its
+// launcher shows its runs now if they can be read, or from a later tick.
+async function finish($: EngineInterface, { call, command, held }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
+  const ofThis = ofCall(call.id)
+  if (result.deny !== undefined) return update($, runs, list => list.filter(r => !ofThis(r)))
+  const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
+  const now = await $.clock.now()
+  if (held.size > 0) {
+    const p: Pending = { ...call, command, before: held, taskId: out?.backgroundTaskId, outputPath: out?.backgroundOutputPath, nextAt: now + TICK }
+    if (!(await settle($, p, now))) late.push(p)
+    if (p.taskId !== undefined) return
+  } else if (out?.backgroundTaskId) {
+    const { backgroundTaskId: taskId, backgroundOutputPath } = out
+    // A run's own output file, where the command names one, says more than the task's.
+    return update($, runs, list => list.map(r => (ofThis(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
+  }
+  await update($, runs, endRun(ofThis, result.isError ? 'failed' : 'completed', now))
+}
 
 // A running background Codex run's output file: the model and effort its header names, and its latest step. A Claude
 // CLI run writes its answer only at the end, so its file says nothing while it runs.
@@ -187,18 +263,25 @@ async function refresh($: EngineInterface, readPct?: number) {
     await update($, agents, () => next)
   }
 
-  for (const l of late.splice(0)) {
-    const { found } = await look($, l.command)
-    if (found.length > 0) await update($, runs, list => [...list, ...cards(found, l).map(r => ({ ...r, taskId: l.taskId, outputPath: r.outputPath ?? l.outputPath }))])
-    else if (now - l.startedAt < LATE) late.push(l)
+  // Calls whose launchers are awaited, each read once a tick at most (other events refresh too); one past LATE is read
+  // a last time and let go.
+  for (const p of [...late]) {
+    if (now < p.nextAt) continue
+    p.nextAt = now + TICK
+    if (await settle($, p, now).catch(() => true)) late = late.filter(x => x !== p)
   }
 
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.filter((r, i) => r !== held[i]).map(r => [r.id, r]))
-  // A run that ended meanwhile keeps its end; only a still-running one takes what its output said.
+  // A still-running card takes only what its output said; the rest (its task, its end) may have changed meanwhile.
   await update($, runs, list => {
-    const kept = list.map(r => (r.endedAt === undefined ? (seen.get(r.id) ?? r) : r)).filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
+    const kept = list
+      .map(r => {
+        const w = seen.get(r.id)
+        return r.endedAt === undefined && w ? { ...r, model: w.model, effort: w.effort, activity: w.activity, outputSize: w.outputSize } : r
+      })
+      .filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
     return seen.size === 0 && kept.length === list.length ? list : kept
   })
 
@@ -243,8 +326,13 @@ async function setKeepWarm($: EngineInterface, isOn: boolean) {
   if (isOn) await update($, warm, ({ stopped: _, ...w }) => w)
 }
 
-const endRun = (match: (r: Agent) => boolean, status: string, endedAt: number, exitCode?: number) => (list: Agent[]) =>
-  list.map(r => (match(r) && r.endedAt === undefined ? { ...r, status, endedAt, exitCode: exitCode ?? r.exitCode } : r))
+// A run's end. The end a turn's close guesses, for a task it no longer lists, gives way to the task's own notice.
+const endRun = (match: (r: Agent) => boolean, status: string, endedAt: number, exitCode?: number, isGuess = false) => (list: Agent[]) =>
+  list.map(r => {
+    if (!match(r) || (r.endedAt !== undefined && (r.guessed !== true || isGuess))) return r
+    const { guessed: _, ...rest } = r
+    return { ...rest, status, endedAt: r.endedAt ?? endedAt, exitCode: exitCode ?? r.exitCode, ...(isGuess ? { guessed: true as const } : {}) }
+  })
 
 // The main session's effort, from the hooks that carry it (a subagent's hooks name their agent_id).
 const noteEffort = async ($: EngineInterface, e: { agent_id?: string; effort?: { level: string } }) => {
@@ -292,36 +380,13 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   // The Codex and Claude CLI runs a shell call starts, directly or through scripts it runs: on the map from the call
-  // until it ends, or until its background task does. A call that starts several has one card per run.
-  on('tool.call', async ($, e, next) => {
+  // until it ends, or until its background task does. A call that starts several has one card per run. Heard once
+  // the call is allowed, and for the shells alone: a hook on every tool would change how the others run.
+  on('tool.run', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
-    const before = await look($, e.command)
-    if (before.found.length === 0 && !before.missed) return next(e)
-    const id = e.tool_use_id
-    const call: Call = { id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
-    if (before.found.length > 0) await update($, runs, list => [...list, ...cards(before.found, call)])
+    const start = await begin($, e).catch(() => undefined)
     const result = await next(e)
-    const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
-    if (result.deny !== undefined) {
-      await update($, runs, list => list.filter(r => !ofCall(id)(r)))
-      return result
-    }
-    if (before.found.length === 0) {
-      // A script the command writes itself is on disk once the command runs: read it again now, and for a background
-      // call on the next ticks too (its shell may not have written it yet).
-      const { found } = await look($, e.command)
-      if (found.length === 0) {
-        if (out?.backgroundTaskId) late.push({ ...call, command: e.command, taskId: out.backgroundTaskId, outputPath: out.backgroundOutputPath })
-        return result
-      }
-      await update($, runs, list => [...list, ...cards(found, call)])
-    }
-    const now = await $.clock.now()
-    if (out?.backgroundTaskId) {
-      const { backgroundTaskId: taskId, backgroundOutputPath } = out
-      // A run's own output file, where the command names one, says more than the task's.
-      await update($, runs, list => list.map(r => (ofCall(id)(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
-    } else await update($, runs, endRun(ofCall(id), result.isError ? 'failed' : 'completed', now))
+    if (start) await finish($, start, result).catch(() => undefined)
     return result
   }).catch(($, e, next) => next(e))
 
@@ -330,10 +395,11 @@ export const register: Register = on => {
     if (e.origin.kind === 'task-notification') {
       const n = notice(e.text)
       if (n.taskId !== undefined || n.toolUseId !== undefined) {
-        // A call whose script was still being read again has ended: there is no run left to show.
-        late = late.filter(l => l.taskId !== n.taskId && l.id !== n.toolUseId)
         const now = await $.clock.now()
-        await update($, runs, endRun(r => (n.taskId !== undefined && r.taskId === n.taskId) || (n.toolUseId !== undefined && ofCall(n.toolUseId)(r)), n.status, now, n.exitCode))
+        const isIt = (r: { id: string; taskId?: string }) => (n.taskId !== undefined && r.taskId === n.taskId) || (n.toolUseId !== undefined && ofCall(n.toolUseId)(r))
+        // A call whose launcher is still awaited keeps the end for the runs it shows once that is read.
+        for (const p of late) if (isIt(p)) p.ended = { status: n.status, at: now, exitCode: n.exitCode }
+        await update($, runs, endRun(isIt, n.status, now, n.exitCode))
       }
     }
     return next(e)
@@ -349,7 +415,7 @@ export const register: Register = on => {
     await noteEffort($, e)
     const now = await $.clock.now()
     const inFlight = new Set((e.background_tasks ?? []).map(t => t.id))
-    await update($, runs, endRun(r => r.taskId !== undefined && !inFlight.has(r.taskId), 'completed', now))
+    await update($, runs, endRun(r => r.taskId !== undefined && !inFlight.has(r.taskId), 'completed', now, undefined, true))
     const held = (e.session_crons ?? []).map(({ id, schedule, recurring, prompt }) => ({ id, schedule, recurring, prompt }))
     await update($, wakes, () => held)
     return next(e)

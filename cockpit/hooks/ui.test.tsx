@@ -79,7 +79,7 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('classic.Stop', () => ({}))
-  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1', backgroundOutputPath: 'C:/t/b1.output' } }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1', backgroundOutputPath: 'C:/t/b1.output' } }))
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   // The command names no model: the run's own header does.
@@ -363,7 +363,7 @@ test('a Claude CLI run started from a shell is on the map until its background t
   on('fs.read', () => ({ value: OUTPUT }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b2', backgroundOutputPath: 'C:/t/b2.output' } }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b2', backgroundOutputPath: 'C:/t/b2.output' } }))
 
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
   const command = 'claude -p --model claude-opus-5-5 --effort high "Review the diff" > review.md'
@@ -408,7 +408,7 @@ test('a run whose launcher the command writes itself is on the map once the comm
   // The session's way: write the launcher and run it in one PowerShell call.
   const writeAndRun = (path: string) => `$t = "#!/bin/bash\`n..."; [IO.File]::WriteAllText('${path}', $t); & 'C:\\Program Files\\Git\\bin\\bash.exe' ${path}`
   let foreground: [string, string] | undefined
-  on('tool.call', () => {
+  on('tool.run', () => {
     if (foreground === undefined) return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b3', backgroundOutputPath: 'C:/t/b3.output' } }
     written.set(...foreground)
     return { result: { stdout: '', stderr: '', interrupted: false } }
@@ -446,4 +446,118 @@ test('a run whose launcher the command writes itself is on the map once the comm
   expect(tries > 2).toBe(true)
   for (let i = 0; i < 6; i++) await clock.advance(5_000)
   expect(reads.filter(p => p === 'D:/s/never.sh').length).toBe(tries)
+})
+
+test('a rewritten launcher shows its new run, runs of one call come together, and a task notice has the last word on its end', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('classic.Stop', () => ({}))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: now, isLink: false, version: 1 } }))
+  const files = new Map<string, string>()
+  on('fs.read', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    const text = files.get(path)
+    return text === undefined ? { deny: `no such file: ${path}` } : { value: text }
+  })
+  const codex = (model: string, effort: string, name: string) => `cd /d/s\ncodex exec -m ${model} -c model_reasoning_effort=${effort} - < brief.md > ${name}-run.log 2>&1\n`
+  const writeAndRun = (path: string) => `$t = "..."; [IO.File]::WriteAllText('${path}', $t); & 'C:\\Program Files\\Git\\bin\\bash.exe' ${path}`
+  // What the command does as it runs, and the task it answers with (none: it ran in the foreground).
+  let runs: { task?: string; write?: [string, string] } = {}
+  on('tool.run', () => {
+    if (runs.write) files.set(...runs.write)
+    const task = runs.task ? { backgroundTaskId: runs.task, backgroundOutputPath: `C:/t/${runs.task}.output` } : {}
+    return { result: { stdout: '', stderr: '', interrupted: false, ...task } }
+  })
+  const notify = (task: string, status: string, exit: number) =>
+    $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n<status>${status}</status>\n<summary>Background command (exit code ${exit})</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+  const line = async (text: RegExp) => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = (await pane.find({ type: 'Text', text }))?.text?.trimEnd()
+    await pane.unmount()
+    return found
+  }
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // A launcher already on disk that the command writes anew: the run is the new one, not the old file's.
+  files.set('D:/s/re.sh', codex('gpt-6-luna', 'low', 'old'))
+  runs = { task: 'b4' }
+  await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/re.sh'), description: 'Relaunch Sol', run_in_background: true })
+  expect(await line(/Relaunch Sol/)).toBe(undefined)
+  files.set('D:/s/re.sh', codex('gpt-6.2-sol', 'high', 'new'))
+  await clock.advance(5_000)
+  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6.2-sol high · running · <1m · Relaunch Sol')
+
+  // One call that runs Codex itself and a launcher it writes: both runs, once the call is over.
+  runs = { write: ['D:/s/sib.sh', 'cd /d/s\nclaude -p --model claude-opus-5-5 --effort high "review" > review.md\n'] }
+  await $.tool.call({ tool: 'PowerShell', command: `codex exec -m gpt-6-luna "probe" > probe.log; ${writeAndRun('D:/s/sib.sh')}`, description: 'Probe and review' })
+  expect(await line(/^Codex · gpt-6-luna/)).toMatch(/^Codex · gpt-6-luna · done <1m ago/)
+  expect(await line(/^Claude CLI/)).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago/)
+
+  // A task that ends before its launcher was read: its run shows with the end its notice gave.
+  runs = { task: 'b6' }
+  await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/quick.sh'), description: 'Quick fail', run_in_background: true })
+  await notify('b6', 'failed', 1)
+  files.set('D:/s/quick.sh', codex('gpt-6.2-sol', 'medium', 'quick'))
+  await clock.advance(5_000)
+  expect(await line(/Quick fail/)).toMatch(/^Codex · gpt-6\.2-sol medium · failed <1m ago .*Quick fail · exit 1$/)
+
+  // A turn's close guesses a run done when its task is no longer listed; the task's own notice then says it failed.
+  runs = { task: 'b7' }
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-astra "review" > guess.log', description: 'Guessed end', run_in_background: true })
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [], session_crons: [] })
+  expect(await line(/Guessed end/)).toMatch(/· done <1m ago .*Guessed end$/)
+  await notify('b7', 'failed', 2)
+  expect(await line(/Guessed end/)).toMatch(/· failed <1m ago .*Guessed end · exit 2$/)
+})
+
+test("a tick that reads a run's output while its call returns keeps the task the call gave it", async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('fs.read', () => ({ value: OUTPUT }))
+  // The tick's read of the output, and the call's return, each held until the test lets them go.
+  let releaseStat = () => {}
+  const statGate = new Promise<void>(r => (releaseStat = r))
+  let isHeld = false
+  on('fs.stat', async () => {
+    if (isHeld) await statGate
+    return { value: { kind: 'file', size: OUTPUT.length, mtimeMs: now, isLink: false, version: 1 } }
+  })
+  let releaseRun = () => {}
+  const runGate = new Promise<void>(r => (releaseRun = r))
+  on('tool.run', async () => {
+    await runGate
+    return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b8', backgroundOutputPath: 'C:/t/b8.output' } }
+  })
+  // The test runner has timers; the mod's types leave them out.
+  const settle = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  const call = $.tool.call({ tool: 'Bash', command: 'codex exec "fix" > fix.log', description: 'Race', run_in_background: true })
+  await settle()
+  isHeld = true
+  const tick = clock.advance(5_000)
+  await settle()
+  releaseRun()
+  await call
+  releaseStat()
+  await tick
+  // The tick runs on after the clock moves: let it write what it read.
+  await settle()
+  // The notice names the task alone: the card must still hold it.
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>b8</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /Race/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6\.2-sol high · done <1m ago .*Race · exit 0$/)
+  await pane.unmount()
 })

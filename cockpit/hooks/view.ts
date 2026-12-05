@@ -156,25 +156,6 @@ export function modelName(id?: string): string {
 // A model with its effort: Opus 5.5 · xhigh.
 export const modelWithEffort = (model?: string, effort?: string | null) => [modelName(model), effort].filter(Boolean).join(' · ')
 
-// A Codex run in a shell command: `codex … exec` (resume too) at the start of a command, or the Codex plugin's companion.
-const CODEX = /(?:^|[|;&\n(]\s*)(?:(?:npx|bunx)\s+)?(?:["']?[^\s"'|;&]*[\\/])?codex(?:\.exe|\.cmd)?["']?\s[^|;&\n]*\bexec\b|codex-companion/
-export function codexRun(command: string): { model?: string; effort?: string } | null {
-  if (!CODEX.test(command)) return null
-  // A value may sit in nested quotes, as a script writes a TOML string: model_reasoning_effort="\"high\"".
-  const model = /(?:^|\s)(?:-m|--model)(?:\s+|=)["']?([\w.:[\]-]+)/.exec(command) ?? /\bmodel\s*=\s*[\\"']*([\w.-]+)/.exec(command)
-  const effort = /model_reasoning_effort\s*=\s*[\\"']*(\w+)/.exec(command) ?? /--effort(?:\s+|=)["']?(\w+)/.exec(command)
-  return { model: model?.[1], effort: effort?.[1] }
-}
-
-// A Claude CLI run in a shell command: `claude` with -p or --print, which answers once and exits.
-const CLAUDE = /(?:^|[|;&\n(]\s*)(?:(?:npx|bunx)\s+)?(?:["']?[^\s"'|;&]*[\\/])?claude(?:\.exe|\.cmd)?["']?\s(?:[^|;&\n]*\s)?(?:-p|--print)(?=\s|$)/
-export function claudeRun(command: string): { model?: string; effort?: string } | null {
-  if (!CLAUDE.test(command)) return null
-  const model = /(?:^|\s)--model(?:\s+|=)["']?([\w.:[\]-]+)/.exec(command)
-  const effort = /(?:^|\s)--effort(?:\s+|=)["']?(\w+)/.exec(command)
-  return { model: model?.[1], effort: effort?.[1] }
-}
-
 // The model and effort a Codex run reports in the header it writes first.
 export function codexHeader(head: string): { model?: string; effort?: string } {
   return { model: /^model:\s*(\S+)/m.exec(head)?.[1], effort: /^reasoning effort:\s*(\w+)/m.exec(head)?.[1] }

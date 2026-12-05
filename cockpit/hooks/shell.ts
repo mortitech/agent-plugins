@@ -1,5 +1,3 @@
-import { claudeRun, codexRun } from './view'
-
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
 export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string }
 type Read = (path: string) => Promise<string | undefined>
@@ -10,31 +8,71 @@ type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: n
 const DEPTH = 4
 const READS = 12
 
-// Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes; comment lines dropped.
-export function statements(text: string): string[] {
-  const out: string[] = []
-  let cur = ''
+// The text with what is inside quotes blanked out, so separators, pipes and redirects are found only outside quotes.
+export function bare(s: string): string {
+  let out = ''
   let q: string | null = null
-  const src = text.replace(/^\s*#.*$/gm, '')
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i] ?? ''
-    if (q !== null) {
-      cur += c
-      if (c === q && !(q === '"' && src[i - 1] === '\\')) q = null
-      continue
-    }
-    if (c === '"' || c === "'") q = c
-    const isAmp = c === '&' && src[i - 1] !== '>' && src[i + 1] !== '>'
-    if (c === '\n' || c === ';' || isAmp || (c === '|' && src[i + 1] === '|')) {
-      if (src[i + 1] === c && c !== '\n') i++
-      out.push(cur)
-      cur = ''
-      continue
-    }
-    cur += c
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] ?? ''
+    if (q === null) {
+      if (c === '"' || c === "'") q = c
+      out += c
+    } else if (c === q && !(q === '"' && s[i - 1] === '\\')) {
+      q = null
+      out += c
+    } else out += '_'
   }
-  out.push(cur)
+  return out
+}
+
+// Shell text without its comment lines and heredoc bodies: a heredoc is data fed to a program, not commands.
+function code(text: string): string {
+  const lines = text.split(/\r?\n/)
+  const kept: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? ''
+    if (/^\s*#/.test(line)) continue
+    kept.push(line)
+    const at = bare(line).search(/(?<!<)<<(?!<)/)
+    const tag = at === -1 ? undefined : /^<<-?\s*(['"]?)(\w+)\1/.exec(line.slice(at))?.[2]
+    if (tag === undefined) continue
+    while (i + 1 < lines.length && (lines[i + 1] ?? '').trim() !== tag) i++
+    i++
+  }
+  return kept.join('\n')
+}
+
+// Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
+export function statements(text: string): string[] {
+  const src = code(text)
+  const m = bare(src)
+  const out: string[] = []
+  let from = 0
+  for (let i = 0; i < m.length; i++) {
+    const c = m[i]
+    const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>'
+    if (c === '\n' || c === ';' || isAmp || (c === '|' && m[i + 1] === '|')) {
+      out.push(src.slice(from, i))
+      if (m[i + 1] === c && c !== '\n') i++
+      from = i + 1
+    }
+  }
+  out.push(src.slice(from))
   return out.map(s => s.trim()).filter(Boolean)
+}
+
+// A statement's pipeline stages: each runs a program of its own.
+const stages = (s: string) => {
+  const m = bare(s)
+  const out: string[] = []
+  let from = 0
+  for (let i = 0; i < m.length; i++) {
+    if (m[i] !== '|') continue
+    out.push(s.slice(from, i))
+    from = i + 1
+  }
+  out.push(s.slice(from))
+  return out.map(x => x.trim()).filter(Boolean)
 }
 
 // A statement's words with quotes taken off (an escaped quote inside double quotes kept).
@@ -71,8 +109,8 @@ export function words(s: string): string[] {
 export function expand(s: string, vars: Record<string, string>, args: string[]): string {
   return s
     .replace(/"\$[@*]"|\$[@*]/g, () => args.map(a => (/\s/.test(a) ? `"${a}"` : a)).join(' '))
-    .replace(/\$\{(\w+)(?::?[-?=+]([^}]*))?\}|\$(\w+)/g, (_, braced?: string, fallback?: string, bare?: string) => {
-      const k = braced ?? bare ?? ''
+    .replace(/\$\{(\w+)(?::?[-?=+]([^}]*))?\}|\$(\w+)/g, (_, braced?: string, fallback?: string, plainName?: string) => {
+      const k = braced ?? plainName ?? ''
       const v = /^\d+$/.test(k) ? args[Number(k) - 1] : vars[k]
       return v ?? fallback ?? ''
     })
@@ -88,15 +126,65 @@ export function resolve(path: string, cwd: string): string {
   return parts.filter((x, i) => x !== '.' && !(x === '' && i > 0)).join('/')
 }
 
-// Where a statement sends its standard output: `> file` or `1> file`, not `2>` or `>&`.
+// Where a stage sends its standard output: `> file`, `1> file` or PowerShell's `*> file`, outside quotes; not `2>` or `>&`.
 const redirect = (s: string) => {
-  const m = /(?:^|\s)1?>>?\s*("[^"]+"|'[^']+'|[^\s&|;<>]+)/.exec(s)
-  return m?.[1]?.replace(/^["']|["']$/g, '')
+  const m = /(?:^|\s)[1*]?>>?\s*("[^"]*"|'[^']*'|[^\s&|;<>]+)/.exec(bare(s))
+  if (m?.[1] === undefined) return undefined
+  const at = m.index + m[0].length - m[1].length
+  return s.slice(at, at + m[1].length).replace(/^["']|["']$/g, '')
 }
 const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$/, '')
 const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || w.startsWith('./'))
 const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
+const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
+
+// A program's name from the word that starts it: C:\Program Files\x\claude.exe and @openai/codex alike.
+const program = (w = '') => (w.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd)$/, '')
+// An option's value, `--model x` or `--model=x`, when it is a plain name.
+const option = (args: string[], ...names: string[]) => {
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k] ?? ''
+    for (const n of names) {
+      if (a === n) return plain(args[k + 1])
+      if (a.startsWith(`${n}=`)) return plain(a.slice(n.length + 1))
+    }
+  }
+}
+// A Codex setting given as `-c key=value`, its value perhaps in TOML quotes: model_reasoning_effort="high".
+const setting = (args: string[], key: string) => {
+  for (let k = 0; k < args.length; k++) {
+    const v = args[k + 1]
+    if ((args[k] === '-c' || args[k] === '--config') && v?.startsWith(`${key}=`)) return plain(v.slice(key.length + 1))
+  }
+}
+const plain = (v?: string) => {
+  const s = v?.replace(/^["'\\]+|["'\\]+$/g, '')
+  return s !== undefined && /^[\w.:[\]-]+$/.test(s) ? s : undefined
+}
+
+// The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
+// program in the first place counts, and only its own options, before a `--`; quoted text is a word like any other.
+export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
+  let i = 0
+  while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
+  const name = program(w[i])
+  const end = w.indexOf('--', i)
+  const args = w.slice(i + 1, end === -1 ? undefined : end)
+  if (name === 'codex' && args.includes('exec')) return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort') }
+  if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
+  if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) return { family: 'claude', model: option(args, '--model'), effort: option(args, '--effort') }
+  return null
+}
+
+// The shell text a shell runs with -c (PowerShell's -Command), to be read as shell text of its own.
+const shellText = (w: string[]) => {
+  let i = 0
+  while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
+  if (!SHELL.test(w[i] ?? '')) return undefined
+  const k = w.findIndex((x, j) => j > i && /^-(?:l?c|command)$/i.test(x))
+  return k === -1 ? undefined : w[k + 1]
+}
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read): Promise<Found[]> {
@@ -106,59 +194,57 @@ export async function findRuns(command: string, cwd: string, read: Read): Promis
 async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
   const found: Found[] = []
   for (const raw of statements(text)) {
-    // A shell's -c or -Command text is shell text of its own, read before this level's variables touch it.
-    const inner = /(?:^|\s)-(?:c|lc|Command)\s+(['"])([\s\S]*)\1/.exec(raw)?.[2]
+    // A shell's -c text is read before this level's variables touch it.
+    const inner = shellText(words(raw))
     if (inner !== undefined) {
-      const got = await walk(inner, ctx, read)
-      if (got.length > 0) {
+      found.push(...(await walk(inner, ctx, read)))
+      continue
+    }
+    for (const stage of stages(expand(raw, ctx.vars, ctx.args))) {
+      const w = words(stage)
+      const run = runOf(w)
+      if (run) {
+        found.push({ ...run, output: out(stage, ctx.cwd) })
+        continue
+      }
+      const env: Record<string, string> = {}
+      while (w[0] !== undefined && /^\w+=/.test(w[0])) {
+        const [k = '', ...v] = (w.shift() ?? '').split('=')
+        env[k] = v.join('=')
+      }
+      if (w.length === 0) {
+        Object.assign(ctx.vars, env)
+        continue
+      }
+      if (w[0] === 'cd' || w[0] === 'pushd' || w[0] === 'Set-Location') {
+        if (w[1] !== undefined) ctx.cwd = resolve(w[1], ctx.cwd)
+        continue
+      }
+      while (w[0] !== undefined && (LEAD.has(w[0]) || SHELL.test(w[0]) || (w[0].startsWith('-') && !isScript(w[0])))) w.shift()
+      const script = w[0]
+      if (!isScript(script) || ctx.depth >= DEPTH || ctx.reads.left <= 0) continue
+      ctx.reads.left -= 1
+      const body = await read(resolve(script ?? '', ctx.cwd))
+      // A program started as ./x is no shell text.
+      if (body === undefined || body.includes('\0')) continue
+      const end = w.findIndex((x, i) => i > 0 && /^(?:\d?>|&>|<)/.test(x))
+      const args = w.slice(1, end === -1 ? undefined : end)
+      const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads }, read)
+      if (got.length !== 1) {
         found.push(...got)
         continue
       }
+      // One run behind this line: its name and output, where the inner level did not say.
+      const [one] = got as [Found]
+      const output = out(stage, ctx.cwd)
+      const named = args[0] !== undefined && !/[\\/]|^-/.test(args[0]) ? args[0] : undefined
+      found.push({ ...one, name: one.name ?? stem(output) ?? named, output: one.output ?? output })
     }
-    const line = expand(raw, ctx.vars, ctx.args)
-    const codex = codexRun(line)
-    const claude = codex ? null : claudeRun(line)
-    if (codex || claude) {
-      found.push({ family: codex ? 'codex' : 'claude', ...(codex ?? claude), output: out(line, ctx.cwd) })
-      continue
-    }
-    const w = words(line)
-    const env: Record<string, string> = {}
-    while (w[0] !== undefined && /^\w+=/.test(w[0])) {
-      const [k = '', ...v] = (w.shift() ?? '').split('=')
-      env[k] = v.join('=')
-    }
-    if (w.length === 0) {
-      Object.assign(ctx.vars, env)
-      continue
-    }
-    if (w[0] === 'cd' || w[0] === 'pushd' || w[0] === 'Set-Location') {
-      if (w[1] !== undefined) ctx.cwd = resolve(w[1], ctx.cwd)
-      continue
-    }
-    while (w[0] !== undefined && (LEAD.has(w[0]) || SHELL.test(w[0]) || (w[0].startsWith('-') && !isScript(w[0])))) w.shift()
-    const script = w[0]
-    if (!isScript(script) || ctx.depth >= DEPTH || ctx.reads.left <= 0) continue
-    ctx.reads.left -= 1
-    const body = await read(resolve(script ?? '', ctx.cwd))
-    if (body === undefined) continue
-    const end = w.findIndex((x, i) => i > 0 && /^(?:\d?>|&>|<)/.test(x))
-    const args = w.slice(1, end === -1 ? undefined : end)
-    const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads }, read)
-    if (got.length !== 1) {
-      found.push(...got)
-      continue
-    }
-    // One run behind this line: its name and output, where the inner level did not say.
-    const [one] = got as [Found]
-    const output = out(line, ctx.cwd)
-    const named = args[0] !== undefined && !/[\\/]|^-/.test(args[0]) ? args[0] : undefined
-    found.push({ ...one, name: one.name ?? stem(output) ?? named, output: one.output ?? output })
   }
   return found
 }
 
-const out = (line: string, cwd: string) => {
-  const r = redirect(line)
+const out = (stage: string, cwd: string) => {
+  const r = redirect(stage)
   return r === undefined || r === '/dev/null' || /^\$null$/i.test(r) ? undefined : resolve(r, cwd)
 }

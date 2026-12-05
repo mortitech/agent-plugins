@@ -7,7 +7,6 @@ import {
   cacheView,
   codexActivity,
   codexHeader,
-  codexRun,
   contextRow,
   glyphs,
   groups,
@@ -114,15 +113,6 @@ test('the toast is due once, within 5 minutes of a 1-hour expiry, never for 5 mi
   expect(toastDue(warm, NOW + 38 * MIN)).toBe(true)
   expect(toastDue(warm, NOW + 38 * MIN, warm.expiresAt)).toBe(false)
   expect(toastDue({ ...warm, ttl: '5m', expiresAt: NOW + 3 * MIN }, NOW)).toBe(false)
-})
-
-test('Codex runs are found at the start of a command, with model and effort', async () => {
-  expect(codexRun('codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix it"')).toEqual({ model: 'gpt-6.2-sol', effort: 'high' })
-  expect(codexRun('cd D:/repo && codex -m gpt-6-luna exec resume --last')).toEqual({ model: 'gpt-6-luna', effort: undefined })
-  expect(codexRun('& "C:\\Tools\\codex.exe" exec --model=gpt-6.2-astra "review"')?.model).toBe('gpt-6.2-astra')
-  expect(codexRun('node "C:/plugins/codex/scripts/codex-companion.mjs" task --effort medium')?.effort).toBe('medium')
-  expect(codexRun('Select-String -Path "C:\\Users\\me\\.codex\\config.toml" -Pattern exec')).toBe(null)
-  expect(codexRun('git commit -m "codex exec notes"')).toBe(null)
 })
 
 test("a Codex run's output names its model and effort and its latest step", async () => {

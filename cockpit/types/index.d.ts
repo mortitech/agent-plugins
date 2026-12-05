@@ -46,6 +46,8 @@ export type Agent = {
   outputSize?: number
   activity?: string
   exitCode?: number
+  // Its end was guessed at a turn's close, which no longer listed its task; the task's own notice replaces it.
+  guessed?: true
 }
 
 // A scheduled wake of this session: a cron task or a one-shot wakeup.

@@ -29,7 +29,7 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 - **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts.
 - **Plan:** each usage window of your plan, and when it resets.
 - **Wakes:** the times Claude has scheduled itself to check back.
-- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex and Claude CLI runs it starts, also through scripts. Each shows its model, effort, status, running time and current step. In a wide pane, a timeline sits beside the tree.
+- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex and Claude CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents and Codex runs also show their current step. In a wide pane, a timeline sits beside the tree.
 - **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again.
 
 It draws at the pane's width on the desktop, with smooth live bars. In the terminal, VS Code and the phone apps, the same figures are drawn in text.
@@ -80,9 +80,9 @@ Every agent Claude runs is drawn as a tree under the session: its own subagents,
 
 <br>
 
-A shell command that runs a script is read the way the shell would run it. The cockpit opens the script, follows any scripts it calls (four levels at most), fills in their variables and arguments, and adds one card for each `codex exec` and each `claude -p` (or `claude --print`) it reaches. A batch script that starts three runs shows three cards. Each card is named after the run's output file or first argument, with the model and effort the line passes (`--model` and `--effort` for Claude). A Codex run's live step comes from the file its line writes to; a Claude CLI run writes its answer only at the end, so its card shows no step. A command that writes its launcher script and then runs it, in one call, gets its card once the script is on disk: within a few seconds for a background run, and as a finished card when a foreground call returns.
+A shell command that runs a script is read the way the shell would run it. The cockpit opens the script, follows any scripts it calls (four levels at most), fills in their variables and arguments, and adds one card for each `codex exec` and each `claude -p` (or `claude --print`) it reaches. A batch script that starts three runs shows three cards. A call that starts one run names its card after the call's description; several runs are named after each run's output file or first argument. Each card shows the model and effort the line passes (`--model` and `--effort` for Claude). A Codex run's live step comes from the file its line writes to; a Claude CLI run writes its answer only at the end, so its card shows no step. A command that writes its launcher script and then runs it, in one call, gets its cards once the new script is on disk: within a few seconds for a background run, and when a foreground call returns. All the runs of such a call appear together, and one that ended before the cockpit read it shows with its end.
 
-Some cases are not followed: `eval`, shell functions, and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show. A run the command detaches with a trailing `&` is marked done when the shell call returns, and one started through `nohup` doesn't show; run it as a background task instead.
+Some cases are not followed: `eval`, shell functions, and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show. A run the command detaches with a trailing `&`, with or without `nohup`, is marked done when the shell call returns; run it as a background task instead to follow it to its end.
 
 </details>
 
