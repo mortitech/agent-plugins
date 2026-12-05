@@ -595,6 +595,111 @@ test('a watched call follows a launcher named by a variable or started by anothe
   expect(slow[0]).toMatch(/^Codex · gpt-6\.2-sol · failed <1m ago .*Slow · exit 1$/)
 })
 
+test('a task that ends before a tick or as the half minute runs out keeps its last read and its end; a later call does not rename an earlier one; an old output read leaves a replaced card alone', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const files = new Map<string, string>()
+  // A read or stat of a path can be held until the test lets it go.
+  const gates = new Map<string, Promise<void>>()
+  const hold = (key: string) => {
+    let open = () => {}
+    gates.set(key, new Promise<void>(r => (open = r)))
+    return () => {
+      gates.delete(key)
+      open()
+    }
+  }
+  on('fs.read', async (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    await gates.get(path)
+    const text = files.get(path)
+    return text === undefined ? { deny: `no such file: ${path}` } : { value: text }
+  })
+  on('fs.stat', async (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    await gates.get(`stat:${path}`)
+    return { value: { kind: 'file', size: (files.get(path) ?? '').length, mtimeMs: now, isLink: false, version: 1 } }
+  })
+  let runs: { task?: string; write?: [string, string] } = {}
+  on('tool.run', () => {
+    if (runs.write) files.set(...runs.write)
+    const task = runs.task ? { backgroundTaskId: runs.task, backgroundOutputPath: `C:/t/${runs.task}.output` } : {}
+    return { result: { stdout: '', stderr: '', interrupted: false, ...task } }
+  })
+  const notify = (task: string, status: string, exit: number) =>
+    $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n<status>${status}</status>\n<summary>(exit code ${exit})</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+  const lines = async (text: RegExp) => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = (await pane.findAll({ type: 'Text', text })).map(t => t.text?.trimEnd())
+    await pane.unmount()
+    return found
+  }
+  const settle = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
+  const claude = (model: string, name: string) => `claude -p --model ${model} "go" > /d/s/${name}.md\n`
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // A launcher the command rewrites, beside a run of its own, in a task that ends before the first tick: its notice
+  // reads them a last time.
+  files.set('D:/s/re.sh', claude('claude-haiku-5-5', 're'))
+  runs = { task: 'a1', write: ['D:/s/re.sh', claude('claude-opus-5-5', 're')] }
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-luna "direct" > direct.log; bash /d/s/re.sh', description: 'Both', run_in_background: true })
+  await notify('a1', 'failed', 1)
+  const both = await lines(/· direct|· re/)
+  expect(both.length).toBe(2)
+  expect(both[0]).toMatch(/^Codex · gpt-6-luna · failed .*· direct · exit 1$/)
+  expect(both[1]).toMatch(/^Claude CLI · Opus 5\.5 · failed .*· re · exit 1$/)
+
+  // A read still in flight as the half minute runs out: the notice that comes meanwhile keeps its end.
+  runs = { task: 'a2' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/edge.sh', description: 'Edge', run_in_background: true })
+  for (let i = 0; i < 4; i++) await clock.advance(5_000)
+  files.set('D:/s/edge.sh', 'codex exec -m gpt-6.2-sol "go" > /d/s/edge.log\n')
+  const openEdge = hold('D:/s/edge.sh')
+  await clock.advance(5_000)
+  await settle()
+  await clock.advance(5_000)
+  await settle()
+  const edgeNotice = notify('a2', 'failed', 1)
+  await settle()
+  openEdge()
+  await edgeNotice
+  await settle()
+  const edge = await lines(/Edge/)
+  expect(edge.length).toBe(1)
+  expect(edge[0]).toMatch(/^Codex · gpt-6\.2-sol · failed .*Edge · exit 1$/)
+
+  // A launcher two calls run: what the later call writes there is its run, not the earlier call's.
+  files.set('D:/s/same.sh', claude('claude-opus-5-5', 'first'))
+  runs = { task: 'a3' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/same.sh', description: 'First', run_in_background: true })
+  runs = { task: 'a4', write: ['D:/s/same.sh', claude('claude-haiku-5-5', 'second')] }
+  await $.tool.call({ tool: 'Bash', command: 'cat next.sh > /d/s/same.sh; bash /d/s/same.sh', description: 'Second', run_in_background: true })
+  await clock.advance(5_000)
+  await settle()
+  expect(await lines(/First|Second/)).toEqual(['Claude CLI · Opus 5.5 · running · <1m · First', 'Claude CLI · Haiku 5.5 · running · <1m · Second'])
+
+  // An output read in flight while its card is replaced by another run leaves the new card alone.
+  files.set('D:/s/swap.sh', 'codex exec -m gpt-6-luna "go" > /d/s/old.log\n')
+  files.set('D:/s/old.log', OUTPUT)
+  runs = { task: 'a5' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/swap.sh', description: 'Swap', run_in_background: true })
+  const openStat = hold('stat:D:/s/old.log')
+  await clock.advance(5_000)
+  await settle()
+  files.set('D:/s/swap.sh', claude('claude-opus-5-5', 'new'))
+  await clock.advance(5_000)
+  await settle()
+  openStat()
+  await settle()
+  expect(await lines(/Swap/)).toEqual(['Claude CLI · Opus 5.5 · running · <1m · Swap'])
+})
+
 test("a tick that reads a run's output while its call returns keeps the task the call gave it", async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const now = clock.now()

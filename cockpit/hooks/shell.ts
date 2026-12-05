@@ -38,7 +38,8 @@ function code(text: string): string {
     let mask = ''
     for (let k = 0; k < line.length; k++) {
       const c = line[k] ?? ''
-      if (q === null && c === '#' && (k === 0 || /\s/.test(line[k - 1] ?? ''))) {
+      // A # that starts a word: after a space or an operator, as in `true;# note`.
+      if (q === null && c === '#' && (k === 0 || /[\s;&|()<>]/.test(line[k - 1] ?? ''))) {
         end = k
         break
       }
@@ -63,25 +64,53 @@ function code(text: string): string {
   return kept.join('\n')
 }
 
-// Shell text split into statements at newlines, `;`, `&&`, `||`, a lone `&` and a group's brackets, outside quotes.
-// A ( opens a group after a separator, a space, $ or <, as in (cmd), $(cmd) and <(cmd); in Foo('x') it is a call.
-export function statements(text: string): string[] {
-  const src = code(text)
+// Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
+export const statements = (text: string) => split(code(text))
+function split(src: string): string[] {
   const m = bare(src)
   const out: string[] = []
   let from = 0
   for (let i = 0; i < m.length; i++) {
     const c = m[i]
     const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>'
-    const isGroup = c === ')' || (c === '(' && (i === 0 || /[\s$;&|(<>]/.test(m[i - 1] ?? '')))
-    if (c === '\n' || c === ';' || isAmp || isGroup || (c === '|' && m[i + 1] === '|')) {
+    if (c === '\n' || c === ';' || isAmp || (c === '|' && m[i + 1] === '|')) {
       out.push(src.slice(from, i))
-      if (m[i + 1] === c && c !== '\n' && !isGroup) i++
+      if (m[i + 1] === c && c !== '\n') i++
       from = i + 1
     }
   }
   out.push(src.slice(from))
   return out.map(s => s.trim()).filter(Boolean)
+}
+
+// What runs in a subshell, outside quotes: a ( … ) group where a command starts, and the substitutions $( … ), <( … )
+// and >( … ). Each is lifted out and leaves a placeholder word where it stood, so `claude $(cat p) -p` keeps its -p;
+// its body is read on its own. A ( after a word, as in Foo('x') or arr=(a b), stays.
+const MARK = '\u0001'
+const MARKED = /\u0001(\d+)\u0001/g
+function lift(src: string): { text: string; bodies: string[] } {
+  const m = bare(src)
+  const bodies: string[] = []
+  let text = ''
+  for (let i = 0; i < src.length; i++) {
+    const isSub = m[i] === '(' && /[$<>]/.test(m[i - 1] ?? '')
+    const isGroup = m[i] === '(' && /(?:^|[;&|\n(]|\b(?:then|do|else))\s*$/.test(m.slice(Math.max(0, i - 80), i))
+    let k = i
+    if (isSub || isGroup)
+      for (let depth = 0; k < src.length; k++) {
+        if (m[k] === '(') depth++
+        else if (m[k] === ')' && --depth === 0) break
+      }
+    if (k === i || k >= src.length) {
+      text += src[i]
+      continue
+    }
+    bodies.push(src.slice(i + 1, k))
+    const mark = `${MARK}${bodies.length - 1}${MARK}`
+    text = isSub ? text.slice(0, -1) + mark : `${text} ${mark} `
+    i = k
+  }
+  return { text, bodies }
 }
 
 // A statement's pipeline stages: each runs a program of its own.
@@ -158,11 +187,11 @@ const redirect = (s: string) => {
 }
 // A file's name without its folder and extension: a run's name from the file it writes.
 export const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$/, '')
-// A script by its extension, or a ./name with none (a shebang launcher; a binary one is skipped once read). A word
-// with a bracket is a call's text, as in [IO.File]::ReadAllText('x.sh').
-const isScript = (w?: string) => w !== undefined && !w.includes('(') && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
-// Words before the program a statement starts: runners, and the shell's keywords that open a block or a branch.
-const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command', 'env', '{', '!', 'if', 'elif', 'then', 'else', 'do', 'while', 'until'])
+// A script by its extension, or a ./name with none (a shebang launcher; a binary one is skipped once read).
+const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
+// Words before the program a statement starts: runners and their `--`, and the shell's keywords that open a block or
+// a branch.
+const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command', 'env', '--', '{', '!', 'if', 'elif', 'then', 'else', 'do', 'while', 'until'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
 const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
 
@@ -205,7 +234,11 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
 }
 
 // A shell's options that take a value, which is no script.
-const VALUED = { pwsh: /^-(?:executionpolicy|ep|ex|windowstyle|w|workingdirectory|wd|version|configurationname|settingsfile|outputformat|of|o|inputformat)$/i, sh: /^(?:-o|-O|--rcfile|--init-file)$/ }
+const VALUED = {
+  pwsh: /^-(?:executionpolicy|ep|ex|windowstyle|w|workingdirectory|wd|version|configurationname|settingsfile|outputformat|of|o|inputformat)$/i,
+  // -o and -O take a value, also at the end of a group such as -eo.
+  sh: /^(?:-[a-zA-Z]*[oO]|--rcfile|--init-file)$/,
+}
 // A shell's own options, read up to its first operand: the shell text it runs (bash's -c, which may share a group
 // such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
 // the script are the script's arguments, not the shell's options.
@@ -236,10 +269,14 @@ export async function findRuns(command: string, cwd: string, read: Read): Promis
   return walk(command, { cwd, vars: {}, args: [], depth: 0, reads: { left: READS } }, read)
 }
 
-async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
+// Reads shell text level by level; a lifted body comes already freed of its comments and heredocs (isCode).
+async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise<Found[]> {
   const found: Found[] = []
-  for (const raw of statements(text)) {
+  const { text: outer, bodies } = lift(isCode ? text : code(text))
+  for (const raw of split(outer)) {
     for (const part of stages(raw)) {
+      // The groups and substitutions in this stage run first, each in a subshell: a cd or variable in it stays there.
+      for (const [, n] of part.matchAll(MARKED)) found.push(...(await walk(bodies[Number(n)] ?? '', { ...ctx, vars: { ...ctx.vars } }, read, true)))
       // A shell's -c text is read before this level's variables touch it.
       const inner = shellOf(words(part))
       if (inner !== undefined && 'text' in inner) {

@@ -80,9 +80,13 @@ const ofCall = (id: string) => (r: { id: string }) => r.id === id || r.id.starts
 // next half minute, and once more when a foreground call returns (`reread`). Kept in the module: a reload drops them.
 type Watch = Call & {
   command: string
-  // The scripts read so far, and the runs on the map for the call.
-  seen: Set<string>
+  // Each script the call runs and what it last held (undefined: not there yet). A script a later call runs is frozen
+  // at what it held when that call started: what the later call writes there is its own.
+  texts: Map<string, string | undefined>
+  frozen: Set<string>
+  // The runs on the map for the call.
   found: Found[]
+  isDenied?: true
   taskId?: string
   outputPath?: string
   // The task's own end, from its notice.
@@ -108,22 +112,24 @@ const faulted = new Set<string>()
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
 // Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
-// ones, which keep the call's task and its end; a script that went missing changes nothing.
+// ones, which keep the call's task and its end. A script that went missing keeps what it held.
 async function recheck($: EngineInterface, w: Watch) {
   w.isReading = true
   try {
-    let isGone = false
     const found = await findRuns(w.command, cwd, async path => {
-      const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
-      if (text === undefined) isGone ||= w.seen.has(path)
-      else w.seen.add(path)
-      return text
+      if (!w.frozen.has(path)) {
+        const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+        if (text?.includes('\0')) return text
+        if (text !== undefined || !w.texts.has(path)) w.texts.set(path, text)
+      }
+      return w.texts.get(path)
     })
-    if (isGone || JSON.stringify(found) === JSON.stringify(w.found)) return
+    if (JSON.stringify(found) === JSON.stringify(w.found)) return
     w.found = found
     const ofThis = ofCall(w.id)
     // Its task and end are read as the cards go in: the call may have returned, or its notice come, during the read.
     await update($, runs, list => {
+      if (w.isDenied) return list
       const was = list.find(r => ofThis(r) && r.endedAt !== undefined)
       const end = w.ended
         ? { status: w.ended.status, endedAt: w.ended.at, exitCode: w.ended.exitCode }
@@ -161,21 +167,24 @@ const cards = (found: Found[], call: Call): Agent[] =>
 // watched, as it may write them itself.
 type Start = { call: Call; watch?: Watch }
 async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string }): Promise<Start | undefined> {
-  const seen = new Set<string>()
-  let isScripted = false
+  const texts = new Map<string, string | undefined>()
   const found = await findRuns(e.command, cwd, async path => {
     const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
     // A program started as ./x, which findRuns skips, is not watched.
-    if (text?.includes('\0')) return text
-    isScripted = true
-    if (text !== undefined) seen.add(path)
+    if (!text?.includes('\0')) texts.set(path, text)
     return text
   }).catch((): Found[] => [])
-  if (found.length === 0 && !isScripted) return undefined
+  for (const w of watches)
+    for (const [path, text] of texts)
+      if (w.texts.has(path)) {
+        w.frozen.add(path)
+        if (text !== undefined) w.texts.set(path, text)
+      }
+  if (found.length === 0 && texts.size === 0) return undefined
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
   if (found.length > 0) await update($, runs, list => [...list, ...cards(found, call)])
-  if (!isScripted) return { call }
-  const watch: Watch = { ...call, command: e.command, seen, found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
+  if (texts.size === 0) return { call }
+  const watch: Watch = { ...call, command: e.command, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
   return { call, watch }
 }
@@ -185,7 +194,10 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
 async function finish($: EngineInterface, { call, watch }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
   const ofThis = ofCall(call.id)
   if (result.deny !== undefined) {
-    if (watch) unwatch(watch)
+    if (watch) {
+      watch.isDenied = true
+      unwatch(watch)
+    }
     return update($, runs, list => list.filter(r => !ofThis(r)))
   }
   const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
@@ -202,6 +214,9 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
   }
   await update($, runs, endRun(ofThis, result.isError ? 'failed' : 'completed', now))
 }
+
+// What makes a card the same run as when its output was read.
+const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort].join('|') : '')
 
 // A running background Codex run's output file: the model and effort its header names, and its latest step. A Claude
 // CLI run writes its answer only at the end, so its file says nothing while it runs.
@@ -268,25 +283,29 @@ async function refresh($: EngineInterface, readPct?: number) {
     await update($, agents, () => next)
   }
 
-  // Watched calls' scripts, read once a tick at most (other events refresh too) and not while a read is in flight; a
-  // call past LATE is let go unread.
+  // Watched calls' scripts, read once a tick at most (other events refresh too) and not while a read is in flight. A
+  // background call past LATE is let go unread once no read is in flight, so its notice still finds it until then; a
+  // foreground one waits for its return and its last read.
   for (const w of [...watches]) {
-    if (now - w.startedAt >= LATE) unwatch(w)
-    else if (now >= w.nextAt && !w.isReading) {
-      w.nextAt = now + TICK
-      await reread($, w)
+    if (w.isReading || now < w.nextAt) continue
+    if (now - w.startedAt >= LATE) {
+      if (w.taskId !== undefined) unwatch(w)
+      continue
     }
+    w.nextAt = now + TICK
+    await reread($, w)
   }
 
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
-  const seen = new Map(watched.filter((r, i) => r !== held[i]).map(r => [r.id, r]))
-  // A still-running card takes only what its output said; the rest (its task, its end) may have changed meanwhile.
+  const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]) }] as const])))
+  // A still-running card takes only what its output said; the rest (its task, its end) may have changed meanwhile. A
+  // card replaced during the read (another run, file, model or effort under the same id) takes nothing from it.
   await update($, runs, list => {
     const kept = list
       .map(r => {
         const w = seen.get(r.id)
-        return r.endedAt === undefined && w ? { ...r, model: w.model, effort: w.effort, activity: w.activity, outputSize: w.outputSize } : r
+        return r.endedAt === undefined && w?.from === sameRun(r) ? { ...r, model: w.read.model, effort: w.read.effort, activity: w.read.activity, outputSize: w.read.outputSize } : r
       })
       .filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
     return seen.size === 0 && kept.length === list.length ? list : kept
@@ -404,12 +423,13 @@ export const register: Register = on => {
       if (n.taskId !== undefined || n.toolUseId !== undefined) {
         const now = await $.clock.now()
         const isIt = (r: { id: string; taskId?: string }) => (n.taskId !== undefined && r.taskId === n.taskId) || (n.toolUseId !== undefined && ofCall(n.toolUseId)(r))
-        // A watched call keeps the end for runs a read still in flight puts on the map; one that shows none yet has its
-        // scripts read a last time.
+        // A watched call keeps the end for the runs a read still in flight puts on the map, and within LATE its scripts
+        // are read a last time, as they may have changed since the last tick.
         for (const w of watches.filter(isIt)) {
           w.ended = { status: n.status, at: now, exitCode: n.exitCode }
           unwatch(w)
-          if (w.found.length === 0) await reread($, w)
+          if (now - w.startedAt < LATE) await reread($, w)
+          else await w.reading
         }
         await update($, runs, endRun(isIt, n.status, now, n.exitCode))
       }

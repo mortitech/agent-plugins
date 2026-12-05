@@ -128,11 +128,21 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   expect(await run("bash ./launch.sh -c 'claude -p example'")).toEqual([{ family: 'codex', model: 'gpt-6.2-sol', effort: undefined, name: undefined, output: undefined }])
   expect(await families('bash -ex launch.sh')).toEqual(['codex'])
   expect(await families('pwsh -NoProfile -ExecutionPolicy Bypass -File run.ps1')).toEqual(['claude'])
-  // A comment, and a path a method call only names, start nothing.
+  // A comment, also right after an operator, and a path a method call only names, start nothing.
   opened.length = 0
   expect(await families('claude hello # -p')).toEqual([])
+  expect(await families('true;# note | claude -p fake')).toEqual([])
   expect(await families("[IO.File]::ReadAllText('launch.sh')")).toEqual([])
   expect(opened).toEqual([])
+  // A subshell's cd stays in it; a substitution keeps its place as a word; a quoted path may hold brackets; a runner's
+  // `--` and a shell's grouped -o value are skipped.
+  await run('(cd sub; bash inside.sh); bash outside.sh')
+  expect(opened).toEqual(['D:/repo/sub/inside.sh', 'D:/repo/outside.sh'])
+  expect(await families('claude $(cat prompt.md) -p')).toEqual(['claude'])
+  launch['D:/repo/launch (copy).sh'] = 'codex exec go\n'
+  expect(await families("bash 'launch (copy).sh'")).toEqual(['codex'])
+  expect(await families('nohup -- bash launch.sh')).toEqual(['codex'])
+  expect(await families('bash -eo pipefail launch.sh')).toEqual(['codex'])
 })
 
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {
