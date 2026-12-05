@@ -143,6 +143,13 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   expect(await families("bash 'launch (copy).sh'")).toEqual(['codex'])
   expect(await families('nohup -- bash launch.sh')).toEqual(['codex'])
   expect(await families('bash -eo pipefail launch.sh')).toEqual(['codex'])
+  // Groups after the words that start a command; a # inside a word after a substitution; a substitution as the first
+  // argument names nothing.
+  expect(await families('if (claude -p check); then echo yes; fi')).toEqual(['claude'])
+  expect(await families('time (codex exec hi)')).toEqual(['codex'])
+  expect(await families('echo $(pwd)#fragment; claude -p check')).toEqual(['claude'])
+  launch['D:/repo/f.sh'] = 'codex exec go > report.log\n'
+  expect((await run('bash f.sh $(date +%F)')).map(f => f.name)).toEqual([undefined])
 })
 
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {

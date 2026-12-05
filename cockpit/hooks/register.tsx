@@ -119,6 +119,8 @@ async function recheck($: EngineInterface, w: Watch) {
     const found = await findRuns(w.command, cwd, async path => {
       if (!w.frozen.has(path)) {
         const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+        // A later call may have frozen it while this read was in flight: what it read then is that call's.
+        if (w.frozen.has(path)) return w.texts.get(path)
         if (text?.includes('\0')) return text
         if (text !== undefined || !w.texts.has(path)) w.texts.set(path, text)
       }
@@ -176,7 +178,7 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
   }).catch((): Found[] => [])
   for (const w of watches)
     for (const [path, text] of texts)
-      if (w.texts.has(path)) {
+      if (w.texts.has(path) && !w.frozen.has(path)) {
         w.frozen.add(path)
         if (text !== undefined) w.texts.set(path, text)
       }

@@ -605,8 +605,13 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   const files = new Map<string, string>()
-  // A read or stat of a path can be held until the test lets it go.
+  // The next read or stat of a path can be held until the test lets it go.
   const gates = new Map<string, Promise<void>>()
+  const pass = async (key: string) => {
+    const gate = gates.get(key)
+    gates.delete(key)
+    await gate
+  }
   const hold = (key: string) => {
     let open = () => {}
     gates.set(key, new Promise<void>(r => (open = r)))
@@ -617,13 +622,13 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
   }
   on('fs.read', async (_, e) => {
     const path = e.path.replace(/\\/g, '/')
-    await gates.get(path)
+    await pass(path)
     const text = files.get(path)
     return text === undefined ? { deny: `no such file: ${path}` } : { value: text }
   })
   on('fs.stat', async (_, e) => {
     const path = e.path.replace(/\\/g, '/')
-    await gates.get(`stat:${path}`)
+    await pass(`stat:${path}`)
     return { value: { kind: 'file', size: (files.get(path) ?? '').length, mtimeMs: now, isLink: false, version: 1 } }
   })
   let runs: { task?: string; write?: [string, string] } = {}
@@ -683,6 +688,31 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
   await clock.advance(5_000)
   await settle()
   expect(await lines(/First|Second/)).toEqual(['Claude CLI · Opus 5.5 · running · <1m · First', 'Claude CLI · Haiku 5.5 · running · <1m · Second'])
+  // A third call that runs it as it is now leaves the first call's run as it was.
+  runs = { task: 'a6' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/same.sh', description: 'Third', run_in_background: true })
+  await clock.advance(5_000)
+  await settle()
+  expect(await lines(/First|Second|Third/)).toEqual([
+    'Claude CLI · Opus 5.5 · running · <1m · First',
+    'Claude CLI · Haiku 5.5 · running · <1m · Second',
+    'Claude CLI · Haiku 5.5 · running · <1m · Third',
+  ])
+
+  // A read in flight when a later call takes the launcher over: what it reads after that is the later call's.
+  files.set('D:/s/held.sh', claude('claude-opus-5-5', 'held'))
+  runs = { task: 'a7' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/held.sh', description: 'Held', run_in_background: true })
+  const openHeld = hold('D:/s/held.sh')
+  await clock.advance(5_000)
+  await settle()
+  runs = { task: 'a8', write: ['D:/s/held.sh', claude('claude-haiku-5-5', 'held')] }
+  await $.tool.call({ tool: 'Bash', command: 'cat next.sh > /d/s/held.sh; bash /d/s/held.sh', description: 'Takeover', run_in_background: true })
+  openHeld()
+  await settle()
+  await clock.advance(5_000)
+  await settle()
+  expect(await lines(/Held|Takeover/)).toEqual(['Claude CLI · Opus 5.5 · running · <1m · Held', 'Claude CLI · Haiku 5.5 · running · <1m · Takeover'])
 
   // An output read in flight while its card is replaced by another run leaves the new card alone.
   files.set('D:/s/swap.sh', 'codex exec -m gpt-6-luna "go" > /d/s/old.log\n')

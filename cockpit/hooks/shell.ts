@@ -38,8 +38,9 @@ function code(text: string): string {
     let mask = ''
     for (let k = 0; k < line.length; k++) {
       const c = line[k] ?? ''
-      // A # that starts a word: after a space or an operator, as in `true;# note`.
-      if (q === null && c === '#' && (k === 0 || /[\s;&|()<>]/.test(line[k - 1] ?? ''))) {
+      // A # that starts a word: after a space or an operator, as in `true;# note`. Not after ), which may close a
+      // substitution inside a word, as in $(pwd)#x.
+      if (q === null && c === '#' && (k === 0 || /[\s;&|(<>]/.test(line[k - 1] ?? ''))) {
         end = k
         break
       }
@@ -94,7 +95,8 @@ function lift(src: string): { text: string; bodies: string[] } {
   let text = ''
   for (let i = 0; i < src.length; i++) {
     const isSub = m[i] === '(' && /[$<>]/.test(m[i - 1] ?? '')
-    const isGroup = m[i] === '(' && /(?:^|[;&|\n(]|\b(?:then|do|else))\s*$/.test(m.slice(Math.max(0, i - 80), i))
+    // Where a command starts: after an operator, a reserved word that takes one, { or !.
+    const isGroup = m[i] === '(' && /(?:^|[;&|\n(]|(?:^|\s)[{!]|\b(?:if|elif|then|else|do|while|until|time))\s*$/.test(m.slice(Math.max(0, i - 80), i))
     let k = i
     if (isSub || isGroup)
       for (let depth = 0; k < src.length; k++) {
@@ -324,7 +326,8 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       // One run behind this line: its name and output, where the inner level did not say.
       const [one] = got as [Found]
       const output = out(stage, ctx.cwd)
-      const named = args[0] !== undefined && !/[\\/]|^-/.test(args[0]) ? args[0] : undefined
+      // A path, an option or a substitution's placeholder is no name.
+      const named = args[0] !== undefined && !/[\\/\u0001]|^-/.test(args[0]) ? args[0] : undefined
       found.push({ ...one, name: one.name ?? stem(output) ?? named, output: one.output ?? output })
     }
   }
