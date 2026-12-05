@@ -3,20 +3,20 @@ import { expect, test } from 'claude-code/testing'
 import { expand, findCodex, resolve, statements, words } from './shell'
 
 // The launcher chain one project uses: a batch script, two wrappers, and the one runner that calls codex.
-const S = '/d/W/Repos/.scratch'
+const S = '/d/code/shop/.runs'
 const FILES: Record<string, string> = {
-  'D:/W/Repos/.scratch/c374-fixes.sh': [
+  'D:/code/shop/.runs/batch-fixes.sh': [
     '#!/bin/bash',
     `cd ${S}`,
     `s=${S}`,
-    './run-codex-full.sh or615-fix11-sol gpt-6.2-sol high /d/W/wt/web $s/brief-or615.md > or615-fix11-sol.out 2>&1 &',
-    './run-codex.sh or594-fix22-luna gpt-6-luna medium /d/W/wt/ai $s/brief-or594.md > or594-fix22-luna.out 2>&1 &',
+    './run-codex-full.sh coupon-fix-sol gpt-6.2-sol high /d/code/shop/web $s/brief-coupon.md > coupon-fix-sol.out 2>&1 &',
+    './run-codex.sh cart-tests-luna gpt-6-luna medium /d/code/shop/api $s/brief-cart.md > cart-tests-luna.out 2>&1 &',
     'wait',
-    'for n in or615-fix11-sol or594-fix22-luna; do echo == $n; grep -E "attempt|^model:" $n.out; done',
+    'for n in coupon-fix-sol cart-tests-luna; do echo == $n; grep -E "attempt|^model:" $n.out; done',
   ].join('\n'),
-  'D:/W/Repos/.scratch/run-codex-full.sh': `#!/usr/bin/env bash\n# no sandbox\nCODEX_SANDBOX_ARGS="-s danger-full-access" exec bash ${S}/codex-run.sh "$@"\n`,
-  'D:/W/Repos/.scratch/run-codex.sh': `#!/usr/bin/env bash\nexec bash ${S}/codex-run.sh "$@"\n`,
-  'D:/W/Repos/.scratch/codex-run.sh': [
+  'D:/code/shop/.runs/run-codex-full.sh': `#!/usr/bin/env bash\n# no sandbox\nCODEX_SANDBOX_ARGS="-s danger-full-access" exec bash ${S}/codex-run.sh "$@"\n`,
+  'D:/code/shop/.runs/run-codex.sh': `#!/usr/bin/env bash\nexec bash ${S}/codex-run.sh "$@"\n`,
+  'D:/code/shop/.runs/codex-run.sh': [
     '#!/usr/bin/env bash',
     `SP="${S}"`,
     'name=$1; model=$2; effort=$3; dir=$4; brief=$5',
@@ -32,18 +32,18 @@ const FILES: Record<string, string> = {
   'D:/repo/gradlew': '#!/bin/sh\nexec java -jar gradle.jar "$@"\n',
 }
 const read = async (path: string) => FILES[path]
-const LOG = 'D:/W/Repos/.scratch'
+const LOG = 'D:/code/shop/.runs'
 
 test('Codex runs are found inside the scripts a command runs, whatever the scripts are called', async () => {
   // A batch started from PowerShell through Git Bash: two runs, each named, with the model, effort and log its runner uses.
-  const batch = `& 'C:\\Program Files\\Git\\bin\\bash.exe' -c 'cd ${S} && ./c374-fixes.sh'`
+  const batch = `& 'C:\\Program Files\\Git\\bin\\bash.exe' -c 'cd ${S} && ./batch-fixes.sh'`
   expect(await findCodex(batch, 'D:/elsewhere', read)).toEqual([
-    { model: 'gpt-6.2-sol', effort: 'high', name: 'or615-fix11-sol', output: `${LOG}/or615-fix11-sol-run.log` },
-    { model: 'gpt-6-luna', effort: 'medium', name: 'or594-fix22-luna', output: `${LOG}/or594-fix22-luna-run.log` },
+    { model: 'gpt-6.2-sol', effort: 'high', name: 'coupon-fix-sol', output: `${LOG}/coupon-fix-sol-run.log` },
+    { model: 'gpt-6-luna', effort: 'medium', name: 'cart-tests-luna', output: `${LOG}/cart-tests-luna-run.log` },
   ])
   // One wrapper call from the session's folder, its own output redirected and grepped after.
-  const one = `cd ${S} && ./run-codex.sh or594-fix23-sol gpt-6.2-sol high /d/W/wt/ai ${S}/brief.md > or594-fix23-sol.out 2>&1; grep -E "attempt|^model:" or594-fix23-sol.out`
-  expect(await findCodex(one, 'D:/elsewhere', read)).toEqual([{ model: 'gpt-6.2-sol', effort: 'high', name: 'or594-fix23-sol', output: `${LOG}/or594-fix23-sol-run.log` }])
+  const one = `cd ${S} && ./run-codex.sh gift-card-sol gpt-6.2-sol high /d/code/shop/api ${S}/brief.md > gift-card-sol.out 2>&1; grep -E "attempt|^model:" gift-card-sol.out`
+  expect(await findCodex(one, 'D:/elsewhere', read)).toEqual([{ model: 'gpt-6.2-sol', effort: 'high', name: 'gift-card-sol', output: `${LOG}/gift-card-sol-run.log` }])
   // codex itself, as before.
   expect(await findCodex('codex exec -m gpt-6.2-sol "fix it" > run.out', 'D:/repo', read)).toEqual([{ model: 'gpt-6.2-sol', effort: undefined, output: 'D:/repo/run.out' }])
   // Reading or naming a script runs nothing, and a script that never reaches codex is no run.
