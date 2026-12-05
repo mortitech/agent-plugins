@@ -384,3 +384,66 @@ test('a Claude CLI run started from a shell is on the map until its background t
   expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toBe('Claude CLI · Opus 5.5 high · done <1m ago · took 1m · Opus review · exit 0')
   await after.unmount()
 })
+
+test('a run whose launcher the command writes itself is on the map once the command has written it', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: now, isLink: false, version: 1 } }))
+  // A launcher is on disk only once the command has run the statement that writes it.
+  const written = new Map<string, string>()
+  const reads: string[] = []
+  on('fs.read', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    reads.push(path)
+    const text = written.get(path)
+    return text === undefined ? { deny: `no such file: ${path}` } : { value: text }
+  })
+  const launcher = (model: string, effort: string, name: string) => `cd /d/s\ncodex exec -m ${model} -c model_reasoning_effort=${effort} - < brief.md > ${name}-run.log 2>&1\n`
+  // The session's way: write the launcher and run it in one PowerShell call.
+  const writeAndRun = (path: string) => `$t = "#!/bin/bash\`n..."; [IO.File]::WriteAllText('${path}', $t); & 'C:\\Program Files\\Git\\bin\\bash.exe' ${path}`
+  let foreground: [string, string] | undefined
+  on('tool.call', () => {
+    if (foreground === undefined) return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b3', backgroundOutputPath: 'C:/t/b3.output' } }
+    written.set(...foreground)
+    return { result: { stdout: '', stderr: '', interrupted: false } }
+  })
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  const codexLine = async () => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const line = (await pane.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()
+    await pane.unmount()
+    return line
+  }
+
+  // In the background: not there when the call returns, its shell still starting; there on the tick after the launcher is written.
+  await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/c1.sh'), description: 'Launch Sol', run_in_background: true })
+  expect(await codexLine()).toBe(undefined)
+  written.set('D:/s/c1.sh', launcher('gpt-6.2-sol', 'high', 'fix'))
+  await clock.advance(5_000)
+  expect(await codexLine()).toBe('Codex · gpt-6.2-sol high · running · <1m · Launch Sol')
+  const ended = '<task-notification>\n<task-id>b3</task-id>\n<status>completed</status>\n<summary>Background command "Launch Sol" completed (exit code 0)</summary>\n</task-notification>'
+  await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
+  expect(await codexLine()).toMatch(/^Codex · gpt-6\.2-sol high · done <1m ago .*Launch Sol · exit 0$/)
+
+  // In the foreground: the launcher is there when the call returns, and the run is over.
+  foreground = ['D:/s/c2.sh', launcher('gpt-6-luna', 'low', 'probe')]
+  await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/c2.sh'), description: 'Probe with Luna' })
+  foreground = undefined
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /Luna/ }))?.text).toMatch(/^Codex · gpt-6-luna low · done <1m ago .*Probe with Luna/)
+  await pane.unmount()
+
+  // A launcher that never appears is read again for half a minute, then no more.
+  await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/never.sh'), description: 'Never written', run_in_background: true })
+  for (let i = 0; i < 8; i++) await clock.advance(5_000)
+  const tries = reads.filter(p => p === 'D:/s/never.sh').length
+  expect(tries > 2).toBe(true)
+  for (let i = 0; i < 6; i++) await clock.advance(5_000)
+  expect(reads.filter(p => p === 'D:/s/never.sh').length).toBe(tries)
+})

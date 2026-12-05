@@ -4,6 +4,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, sessionBody } from './rows'
 import { findRuns } from './shell'
+import type { Found } from './shell'
 import {
   agentLine,
   bar,
@@ -75,6 +76,9 @@ let tick: Timer | undefined
 let cwd = ''
 // The runs one tool call started: one keeps the call's id, several add :1, :2 …
 const ofCall = (id: string) => (r: Agent) => r.id === id || r.id.startsWith(`${id}:`)
+// Background calls that ran a script not on disk yet: the command writes it itself, so the next ticks read it again.
+let late: (Call & { command: string; taskId: string; outputPath?: string })[] = []
+const LATE = 30_000
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
@@ -86,6 +90,37 @@ let windowReadAt = 0
 const faulted = new Set<string>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
+
+// The runs a command starts, and whether a script it runs was missing, which the command may be about to write.
+async function look($: EngineInterface, command: string) {
+  let missed = false
+  const read = (path: string) =>
+    $.fs.read(path, { length: SCRIPT }).catch(() => {
+      missed = true
+      return undefined
+    })
+  return { found: await findRuns(command, cwd, read).catch((): Found[] => []), missed }
+}
+
+// One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
+type Call = { id: string; agentId?: string; description?: string; startedAt: number }
+const cards = (found: Found[], call: Call): Agent[] =>
+  found.map((f, i) => {
+    const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
+    return {
+      id: found.length === 1 ? call.id : `${call.id}:${i + 1}`,
+      parentId: call.agentId,
+      family: f.family,
+      type,
+      model: f.model,
+      effort: f.effort,
+      label: (found.length === 1 && call.description ? firstLine(call.description) : f.name) ?? `${type} run`,
+      outputPath: f.output,
+      status: 'running',
+      startedAt: call.startedAt,
+      samples: [],
+    }
+  })
 
 // A running background Codex run's output file: the model and effort its header names, and its latest step. A Claude
 // CLI run writes its answer only at the end, so its file says nothing while it runs.
@@ -150,6 +185,12 @@ async function refresh($: EngineInterface, readPct?: number) {
   if (JSON.stringify(next) !== last.agents) {
     last.agents = JSON.stringify(next)
     await update($, agents, () => next)
+  }
+
+  for (const l of late.splice(0)) {
+    const { found } = await look($, l.command)
+    if (found.length > 0) await update($, runs, list => [...list, ...cards(found, l).map(r => ({ ...r, taskId: l.taskId, outputPath: r.outputPath ?? l.outputPath }))])
+    else if (now - l.startedAt < LATE) late.push(l)
   }
 
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
@@ -254,32 +295,29 @@ export const register: Register = on => {
   // until it ends, or until its background task does. A call that starts several has one card per run.
   on('tool.call', async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
-    const found = await findRuns(e.command, cwd, path => $.fs.read(path, { length: SCRIPT }).catch(() => undefined)).catch(() => [])
-    if (found.length === 0) return next(e)
+    const before = await look($, e.command)
+    if (before.found.length === 0 && !before.missed) return next(e)
     const id = e.tool_use_id
-    const startedAt = await $.clock.now()
-    const entries: Agent[] = found.map((f, i) => {
-      const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
-      return {
-        id: found.length === 1 ? id : `${id}:${i + 1}`,
-        parentId: e.agentId,
-        family: f.family,
-        type,
-        model: f.model,
-        effort: f.effort,
-        label: (found.length === 1 && e.description ? firstLine(e.description) : f.name) ?? `${type} run`,
-        outputPath: f.output,
-        status: 'running',
-        startedAt,
-        samples: [],
-      }
-    })
-    await update($, runs, list => [...list, ...entries])
+    const call: Call = { id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
+    if (before.found.length > 0) await update($, runs, list => [...list, ...cards(before.found, call)])
     const result = await next(e)
     const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
+    if (result.deny !== undefined) {
+      await update($, runs, list => list.filter(r => !ofCall(id)(r)))
+      return result
+    }
+    if (before.found.length === 0) {
+      // A script the command writes itself is on disk once the command runs: read it again now, and for a background
+      // call on the next ticks too (its shell may not have written it yet).
+      const { found } = await look($, e.command)
+      if (found.length === 0) {
+        if (out?.backgroundTaskId) late.push({ ...call, command: e.command, taskId: out.backgroundTaskId, outputPath: out.backgroundOutputPath })
+        return result
+      }
+      await update($, runs, list => [...list, ...cards(found, call)])
+    }
     const now = await $.clock.now()
-    if (result.deny !== undefined) await update($, runs, list => list.filter(r => !ofCall(id)(r)))
-    else if (out?.backgroundTaskId) {
+    if (out?.backgroundTaskId) {
       const { backgroundTaskId: taskId, backgroundOutputPath } = out
       // A run's own output file, where the command names one, says more than the task's.
       await update($, runs, list => list.map(r => (ofCall(id)(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
@@ -292,6 +330,8 @@ export const register: Register = on => {
     if (e.origin.kind === 'task-notification') {
       const n = notice(e.text)
       if (n.taskId !== undefined || n.toolUseId !== undefined) {
+        // A call whose script was still being read again has ended: there is no run left to show.
+        late = late.filter(l => l.taskId !== n.taskId && l.id !== n.toolUseId)
         const now = await $.clock.now()
         await update($, runs, endRun(r => (n.taskId !== undefined && r.taskId === n.taskId) || (n.toolUseId !== undefined && ofCall(n.toolUseId)(r)), n.status, now, n.exitCode))
       }
