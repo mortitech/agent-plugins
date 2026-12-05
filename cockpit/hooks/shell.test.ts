@@ -107,6 +107,34 @@ test("a run is the program a pipeline stage starts, read from its words: quoted 
   expect(opened).toEqual([])
 })
 
+test('groups, branches, shells inside a pipeline and their own options are read as the shell runs them', async () => {
+  const launch: Record<string, string> = { 'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n', 'D:/repo/run.ps1': 'claude -p --model opus go\n' }
+  const opened: string[] = []
+  const run = (command: string) => findRuns(command, 'D:/repo', async path => (opened.push(path), launch[path]))
+  const families = async (command: string) => (await run(command)).map(f => f.family)
+  // Heredoc bodies end only at their exact word: a quoted word with a dash, an indented look-alike, <<- with tabs.
+  expect(await families("cat > p.md <<'END-PROMPT'\nclaude -p example\nEND-PROMPT\ncodex exec go")).toEqual(['codex'])
+  expect(await families("cat > p.md <<'EOF'\n  EOF\nclaude -p example\nEOF\ncodex exec go")).toEqual(['codex'])
+  expect(await families('cat > p.md <<-EOF\n\tclaude -p example\n\tEOF\ncodex exec go')).toEqual(['codex'])
+  // A shell's -c text in either stage of a pipeline.
+  expect(await families("cat brief | bash -c 'claude -p review'")).toEqual(['claude'])
+  expect(await families("bash -c 'codex exec draft' | claude -p review")).toEqual(['codex', 'claude'])
+  // Groups and substitutions, and the keywords that open a branch or a loop.
+  expect(await families('(codex exec draft)')).toEqual(['codex'])
+  expect(await families('out=$(claude -p "summarize")')).toEqual(['claude'])
+  expect(await families('if true; then codex exec a; else claude -p b; fi')).toEqual(['codex', 'claude'])
+  expect(await families('for f in a b; do codex exec "$f"; done')).toEqual(['codex'])
+  // A -c after the script is the script's argument; the shell's own options before it, valued ones included.
+  expect(await run("bash ./launch.sh -c 'claude -p example'")).toEqual([{ family: 'codex', model: 'gpt-6.2-sol', effort: undefined, name: undefined, output: undefined }])
+  expect(await families('bash -ex launch.sh')).toEqual(['codex'])
+  expect(await families('pwsh -NoProfile -ExecutionPolicy Bypass -File run.ps1')).toEqual(['claude'])
+  // A comment, and a path a method call only names, start nothing.
+  opened.length = 0
+  expect(await families('claude hello # -p')).toEqual([])
+  expect(await families("[IO.File]::ReadAllText('launch.sh')")).toEqual([])
+  expect(opened).toEqual([])
+})
+
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {
   expect(statements('a && b; c || d & e\n# note\nf > x 2>&1 &')).toEqual(['a', 'b', 'c', 'd', 'e', 'f > x 2>&1'])
   expect(statements(`x 'a; b' "c && d"`)).toEqual([`x 'a; b' "c && d"`])

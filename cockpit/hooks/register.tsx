@@ -3,7 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, sessionBody } from './rows'
-import { findRuns } from './shell'
+import { findRuns, stem } from './shell'
 import type { Found } from './shell'
 import {
   agentLine,
@@ -76,22 +76,25 @@ let tick: Timer | undefined
 let cwd = ''
 // The runs one tool call started: one keeps the call's id, several add :1, :2 …
 const ofCall = (id: string) => (r: { id: string }) => r.id === id || r.id.startsWith(`${id}:`)
-// Calls that write a launcher they run: their runs go on the map together once it is written (`settle`). Kept in the
-// module, so a reload drops what still waits.
-type Pending = Call & {
+// Calls that run scripts. A command may write the launcher it runs, so its scripts are read again on the ticks of the
+// next half minute, and once more when a foreground call returns (`reread`). Kept in the module: a reload drops them.
+type Watch = Call & {
   command: string
-  // Each held launcher and what it held when the call started (undefined: not there yet).
-  before: Map<string, string | undefined>
+  // The scripts read so far, and the runs on the map for the call.
+  seen: Set<string>
+  found: Found[]
   taskId?: string
   outputPath?: string
-  // The task's own end, when its notice came first.
+  // The task's own end, from its notice.
   ended?: { status: string; at: number; exitCode?: number }
   nextAt: number
+  // One read at a time: the next waits for the one in flight.
+  reading: Promise<void>
+  isReading: boolean
 }
-let late: Pending[] = []
-// A launcher still missing is looked for this long; one that stands unchanged this long is taken as it is.
+let watches: Watch[] = []
 const LATE = 30_000
-const GRACE = 5_000
+const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
@@ -104,50 +107,35 @@ const faulted = new Set<string>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
-// The runs a command starts, leaving out the launchers it writes itself, which come back held with what they hold now.
-async function look($: EngineInterface, command: string) {
-  const held = new Map<string, string | undefined>()
-  const read = async (path: string) => {
-    const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
-    if (text !== undefined && !isWritten(command, path)) return text
-    held.set(path, text)
-    return undefined
+// Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
+// ones, which keep the call's task and its end; a script that went missing changes nothing.
+async function recheck($: EngineInterface, w: Watch) {
+  w.isReading = true
+  try {
+    let isGone = false
+    const found = await findRuns(w.command, cwd, async path => {
+      const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+      if (text === undefined) isGone ||= w.seen.has(path)
+      else w.seen.add(path)
+      return text
+    })
+    if (isGone || JSON.stringify(found) === JSON.stringify(w.found)) return
+    w.found = found
+    const ofThis = ofCall(w.id)
+    // Its task and end are read as the cards go in: the call may have returned, or its notice come, during the read.
+    await update($, runs, list => {
+      const was = list.find(r => ofThis(r) && r.endedAt !== undefined)
+      const end = w.ended
+        ? { status: w.ended.status, endedAt: w.ended.at, exitCode: w.ended.exitCode }
+        : was && { status: was.status, endedAt: was.endedAt, exitCode: was.exitCode, ...(was.guessed ? { guessed: true as const } : {}) }
+      const next = cards(found, w).map(r => ({ ...r, taskId: w.taskId, outputPath: r.outputPath ?? w.outputPath, ...end }))
+      return [...list.filter(r => !ofThis(r)), ...next]
+    })
+  } finally {
+    w.isReading = false
   }
-  return { found: await findRuns(command, cwd, read).catch((): Found[] => []), held }
 }
-
-// A launcher the command writes: one not there yet, or one the command names again, as a write to it does.
-const isWritten = (command: string, path: string) => {
-  const name = path.split('/').pop() ?? ''
-  return name !== '' && command.split(name).length > 2
-}
-
-// Reads a call's held launchers again. Once each is written (it appeared or changed) or has stood unchanged for GRACE,
-// or the call has ended or run past LATE, the call's runs go on the map together; until then it answers false.
-async function settle($: EngineInterface, p: Pending, now: number): Promise<boolean> {
-  const isFinal = p.taskId === undefined || p.ended !== undefined || now - p.startedAt >= LATE
-  let isWaiting = false
-  const read = async (path: string) => {
-    const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
-    const was = p.before.get(path)
-    if (!isFinal && p.before.has(path) && (text === undefined || (text === was && now - p.startedAt < GRACE))) isWaiting = true
-    return text
-  }
-  const found = await findRuns(p.command, cwd, read).catch((): Found[] => [])
-  if (isWaiting) return false
-  if (found.length === 0) return true
-  // Its end is read as the cards go in: a notice may have come while the launchers were read.
-  await update($, runs, list => [
-    ...list,
-    ...cards(found, p).map(r => ({
-      ...r,
-      taskId: p.taskId,
-      outputPath: r.outputPath ?? p.outputPath,
-      ...(p.ended ? { status: p.ended.status, endedAt: p.ended.at, exitCode: p.ended.exitCode } : {}),
-    })),
-  ])
-  return true
-}
+const reread = ($: EngineInterface, w: Watch) => (w.reading = w.reading.then(() => recheck($, w)).catch(() => undefined))
 
 // One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
 type Call = { id: string; agentId?: string; description?: string; startedAt: number }
@@ -161,7 +149,7 @@ const cards = (found: Found[], call: Call): Agent[] =>
       type,
       model: f.model,
       effort: f.effort,
-      label: (found.length === 1 && call.description ? firstLine(call.description) : f.name) ?? `${type} run`,
+      label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
       status: 'running',
       startedAt: call.startedAt,
@@ -169,31 +157,48 @@ const cards = (found: Found[], call: Call): Agent[] =>
     }
   })
 
-// A shell call about to run: its runs go on the map, unless it writes a launcher it runs; those runs wait for it.
-type Start = { call: Call; command: string; held: Map<string, string | undefined> }
+// A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
+// watched, as it may write them itself.
+type Start = { call: Call; watch?: Watch }
 async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string }): Promise<Start | undefined> {
-  const { found, held } = await look($, e.command)
-  if (found.length === 0 && held.size === 0) return undefined
+  const seen = new Set<string>()
+  let isScripted = false
+  const found = await findRuns(e.command, cwd, async path => {
+    const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+    // A program started as ./x, which findRuns skips, is not watched.
+    if (text?.includes('\0')) return text
+    isScripted = true
+    if (text !== undefined) seen.add(path)
+    return text
+  }).catch((): Found[] => [])
+  if (found.length === 0 && !isScripted) return undefined
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
-  if (held.size === 0) await update($, runs, list => [...list, ...cards(found, call)])
-  return { call, command: e.command, held }
+  if (found.length > 0) await update($, runs, list => [...list, ...cards(found, call)])
+  if (!isScripted) return { call }
+  const watch: Watch = { ...call, command: e.command, seen, found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
+  watches.push(watch)
+  return { call, watch }
 }
 
-// The call has run: a background run takes its task, a foreground one ends with the call. A call that wrote its
-// launcher shows its runs now if they can be read, or from a later tick.
-async function finish($: EngineInterface, { call, command, held }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
+// The call has run: a background run takes its task, a foreground one ends with the call once its scripts were read a
+// last time.
+async function finish($: EngineInterface, { call, watch }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
   const ofThis = ofCall(call.id)
-  if (result.deny !== undefined) return update($, runs, list => list.filter(r => !ofThis(r)))
+  if (result.deny !== undefined) {
+    if (watch) unwatch(watch)
+    return update($, runs, list => list.filter(r => !ofThis(r)))
+  }
   const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
   const now = await $.clock.now()
-  if (held.size > 0) {
-    const p: Pending = { ...call, command, before: held, taskId: out?.backgroundTaskId, outputPath: out?.backgroundOutputPath, nextAt: now + TICK }
-    if (!(await settle($, p, now))) late.push(p)
-    if (p.taskId !== undefined) return
-  } else if (out?.backgroundTaskId) {
+  if (out?.backgroundTaskId) {
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
+    if (watch) Object.assign(watch, { taskId, outputPath: backgroundOutputPath })
     // A run's own output file, where the command names one, says more than the task's.
     return update($, runs, list => list.map(r => (ofThis(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
+  }
+  if (watch) {
+    unwatch(watch)
+    await reread($, watch)
   }
   await update($, runs, endRun(ofThis, result.isError ? 'failed' : 'completed', now))
 }
@@ -263,12 +268,14 @@ async function refresh($: EngineInterface, readPct?: number) {
     await update($, agents, () => next)
   }
 
-  // Calls whose launchers are awaited, each read once a tick at most (other events refresh too); one past LATE is read
-  // a last time and let go.
-  for (const p of [...late]) {
-    if (now < p.nextAt) continue
-    p.nextAt = now + TICK
-    if (await settle($, p, now).catch(() => true)) late = late.filter(x => x !== p)
+  // Watched calls' scripts, read once a tick at most (other events refresh too) and not while a read is in flight; a
+  // call past LATE is let go unread.
+  for (const w of [...watches]) {
+    if (now - w.startedAt >= LATE) unwatch(w)
+    else if (now >= w.nextAt && !w.isReading) {
+      w.nextAt = now + TICK
+      await reread($, w)
+    }
   }
 
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
@@ -397,8 +404,13 @@ export const register: Register = on => {
       if (n.taskId !== undefined || n.toolUseId !== undefined) {
         const now = await $.clock.now()
         const isIt = (r: { id: string; taskId?: string }) => (n.taskId !== undefined && r.taskId === n.taskId) || (n.toolUseId !== undefined && ofCall(n.toolUseId)(r))
-        // A call whose launcher is still awaited keeps the end for the runs it shows once that is read.
-        for (const p of late) if (isIt(p)) p.ended = { status: n.status, at: now, exitCode: n.exitCode }
+        // A watched call keeps the end for runs a read still in flight puts on the map; one that shows none yet has its
+        // scripts read a last time.
+        for (const w of watches.filter(isIt)) {
+          w.ended = { status: n.status, at: now, exitCode: n.exitCode }
+          unwatch(w)
+          if (w.found.length === 0) await reread($, w)
+        }
         await update($, runs, endRun(isIt, n.status, now, n.exitCode))
       }
     }

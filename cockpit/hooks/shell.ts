@@ -25,24 +25,46 @@ export function bare(s: string): string {
   return out
 }
 
-// Shell text without its comment lines and heredoc bodies: a heredoc is data fed to a program, not commands.
+// Shell text without its comments and heredoc bodies: a heredoc is data fed to a program, not commands. Quotes are
+// followed across lines, so a quoted # or << is text; a heredoc ends at a line that is exactly its word (tabs before
+// it allowed for <<-).
 function code(text: string): string {
   const lines = text.split(/\r?\n/)
   const kept: string[] = []
+  let q: string | null = null
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? ''
-    if (/^\s*#/.test(line)) continue
-    kept.push(line)
-    const at = bare(line).search(/(?<!<)<<(?!<)/)
-    const tag = at === -1 ? undefined : /^<<-?\s*(['"]?)(\w+)\1/.exec(line.slice(at))?.[2]
-    if (tag === undefined) continue
-    while (i + 1 < lines.length && (lines[i + 1] ?? '').trim() !== tag) i++
+    let end = line.length
+    let mask = ''
+    for (let k = 0; k < line.length; k++) {
+      const c = line[k] ?? ''
+      if (q === null && c === '#' && (k === 0 || /\s/.test(line[k - 1] ?? ''))) {
+        end = k
+        break
+      }
+      if (q === null) {
+        if (c === '"' || c === "'") q = c
+        mask += c
+      } else if (c === q && !(q === '"' && line[k - 1] === '\\')) {
+        q = null
+        mask += c
+      } else mask += '_'
+    }
+    kept.push(line.slice(0, end))
+    if (q !== null) continue
+    const at = mask.search(/(?<!<)<<(?!<)/)
+    const m = at === -1 ? null : /^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([^\s'"<>|&;()]+))/.exec(line.slice(at))
+    const tag = m?.[2] ?? m?.[3] ?? m?.[4]
+    if (!m || !tag) continue
+    const isEnd = (l: string) => (m[1] === '-' ? l.replace(/^\t+/, '') : l) === tag
+    while (i + 1 < lines.length && !isEnd(lines[i + 1] ?? '')) i++
     i++
   }
   return kept.join('\n')
 }
 
-// Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
+// Shell text split into statements at newlines, `;`, `&&`, `||`, a lone `&` and a group's brackets, outside quotes.
+// A ( opens a group after a separator, a space, $ or <, as in (cmd), $(cmd) and <(cmd); in Foo('x') it is a call.
 export function statements(text: string): string[] {
   const src = code(text)
   const m = bare(src)
@@ -51,9 +73,10 @@ export function statements(text: string): string[] {
   for (let i = 0; i < m.length; i++) {
     const c = m[i]
     const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>'
-    if (c === '\n' || c === ';' || isAmp || (c === '|' && m[i + 1] === '|')) {
+    const isGroup = c === ')' || (c === '(' && (i === 0 || /[\s$;&|(<>]/.test(m[i - 1] ?? '')))
+    if (c === '\n' || c === ';' || isAmp || isGroup || (c === '|' && m[i + 1] === '|')) {
       out.push(src.slice(from, i))
-      if (m[i + 1] === c && c !== '\n') i++
+      if (m[i + 1] === c && c !== '\n' && !isGroup) i++
       from = i + 1
     }
   }
@@ -133,10 +156,13 @@ const redirect = (s: string) => {
   const at = m.index + m[0].length - m[1].length
   return s.slice(at, at + m[1].length).replace(/^["']|["']$/g, '')
 }
-const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$/, '')
-// A script by its extension, or a ./name with none (a shebang launcher; a binary one is skipped once read).
-const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
-const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command'])
+// A file's name without its folder and extension: a run's name from the file it writes.
+export const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$/, '')
+// A script by its extension, or a ./name with none (a shebang launcher; a binary one is skipped once read). A word
+// with a bracket is a call's text, as in [IO.File]::ReadAllText('x.sh').
+const isScript = (w?: string) => w !== undefined && !w.includes('(') && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
+// Words before the program a statement starts: runners, and the shell's keywords that open a block or a branch.
+const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command', 'env', '{', '!', 'if', 'elif', 'then', 'else', 'do', 'while', 'until'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
 const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
 
@@ -178,13 +204,31 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   return null
 }
 
-// The shell text a shell runs with -c (PowerShell's -Command), to be read as shell text of its own.
-const shellText = (w: string[]) => {
+// A shell's options that take a value, which is no script.
+const VALUED = { pwsh: /^-(?:executionpolicy|ep|ex|windowstyle|w|workingdirectory|wd|version|configurationname|settingsfile|outputformat|of|o|inputformat)$/i, sh: /^(?:-o|-O|--rcfile|--init-file)$/ }
+// A shell's own options, read up to its first operand: the shell text it runs (bash's -c, which may share a group
+// such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
+// the script are the script's arguments, not the shell's options.
+function shellOf(w: string[]): { text: string } | { at: number } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
   if (!SHELL.test(w[i] ?? '')) return undefined
-  const k = w.findIndex((x, j) => j > i && /^-(?:l?c|command)$/i.test(x))
-  return k === -1 ? undefined : w[k + 1]
+  const isPwsh = /^(?:pwsh|powershell)$/.test(program(w[i]))
+  let hasC = false
+  let k = i + 1
+  for (; k < w.length; k++) {
+    const a = w[k] ?? ''
+    if (a === '--') {
+      k++
+      break
+    }
+    if (!a.startsWith('-') || a === '-') break
+    if (isPwsh ? /^-(?:c|command)$/i.test(a) : /^-[a-z]*c[a-z]*$/.test(a)) {
+      if (isPwsh) return { text: w[k + 1] ?? '' }
+      hasC = true
+    } else if ((isPwsh ? VALUED.pwsh : VALUED.sh).test(a)) k++
+  }
+  return hasC ? { text: w[k] ?? '' } : { at: k }
 }
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
@@ -195,13 +239,14 @@ export async function findRuns(command: string, cwd: string, read: Read): Promis
 async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
   const found: Found[] = []
   for (const raw of statements(text)) {
-    // A shell's -c text is read before this level's variables touch it.
-    const inner = shellText(words(raw))
-    if (inner !== undefined) {
-      found.push(...(await walk(inner, ctx, read)))
-      continue
-    }
-    for (const stage of stages(expand(raw, ctx.vars, ctx.args))) {
+    for (const part of stages(raw)) {
+      // A shell's -c text is read before this level's variables touch it.
+      const inner = shellOf(words(part))
+      if (inner !== undefined && 'text' in inner) {
+        found.push(...(await walk(inner.text, ctx, read)))
+        continue
+      }
+      const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
       const run = runOf(w)
       if (run) {
@@ -221,15 +266,19 @@ async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
         if (w[1] !== undefined) ctx.cwd = resolve(w[1], ctx.cwd)
         continue
       }
-      while (w[0] !== undefined && (LEAD.has(w[0]) || SHELL.test(w[0]) || (w[0].startsWith('-') && !isScript(w[0])))) w.shift()
-      const script = w[0]
+      // The script: the first word after the runners, or a shell's script operand.
+      let at = 0
+      while (w[at] !== undefined && LEAD.has(w[at] ?? '')) at++
+      const sh = shellOf(w)
+      if (sh !== undefined) at = 'at' in sh ? sh.at : w.length
+      const script = w[at]
       if (!isScript(script) || ctx.depth >= DEPTH || ctx.reads.left <= 0) continue
       ctx.reads.left -= 1
       const body = await read(resolve(script ?? '', ctx.cwd))
       // A program started as ./x is no shell text.
       if (body === undefined || body.includes('\0')) continue
-      const end = w.findIndex((x, i) => i > 0 && /^(?:\d?>|&>|<)/.test(x))
-      const args = w.slice(1, end === -1 ? undefined : end)
+      const end = w.findIndex((x, i) => i > at && /^(?:\d?>|&>|<)/.test(x))
+      const args = w.slice(at + 1, end === -1 ? undefined : end)
       const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads }, read)
       if (got.length !== 1) {
         found.push(...got)

@@ -448,7 +448,7 @@ test('a run whose launcher the command writes itself is on the map once the comm
   expect(reads.filter(p => p === 'D:/s/never.sh').length).toBe(tries)
 })
 
-test('a rewritten launcher shows its new run, runs of one call come together, and a task notice has the last word on its end', async ($, on) => {
+test("a rewritten launcher's card turns into its new run, a call shows each run it starts, and a task notice has the last word on its end", async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const now = clock.now()
   on('command.register', () => ({ value: { command: 'cockpit' } }))
@@ -484,11 +484,12 @@ test('a rewritten launcher shows its new run, runs of one call come together, an
   }
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
 
-  // A launcher already on disk that the command writes anew: the run is the new one, not the old file's.
+  // A launcher already on disk that the command writes anew: the card shows the old file's run until the tick after the
+  // write, then the new one.
   files.set('D:/s/re.sh', codex('gpt-6-luna', 'low', 'old'))
   runs = { task: 'b4' }
   await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/re.sh'), description: 'Relaunch Sol', run_in_background: true })
-  expect(await line(/Relaunch Sol/)).toBe(undefined)
+  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6-luna low · running · <1m · Relaunch Sol')
   files.set('D:/s/re.sh', codex('gpt-6.2-sol', 'high', 'new'))
   await clock.advance(5_000)
   expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6.2-sol high · running · <1m · Relaunch Sol')
@@ -499,13 +500,14 @@ test('a rewritten launcher shows its new run, runs of one call come together, an
   expect(await line(/^Codex · gpt-6-luna/)).toMatch(/^Codex · gpt-6-luna · done <1m ago/)
   expect(await line(/^Claude CLI/)).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago/)
 
-  // A task that ends before its launcher was read: its run shows with the end its notice gave.
-  runs = { task: 'b6' }
+  // A task that ends before a tick read the launcher it wrote: its run shows with the end its notice gave.
+  runs = { task: 'b6', write: ['D:/s/quick.sh', codex('gpt-6.2-sol', 'medium', 'quick')] }
   await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/quick.sh'), description: 'Quick fail', run_in_background: true })
+  expect(await line(/Quick fail/)).toBe(undefined)
   await notify('b6', 'failed', 1)
-  files.set('D:/s/quick.sh', codex('gpt-6.2-sol', 'medium', 'quick'))
-  await clock.advance(5_000)
   expect(await line(/Quick fail/)).toMatch(/^Codex · gpt-6\.2-sol medium · failed <1m ago .*Quick fail · exit 1$/)
+  // Later ends, so the map keeps the next card among the three finished ones it shows unfolded.
+  await clock.advance(5_000)
 
   // A turn's close guesses a run done when its task is no longer listed; the task's own notice then says it failed.
   runs = { task: 'b7' }
@@ -514,6 +516,83 @@ test('a rewritten launcher shows its new run, runs of one call come together, an
   expect(await line(/Guessed end/)).toMatch(/· done <1m ago .*Guessed end$/)
   await notify('b7', 'failed', 2)
   expect(await line(/Guessed end/)).toMatch(/· failed <1m ago .*Guessed end · exit 2$/)
+})
+
+test('a watched call follows a launcher named by a variable or started by another, reads it once at a time, and keeps a notice that comes mid-read', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: now, isLink: false, version: 1 } }))
+  const files = new Map<string, string>()
+  // The reads of one path can be held until the test lets them go.
+  let gate: { path: string; open: Promise<void> } | undefined
+  const reads: string[] = []
+  on('fs.read', async (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    reads.push(path)
+    if (gate?.path === path) await gate.open
+    const text = files.get(path)
+    return text === undefined ? { deny: `no such file: ${path}` } : { value: text }
+  })
+  let runs: { task?: string; write?: [string, string] } = {}
+  on('tool.run', () => {
+    if (runs.write) files.set(...runs.write)
+    const task = runs.task ? { backgroundTaskId: runs.task, backgroundOutputPath: `C:/t/${runs.task}.output` } : {}
+    return { result: { stdout: '', stderr: '', interrupted: false, ...task } }
+  })
+  const lines = async (text: RegExp) => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = (await pane.findAll({ type: 'Text', text })).map(t => t.text?.trimEnd())
+    await pane.unmount()
+    return found
+  }
+  // The test runner has timers; the mod's types leave them out.
+  const settle = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // A launcher a variable names, written anew by the call: the finished card is the new run.
+  files.set('D:/s/v.sh', 'claude -p --model claude-haiku-5-5 "old" > v.md\n')
+  runs = { write: ['D:/s/v.sh', 'claude -p --model claude-opus-5-5 --effort high "new" > v.md\n'] }
+  await $.tool.call({ tool: 'Bash', command: 'f=/d/s/v.sh; cat next.sh > "$f"; bash "$f"', description: 'By variable' })
+  const byVariable = await lines(/By variable/)
+  expect(byVariable.length).toBe(1)
+  expect(byVariable[0]).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago/)
+
+  // A launcher that starts another, each written after the call returned: each run joins on the tick after its write.
+  runs = { task: 'n1' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/outer.sh', description: 'Nested', run_in_background: true })
+  files.set('D:/s/outer.sh', 'cd /d/s\ncodex exec -m gpt-6-luna "draft" > draft.log\nbash inner.sh\n')
+  await clock.advance(5_000)
+  expect(await lines(/Nested|draft|check/)).toEqual(['Codex · gpt-6-luna · running · <1m · Nested'])
+  files.set('D:/s/inner.sh', 'claude -p --model claude-opus-5-5 "check" > check.md\n')
+  await clock.advance(5_000)
+  expect(await lines(/Nested|draft|check/)).toEqual(['Codex · gpt-6-luna · running · <1m · draft', 'Claude CLI · Opus 5.5 · running · <1m · check'])
+
+  // A slow read: the next tick waits for it instead of reading again, and a notice that comes during it keeps its end.
+  runs = { task: 's1' }
+  await $.tool.call({ tool: 'Bash', command: 'bash /d/s/slow.sh', description: 'Slow', run_in_background: true })
+  files.set('D:/s/slow.sh', 'codex exec -m gpt-6.2-sol "go" > slow.log\n')
+  let open = () => {}
+  gate = { path: 'D:/s/slow.sh', open: new Promise<void>(r => (open = r)) }
+  const before = reads.filter(p => p === 'D:/s/slow.sh').length
+  await clock.advance(5_000)
+  await settle()
+  await clock.advance(5_000)
+  await settle()
+  expect(reads.filter(p => p === 'D:/s/slow.sh').length).toBe(before + 1)
+  const notice = $.prompt.submit({ text: '<task-notification>\n<task-id>s1</task-id>\n<status>failed</status>\n<summary>(exit code 1)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await settle()
+  open()
+  await notice
+  await settle()
+  const slow = await lines(/Slow/)
+  expect(slow.length).toBe(1)
+  expect(slow[0]).toMatch(/^Codex · gpt-6\.2-sol · failed <1m ago .*Slow · exit 1$/)
 })
 
 test("a tick that reads a run's output while its call returns keeps the task the call gave it", async ($, on) => {
