@@ -101,6 +101,10 @@ test("a run is the program a pipeline stage starts, read from its words: quoted 
     expect(await run(command)).toEqual([])
   // A program started as ./x is not read as shell text, whatever its bytes spell.
   expect(await run('./tool --go', async path => (path === 'D:/repo/tool' ? 'MZ\0\0\ncodex exec -m gpt-6.2-sol go\n' : undefined))).toEqual([])
+  // One with an extension that is no script's is not opened at all.
+  const opened: string[] = []
+  expect(await run('./tool.exe --go', async path => (opened.push(path), 'codex exec go\n'))).toEqual([])
+  expect(opened).toEqual([])
 })
 
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {

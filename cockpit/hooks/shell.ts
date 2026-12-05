@@ -134,7 +134,8 @@ const redirect = (s: string) => {
   return s.slice(at, at + m[1].length).replace(/^["']|["']$/g, '')
 }
 const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$/, '')
-const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || w.startsWith('./'))
+// A script by its extension, or a ./name with none (a shebang launcher; a binary one is skipped once read).
+const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
 const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
 const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
