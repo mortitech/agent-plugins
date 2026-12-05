@@ -3,7 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, sessionBody } from './rows'
-import { findCodex } from './shell'
+import { findRuns } from './shell'
 import {
   agentLine,
   bar,
@@ -87,9 +87,10 @@ const faulted = new Set<string>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
-// A running background Codex run's output file: the model and effort its header names, and its latest step.
+// A running background Codex run's output file: the model and effort its header names, and its latest step. A Claude
+// CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
-  if (r.outputPath === undefined || r.endedAt !== undefined) return r
+  if (r.family !== 'codex' || r.outputPath === undefined || r.endedAt !== undefined) return r
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
@@ -249,27 +250,30 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // The Codex runs a shell call starts, directly or through scripts it runs: on the map from the call until it
-  // ends, or until its background task does. A call that starts several has one card per run.
+  // The Codex and Claude CLI runs a shell call starts, directly or through scripts it runs: on the map from the call
+  // until it ends, or until its background task does. A call that starts several has one card per run.
   on('tool.call', async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
-    const found = await findCodex(e.command, cwd, path => $.fs.read(path, { length: SCRIPT }).catch(() => undefined)).catch(() => [])
+    const found = await findRuns(e.command, cwd, path => $.fs.read(path, { length: SCRIPT }).catch(() => undefined)).catch(() => [])
     if (found.length === 0) return next(e)
     const id = e.tool_use_id
     const startedAt = await $.clock.now()
-    const entries: Agent[] = found.map((f, i) => ({
-      id: found.length === 1 ? id : `${id}:${i + 1}`,
-      parentId: e.agentId,
-      family: 'codex',
-      type: 'Codex',
-      model: f.model,
-      effort: f.effort,
-      label: (found.length === 1 && e.description ? firstLine(e.description) : f.name) ?? 'Codex run',
-      outputPath: f.output,
-      status: 'running',
-      startedAt,
-      samples: [],
-    }))
+    const entries: Agent[] = found.map((f, i) => {
+      const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
+      return {
+        id: found.length === 1 ? id : `${id}:${i + 1}`,
+        parentId: e.agentId,
+        family: f.family,
+        type,
+        model: f.model,
+        effort: f.effort,
+        label: (found.length === 1 && e.description ? firstLine(e.description) : f.name) ?? `${type} run`,
+        outputPath: f.output,
+        status: 'running',
+        startedAt,
+        samples: [],
+      }
+    })
     await update($, runs, list => [...list, ...entries])
     const result = await next(e)
     const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
@@ -283,7 +287,7 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
-  // A background task's notice arrives as soon as the task ends: its Codex run ends then, with its exit code.
+  // A background task's notice arrives as soon as the task ends: its run ends then, with its exit code.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'task-notification') {
       const n = notice(e.text)

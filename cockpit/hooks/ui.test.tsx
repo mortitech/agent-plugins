@@ -350,3 +350,37 @@ test('the desktop draws the switch and the figures live: a press flips the switc
   expect(near((await pane.find({ key: 'fill:context', in: 'gauges' }))?.props.width, 45)).toBe(true)
   await pane.unmount()
 })
+
+test('a Claude CLI run started from a shell is on the map until its background task ends', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  // Its output file reads like a Codex run's: a Claude CLI run's file is not read for a step.
+  on('fs.stat', () => ({ value: { kind: 'file', size: OUTPUT.length, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.read', () => ({ value: OUTPUT }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b2', backgroundOutputPath: 'C:/t/b2.output' } }))
+
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  const command = 'claude -p --model claude-opus-5-5 --effort high "Review the diff" > review.md'
+  await $.tool.call({ tool: 'Bash', command, description: 'Opus review', run_in_background: true })
+  await clock.advance(5_000)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /● Opus/ }))?.text).toBe('● Opus')
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // No step from its file: the line ends with its label (the terminal pads it to the column).
+  expect((await pane.find({ type: 'Text', text: /^Claude CLI/ }))?.text?.trimEnd()).toBe('Claude CLI · Opus 5.5 high · running · <1m · Opus review')
+  await pane.unmount()
+
+  await clock.advance(MIN)
+  const ended = '<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n<summary>Background command "Opus review" completed (exit code 0)</summary>\n</task-notification>'
+  await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toBe('Claude CLI · Opus 5.5 high · done <1m ago · took 1m · Opus review · exit 0')
+  await after.unmount()
+})

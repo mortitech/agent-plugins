@@ -1,12 +1,12 @@
-import { codexRun, isCodex } from './view'
+import { claudeRun, codexRun } from './view'
 
-// A Codex run found in a command: what its line says, and the file its output goes to.
-export type Found = { model?: string; effort?: string; name?: string; output?: string }
+// A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
+export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string }
 type Read = (path: string) => Promise<string | undefined>
 type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number } }
 
-// shortcut: a small reader of shell text, enough for scripts that call scripts that run codex; eval, functions and
-// loops over files are not followed. Upgrade only if a real launcher goes unseen.
+// shortcut: a small reader of shell text, enough for scripts that call scripts that run codex or claude; eval,
+// functions and loops over files are not followed. Upgrade only if a real launcher goes unseen.
 const DEPTH = 4
 const READS = 12
 
@@ -98,8 +98,8 @@ const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$
 const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
 
-// The Codex runs a command starts: `codex … exec` itself, or inside the scripts it runs, followed a few levels down.
-export async function findCodex(command: string, cwd: string, read: Read): Promise<Found[]> {
+// The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
+export async function findRuns(command: string, cwd: string, read: Read): Promise<Found[]> {
   return walk(command, { cwd, vars: {}, args: [], depth: 0, reads: { left: READS } }, read)
 }
 
@@ -116,8 +116,10 @@ async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
       }
     }
     const line = expand(raw, ctx.vars, ctx.args)
-    if (isCodex(line)) {
-      found.push({ ...codexRun(line), output: out(line, ctx.cwd) })
+    const codex = codexRun(line)
+    const claude = codex ? null : claudeRun(line)
+    if (codex || claude) {
+      found.push({ family: codex ? 'codex' : 'claude', ...(codex ?? claude), output: out(line, ctx.cwd) })
       continue
     }
     const w = words(line)
@@ -148,7 +150,7 @@ async function walk(text: string, ctx: Ctx, read: Read): Promise<Found[]> {
       continue
     }
     // One run behind this line: its name and output, where the inner level did not say.
-    const one = got[0] ?? {}
+    const [one] = got as [Found]
     const output = out(line, ctx.cwd)
     const named = args[0] !== undefined && !/[\\/]|^-/.test(args[0]) ? args[0] : undefined
     found.push({ ...one, name: one.name ?? stem(output) ?? named, output: one.output ?? output })

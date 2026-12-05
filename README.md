@@ -29,7 +29,7 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 - **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts.
 - **Plan:** each usage window of your plan, and when it resets.
 - **Wakes:** the times Claude has scheduled itself to check back.
-- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex runs it starts, also through scripts. Each shows its model, effort, status, running time and current step. In a wide pane, a timeline sits beside the tree.
+- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex and Claude CLI runs it starts, also through scripts. Each shows its model, effort, status, running time and current step. In a wide pane, a timeline sits beside the tree.
 - **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again.
 
 It draws at the pane's width on the desktop, with smooth live bars. In the terminal, VS Code and the phone apps, the same figures are drawn in text.
@@ -64,25 +64,25 @@ In the desktop app: click **+** next to the prompt box, then **Plugins**, **Add 
 
 <br>
 
-Every agent Claude runs is drawn as a tree under the session: its own subagents, and the Codex runs it starts. A background Codex run is marked done or failed, with its exit code, as soon as it ends.
+Every agent Claude runs is drawn as a tree under the session: its own subagents, and the Codex and Claude CLI (`claude -p`) runs it starts. A background run is marked done or failed, with its exit code, as soon as it ends.
 
 - **Heading:** counts what runs and what has finished. It reads "All N finished ✓" once nothing runs, or names how many failed.
 - **Open and close:** each agent has a ▸/▾ button. Open, it shows its model and task, its current step or exit code, its output file and the agents it started. Closed, it is one line. A running agent starts open and a finished one closed, until you choose.
 - **Running and finished:** a running agent's mark pings and the line to it streams. A finished agent gets a ✓, a failed one a ✕. With reduced motion on, the marks and lines stay still.
 - **Older finished agents:** past the three that ended last, they fold behind a "Show N more finished" button. Finished agents stay on the map for an hour.
 - **Timeline:** a pane about 1000 px wide or more (for example after ⤢) draws a timeline beside the tree, with a bar per agent from its start to its end or to now.
-- **Details:** hover a card for its full step, and for a Codex run's output file. In the terminal the map is a text tree with the same open and close buttons.
+- **Details:** hover a card for its full step, and for a run's output file. In the terminal the map is a text tree with the same open and close buttons.
 
 </details>
 
 <details>
-<summary><b>Codex runs started through scripts</b></summary>
+<summary><b>Runs started through scripts</b></summary>
 
 <br>
 
-A shell command that runs a script is read the way the shell would run it. The cockpit opens the script, follows any scripts it calls (four levels at most), fills in their variables and arguments, and adds one card for each `codex exec` it reaches. A batch script that starts three runs shows three cards. Each card is named after the run's output file or first argument, with the model and effort the Codex line passes. The live step comes from the file that Codex line writes to.
+A shell command that runs a script is read the way the shell would run it. The cockpit opens the script, follows any scripts it calls (four levels at most), fills in their variables and arguments, and adds one card for each `codex exec` and each `claude -p` (or `claude --print`) it reaches. A batch script that starts three runs shows three cards. Each card is named after the run's output file or first argument, with the model and effort the line passes (`--model` and `--effort` for Claude). A Codex run's live step comes from the file its line writes to; a Claude CLI run writes its answer only at the end, so its card shows no step.
 
-Some cases are not followed: `eval`, shell functions, and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show.
+Some cases are not followed: `eval`, shell functions, and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show. A run the command detaches with a trailing `&` is marked done when the shell call returns, and one started through `nohup` doesn't show; run it as a background task instead.
 
 </details>
 
