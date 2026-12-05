@@ -1,0 +1,74 @@
+// The engine's prompt cache figures (its SessionPromptCache), as the cockpit keeps them.
+export type CacheFigures = {
+  isWarm: boolean
+  expiresAt?: number
+  ttl: '5m' | '1h'
+  lastMissCauses?: string[]
+  recacheTokens?: number
+}
+
+// One plan usage window (the engine's SessionRateLimit).
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+
+// The session's gauges as last read; readPct is the last main turn's share of its prompt read from the cache.
+// The context fills contextWindow: the window auto-compact empties, or the model's while it is off; compactAt is
+// where auto-compact runs, null when it is off.
+export type Gauges = {
+  model: string
+  cache: CacheFigures | null
+  readPct?: number
+  contextTokens?: number
+  contextWindow?: number
+  compactAt?: number | null
+  limits: Limit[]
+}
+
+// Keep warm in this session: whether Claude is working, since when it sits idle, the pings of this idle stretch,
+// the expiry the last good ping set, the expiry already pinged for, and why it stopped.
+export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; stopped?: string }
+
+// One agent on the map: a Claude subagent from the engine's list, or a Codex run Claude started in a shell.
+export type Agent = {
+  id: string
+  parentId?: string
+  family: 'claude' | 'codex'
+  type: string
+  model?: string
+  effort?: string
+  label: string
+  status: string
+  startedAt: number
+  endedAt?: number
+  samples: number[]
+  // A background Codex run: its task, its output file, what it is doing now, how it ended.
+  taskId?: string
+  outputPath?: string
+  outputSize?: number
+  activity?: string
+  exitCode?: number
+}
+
+// A scheduled wake of this session: a cron task or a one-shot wakeup.
+export type Wake = { id: string; schedule: string; recurring: boolean; prompt: string }
+
+declare module 'claude-code' {
+  interface PluginState {
+    cockpit: {
+      gauges: Gauges | null
+      // The main session's effort for its current turn, as the engine's hooks report it.
+      effort: string | null
+      agents: Agent[]
+      runs: Agent[]
+      wakes: Wake[]
+      minute: number
+      warnedFor: number | null
+      warm: Warm
+      // The computer's keep-warm switch (kept in $.store), mirrored here so the row and the pane redraw.
+      keepWarm: boolean
+      // The map's agents the person opened (true) or closed (false); one not here is open while it or one below it runs.
+      opened: Record<string, boolean>
+      // Whether the map shows the finished agents it otherwise folds into a count.
+      showFinished: boolean
+    }
+  }
+}

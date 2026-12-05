@@ -1,0 +1,352 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+const MIN = 60_000
+const NOW = Date.UTC(2026, 11, 5, 13, 0, 0)
+const BAND = {
+  plugin: 'cockpit',
+  component: 'AbovePrompt',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+} as const
+const PANE = {
+  plugin: 'cockpit',
+  component: 'Pane',
+  requestId: 'cockpit',
+  props: { title: 'Cockpit', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+} as const
+const OUTPUT = 'model: gpt-6.2-sol\nreasoning effort: high\n--------\nuser\nfix\nexec\npwsh -Command \'npm test\' in D:\\repo\n'
+
+test('the row and the map show a Claude agent and a Codex run, its live step and its end', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  const opened: string[] = []
+  // Nothing sits beneath the plugin: each hook here stands for the engine.
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  // Asked for a breakdown, the engine names the window auto-compact empties: 600k here, of the model's million.
+  const breakdowns: unknown[] = []
+  on('session.usage', (_, e) => {
+    breakdowns.push(e.breakdown)
+    const breakdown = {
+      categories: [],
+      totalTokens: 480_000,
+      maxTokens: 600_000,
+      rawMaxTokens: 600_000,
+      autocompactSource: 'settings' as const,
+      percentage: 80,
+      gridRows: [],
+      model: 'claude-opus-5-5',
+      memoryFiles: [],
+      mcpTools: [],
+      agents: [],
+      autoCompactThreshold: 580_000,
+      isAutoCompactEnabled: true,
+      apiUsage: null,
+    }
+    return {
+      value: {
+        startedAt: now,
+        context: { window: 1_000_000, tokens: 480_000, percent: 48, ...(e.breakdown ? { breakdown } : {}) },
+        rateLimits: [{ kind: 'five_hour', percentUsed: 31, resetsAt: new Date(now + 120 * MIN).toISOString() }],
+        promptCache: { isWarm: true, expiresAt: now + 42 * MIN, ttl: '1h' },
+      },
+    }
+  })
+  on('agent.list', () => ({
+    value: [
+      {
+        id: 'a1',
+        description: 'Find hooks',
+        type: 'Explore',
+        status: 'running',
+        kind: 'local_agent',
+        taskStatus: 'running',
+        label: 'searching hooks',
+        startTime: now - 3 * MIN,
+        cwd: '/',
+        model: 'claude-sonnet-5-5',
+        tokenCount: 40,
+        tokenSamples: [0, 10, 40],
+        hasRow: true,
+      },
+    ],
+  }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: OUTPUT.length, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.read', () => ({ value: OUTPUT }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('classic.Stop', () => ({}))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1', backgroundOutputPath: 'C:/t/b1.output' } }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  // The command names no model: the run's own header does.
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "fix the labels"', description: 'Fix map labels', run_in_background: true })
+  await clock.advance(5_000)
+  await $.classic.Stop({ stop_hook_active: false, effort: { level: 'xhigh' }, background_tasks: [{ id: 'b1', type: 'shell', status: 'running', description: 'Fix map labels' }], session_crons: [] })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect((await band.find({ type: 'Text', text: /Opus/ }))?.text).toBe('◆ Opus 5.5 · xhigh')
+    expect((await band.find({ type: 'Text', text: /Sonnet/ }))?.text).toBe('● Sonnet')
+    expect((await band.find({ type: 'Text', text: /Sol/ }))?.text).toBe('■ Sol')
+    expect((await band.find({ type: 'Text', text: /42m/ }))?.text).toBe('42m')
+    await band.press({ key: 'map' })
+    await band.unmount()
+  }
+
+  const text = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await text.find({ type: 'Text', text: /Explore/ }))?.text?.startsWith('Explore · Sonnet 5.5 · running · 3m · searching hooks')).toBe(true)
+  expect((await text.find({ type: 'Text', text: /Codex/ }))?.text?.startsWith('Codex · gpt-6.2-sol high · running · <1m · Fix map labels · running npm test')).toBe(true)
+  // The Session section: the Keep warm setting with its switch, then each figure as a line (name and value, details)
+  // over its bar.
+  expect((await text.find({ type: 'Button', key: 'keepWarm' }))?.props.label).toBe('Keep warm: off')
+  expect((await text.find({ type: 'Text', text: /idle session/ }))?.text).toBe("Off: an idle session's cache expires after 1 h")
+  expect((await text.find({ type: 'Text', text: /until/ }))?.text).toMatch(/^until \d\d:\d\d · goes cold if idle$/)
+  expect((await text.find({ type: 'Text', text: '42 min' }))?.props.weight).toBe('semibold')
+  expect((await text.find({ type: 'Text', text: /\/ 600k/ }))?.text).toBe('480k / 600k · compacts at 580k')
+  expect((await text.find({ type: 'Text', text: '80%' }))?.props.weight).toBe('semibold')
+  expect(await text.find({ type: 'Text', text: 'Plan · 5 h' })).toBeDefined()
+  expect((await text.find({ type: 'Text', text: '31%' }))?.props.weight).toBe('semibold')
+  expect((await text.find({ type: 'Text', text: /^resets/ }))?.text).toMatch(/^resets \d\d:\d\d$/)
+  await text.unmount()
+  // The breakdown is a local estimate, asked for once a minute: within this first minute, by the first tick alone.
+  expect(breakdowns.filter(b => b === 'summary').length).toBe(1)
+
+  // The desktop draws the session and each agent as its own drawing, sized from the pane's 70 columns less the
+  // buttons' gutter (without a size the desktop shrinks it), each agent with a button that opens or closes it.
+  const drawn = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const svgs = async () => Object.fromEntries((await drawn.findAll({ type: 'Svg' })).map(s => [String(s.props.alt).split(' ')[0], s.props]))
+  let svg = await svgs()
+  expect(Object.keys(svg)).toEqual(['This', 'Explore', 'Codex'])
+  expect([svg.Codex.width, svg.Codex.height, svg.Codex.isInteractive]).toEqual([520, 96, true])
+  expect(String(svg.Codex.source)).toContain('running npm test')
+  expect(String(svg.This.source)).not.toContain('Timeline')
+  expect((await drawn.find({ type: 'Text', text: /running$/ }))?.text).toBe('2 running')
+  // The desktop draws the switch and the figures live, in modules of their own.
+  expect(await drawn.find({ type: 'Button', key: 'keepWarm' })).toBe(undefined)
+  expect((await drawn.find({ type: 'Text', text: '42 min', in: 'gauges' }))?.props.weight).toBe('semibold')
+  expect(await drawn.find({ type: 'Text', text: '80%', in: 'gauges' })).toBeDefined()
+  expect(await drawn.find({ type: 'Button', key: 'finished' })).toBe(undefined)
+  // The run's button is keyed by its tool call, whose id the engine gives; its label names the run.
+  const runButton = String((await drawn.findAll({ type: 'Button' })).find(b => b.props.label === 'Close Codex Fix map labels')?.key)
+  await drawn.press({ key: runButton })
+  svg = await svgs()
+  expect(svg.Codex.height).toBe(34)
+  await drawn.press({ key: runButton })
+  expect((await svgs()).Codex.height).toBe(96)
+  await drawn.unmount()
+  // A pane wide enough for it draws the timeline beside the tree.
+  const wide = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 150 } })
+  expect(String((await wide.find({ type: 'Svg' }))?.props.source)).toContain('>Timeline</text>')
+  await wide.unmount()
+
+  // The notice ends the run at once, before any turn ends.
+  await clock.advance(2 * MIN)
+  const ended = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command "Fix map labels" completed (exit code 1)</summary>\n</task-notification>'
+  await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toBe('Codex · gpt-6.2-sol high · failed <1m ago · took 2m · Fix map labels · exit 1')
+  await after.unmount()
+  expect(opened).toEqual(['cockpit', 'cockpit'])
+})
+
+test('the drawings stay the same through the redraws of one minute, so the desktop does not load them again', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW + 10_000 })
+  // Each tick reads a new token count and context: both redraw the pane.
+  let tokens = 0
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: (tokens += 1000), percent: 30 }, rateLimits: [] } }))
+  on('agent.list', () => ({
+    value: [
+      {
+        id: 'a1',
+        description: 'Find hooks',
+        type: 'Explore',
+        status: 'running',
+        kind: 'local_agent',
+        taskStatus: 'running',
+        label: 'searching hooks',
+        startTime: NOW - 20 * MIN,
+        cwd: '/',
+        model: 'claude-sonnet-5-5',
+        tokenCount: tokens,
+        tokenSamples: [tokens],
+        hasRow: true,
+      },
+    ],
+  }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 150 } })
+  const sources = async () => (await pane.findAll({ type: 'Svg' })).map(s => String(s.props.source))
+  const first = await sources()
+  expect(first[0]).toContain('>Timeline</text>')
+  await clock.advance(20_000)
+  expect(await sources()).toEqual(first)
+  await clock.advance(40_000)
+  expect(await sources()).not.toEqual(first)
+  await pane.unmount()
+})
+
+// Thirteen simulated hours of 5-second ticks take a few seconds.
+test('keep warm: off by default, one switch for the computer, pings an idle session before expiry, stops after 8 idle hours or a miss', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const store = new Map<string, unknown>()
+  const forks: number[] = []
+  let expiresAt = NOW + 60 * MIN
+  let read = 300_000
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: NOW,
+      context: { window: 1_000_000, tokens: 300_000, percent: 30 },
+      rateLimits: [],
+      promptCache: { isWarm: true, expiresAt, ttl: '1h', recacheTokens: 300_000 },
+    },
+  }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', (_, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_, e) => {
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('model.fork', () => {
+    forks.push(clock.now())
+    const usage = { input_tokens: 20, output_tokens: 2, cache_read_input_tokens: read, cache_creation_input_tokens: read > 0 ? 300 : 300_000 }
+    return { value: { isAnswered: true, text: 'ok', usage } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  // A main turn ends now, and its request set the cache's expiry an hour ahead.
+  const turn = async (id: string) => {
+    expiresAt = clock.now() + 60 * MIN
+    await $.turn.start({ text: 'go', turnId: id })
+    await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId: id, reason: 'answer' })
+  }
+  // The switch's label, the cache's details and the line under the switch.
+  const pane = async () => {
+    const p = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const state = {
+      label: (await p.find({ type: 'Button', key: 'keepWarm' }))?.props.label,
+      cache: (await p.find({ type: 'Text', text: /^(until|at) \d\d:\d\d/ }))?.text,
+      note: (await p.find({ type: 'Text', text: /idle session/ }))?.text,
+    }
+    await p.unmount()
+    return state
+  }
+  const hours = async (n: number) => {
+    for (let i = 0; i < n * 12; i++) await clock.advance(5 * MIN)
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await turn('t1')
+  const off = await pane()
+  expect([off.label, off.note]).toEqual(['Keep warm: off', "Off: an idle session's cache expires after 1 h"])
+  expect(off.cache).toMatch(/^until \d\d:\d\d · goes cold if idle$/)
+  await hours(1)
+  expect(forks).toEqual([])
+
+  // On: a ping 3 minutes before each expiry, each renewing the cache for an hour, until 8 idle hours have passed.
+  await turn('t2')
+  const idleFrom = clock.now()
+  const p = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await p.press({ key: 'keepWarm' })
+  await p.unmount()
+  expect(store.get('keepWarm')).toBe(true)
+  expect((await pane()).label).toBe('Keep warm: on')
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /warm/ }))?.text).toBe('↻ warm')
+  await band.unmount()
+  await hours(1)
+  expect(forks).toEqual([idleFrom + 57 * MIN])
+  const kept = await pane()
+  expect(kept.cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
+  expect(kept.note).toBe("Renews an idle session's cache before it expires · renewed 1×")
+  await hours(9)
+  expect(forks.map(t => (t - idleFrom) / MIN)).toEqual([57, 114, 171, 228, 285, 342, 399, 456])
+  expect((await pane()).cache).toMatch(/^at \d\d:\d\d · next message re-caches 300k tokens$/)
+
+  // A ping that misses the cache stops keep warm for the session; the next idle stretch stays stopped.
+  forks.length = 0
+  read = 0
+  await turn('t3')
+  await hours(2)
+  expect(forks.length).toBe(1)
+  expect((await pane()).cache).toMatch(/ · keep warm: stopped after a ping missed the cache$/)
+
+  // Another session switches it off: this one follows within a tick.
+  store.set('keepWarm', false)
+  await clock.advance(5_000)
+  expect((await pane()).label).toBe('Keep warm: off')
+})
+
+test('the desktop draws the switch and the figures live: a press flips the switch with its motion, a new reading springs its bar', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const store = new Map<string, unknown>()
+  let tokens = 100_000
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({
+    value: { startedAt: NOW, context: { window: 400_000, tokens, percent: 25 }, rateLimits: [], promptCache: { isWarm: true, expiresAt: NOW + 42 * MIN, ttl: '1h' } },
+  }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', (_, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_, e) => {
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const near = (a: unknown, b: number) => typeof a === 'number' && Math.abs(a - b) < 1e-6
+  // The knob's left edge and width in whole percents of the 36 px track: off at 2 px (6%), on at 18 px (50%), 16 px wide (44%).
+  const percent = async (key: string) => Number(String((await pane.find({ key, in: 'keepWarm' }))?.props.width).replace('%', ''))
+  const knob = async () => ({ left: await percent('knob-at'), width: await percent('knob') })
+  const context = async () => Number((await pane.find({ type: 'Text', text: /^\d+%$/, in: 'gauges' }))?.text.replace('%', ''))
+  expect(await knob()).toEqual({ left: 6, width: 44 })
+  expect(await context()).toBe(25)
+
+  // A click flips it on and posts the new value, which every session reads; the leading edge goes first, so the
+  // knob stretches on its way and settles round.
+  await pane.pointer({ type: 'down', x: 1, y: 0, button: 'left', in: 'keepWarm' })
+  await pane.pointer({ type: 'up', x: 1, y: 0, button: 'left', in: 'keepWarm' })
+  await pane.advance(64)
+  expect(store.get('keepWarm')).toBe(true)
+  const mid = await knob()
+  expect([mid.left > 6 && mid.left < 50, mid.width > 44]).toEqual([true, true])
+  await pane.advance(1500)
+  expect(await knob()).toEqual({ left: 50, width: 44 })
+  expect((await pane.find({ type: 'Text', text: /idle session/ }))?.text).toBe("Renews an idle session's cache before it expires")
+
+  // Return flips it back; under reduced motion it switches at once.
+  await pane.key({ key: 'return', in: 'keepWarm' })
+  await pane.advance(1500)
+  expect([store.get('keepWarm'), (await knob()).left]).toEqual([false, 6])
+  await pane.setMotionReduced(true)
+  await pane.key({ key: 'return', in: 'keepWarm' })
+  expect((await knob()).left).toBe(50)
+
+  // A new reading springs the context bar there, its figure counting along.
+  await pane.setMotionReduced(false)
+  tokens = 300_000
+  await clock.advance(5_000)
+  await pane.advance(64)
+  const between = await context()
+  expect(between > 25 && between < 75).toBe(true)
+  await pane.advance(2500)
+  expect(await context()).toBe(75)
+  // Laid out, a bar's fill is measured in cells, part cells too, so it moves by less than a cell.
+  await pane.resize({ columns: 60, rows: 12, in: 'gauges' })
+  expect(near((await pane.find({ key: 'fill:context', in: 'gauges' }))?.props.width, 45)).toBe(true)
+  await pane.unmount()
+})

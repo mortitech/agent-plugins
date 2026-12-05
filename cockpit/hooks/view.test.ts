@@ -1,0 +1,297 @@
+import { expect, test } from 'claude-code/testing'
+
+import type { Agent } from '../types'
+import {
+  agentLine,
+  cacheRow,
+  cacheView,
+  codexActivity,
+  codexHeader,
+  codexRun,
+  contextRow,
+  glyphs,
+  groups,
+  keepWarmNote,
+  keptCache,
+  limitRow,
+  mapRows,
+  mapSummary,
+  modelName,
+  modelWithEffort,
+  notice,
+  pingDue,
+  pingHeld,
+  rootSvg,
+  rowSvg,
+  shortModel,
+  spark,
+  timeline,
+  toastDue,
+  treeRows,
+  viewWidth,
+  wakeWhen,
+  warmPlan,
+} from './view'
+
+const NOW = Date.UTC(2026, 11, 5, 13, 0, 0)
+const MIN = 60_000
+const warm = { isWarm: true, expiresAt: NOW + 42 * MIN, ttl: '1h' as const }
+const agent = (id: string, extra: Partial<Agent> = {}): Agent => ({
+  id,
+  family: 'claude',
+  type: 'Explore',
+  model: 'claude-sonnet-5-5',
+  label: 'searching hooks',
+  status: 'running',
+  startedAt: NOW - 3 * MIN,
+  samples: [],
+  ...extra,
+})
+const CODEX_OUTPUT = [
+  'OpenAI Codex v0.169.0 (research preview)',
+  '--------',
+  'workdir: D:\\repo',
+  'model: gpt-6.2-sol',
+  'provider: openai',
+  'reasoning effort: high',
+  '--------',
+  'user',
+  'fix the labels',
+  'thinking',
+  '**Reading the map labels**',
+  'exec',
+  `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command 'npm test' in D:\\repo`,
+  ' succeeded in 2.1s:',
+  ' 12 passing',
+].join('\n')
+
+test('the cache drains green, turns amber in its last 10 minutes, then goes cold', async () => {
+  const green = cacheView(warm, NOW)
+  expect(green.tone).toBe('success')
+  expect(green.short).toBe('42m')
+  expect(green.share).toBe(0.7)
+  expect(green.figure).toBe('42 min')
+  expect(green.detail).toMatch(/^until \d\d:\d\d · goes cold if idle$/)
+  expect(cacheView(warm, NOW + 35 * MIN).tone).toBe('warning')
+  const cold = cacheView({ ...warm, recacheTokens: 280_400, lastMissCauses: ['ttl_expired_1h'] }, NOW + 43 * MIN)
+  expect(cold.tone).toBe('inactive')
+  expect(cold.short).toBe('cold · re-caches 280k')
+  expect(cold.figure).toBe('expired')
+  expect(cold.detail).toMatch(/^at \d\d:\d\d · next message re-caches 280k tokens · last miss: ttl expired 1h$/)
+  const never = cacheView({ isWarm: false, ttl: '1h' }, NOW)
+  expect([never.figure, never.detail]).toEqual(['cold', ''])
+})
+
+test('keep warm shows on the cache: when it renews, the tick there on the bar, or why it will not', async () => {
+  // Renewing 3 minutes before a 1-hour expiry: the tick stands at 3/60 of the bar.
+  const renewing = cacheRow(warm, NOW, { isOn: true, at: NOW + 39 * MIN })
+  expect(renewing.detail).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
+  expect(renewing.tick).toBe(0.05)
+  const waiting = cacheRow(warm, NOW, { isOn: true, why: 'waiting while Claude works' })
+  expect([waiting.detail.endsWith(' · keep warm: waiting while Claude works'), 'tick' in waiting]).toEqual([true, false])
+  // Off, or on while the cache is cold, it says nothing of keep warm: the cache's own line does.
+  expect(cacheRow(warm, NOW, { isOn: false, why: 'waiting while Claude works' }).detail).toMatch(/goes cold if idle$/)
+  expect(cacheRow(warm, NOW + 43 * MIN, { isOn: true, why: 'the cache is cold; the next message warms it' }).detail).toMatch(/^at \d\d:\d\d$/)
+  expect(keepWarmNote(false, 0)).toBe("Off: an idle session's cache expires after 1 h")
+  expect(keepWarmNote(false, 0, '5m')).toBe("Off: an idle session's cache expires after 5 min")
+  expect(keepWarmNote(true, 0)).toBe("Renews an idle session's cache before it expires")
+  expect(keepWarmNote(true, 2)).toBe("Renews an idle session's cache before it expires · renewed 2×")
+})
+
+test('the context fills the window auto-compact empties, as /context counts it; the plan names each window', async () => {
+  expect(contextRow(351_700, 400_000, 387_000)).toEqual({ key: 'context', label: 'Context', share: 0.88, tone: 'warning', detail: '352k / 400k · compacts at 387k' })
+  expect(contextRow(351_700, 1_000_000, null).detail).toBe('352k / 1M · auto-compact off')
+  expect(contextRow(380_000, 400_000).detail).toBe('380k / 400k')
+  expect(contextRow(380_000, 400_000).tone).toBe('error')
+  const week = limitRow({ kind: 'seven_day', percentUsed: 40, resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString() }, NOW)
+  expect([week.label, week.share, week.tone]).toEqual(['Plan · 7 days', 0.4, 'success'])
+  expect(week.detail).toMatch(/^resets [A-Z][a-z]{2} \d\d:\d\d$/)
+  expect(limitRow({ kind: 'five_hour', percentUsed: 92 }, NOW)).toEqual({ key: 'plan:five_hour', label: 'Plan · 5 h', share: 0.92, tone: 'error', detail: '' })
+})
+
+test('the toast is due once, within 5 minutes of a 1-hour expiry, never for 5 minutes', async () => {
+  expect(toastDue(warm, NOW)).toBe(false)
+  expect(toastDue(warm, NOW + 38 * MIN)).toBe(true)
+  expect(toastDue(warm, NOW + 38 * MIN, warm.expiresAt)).toBe(false)
+  expect(toastDue({ ...warm, ttl: '5m', expiresAt: NOW + 3 * MIN }, NOW)).toBe(false)
+})
+
+test('Codex runs are found at the start of a command, with model and effort', async () => {
+  expect(codexRun('codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix it"')).toEqual({ model: 'gpt-6.2-sol', effort: 'high' })
+  expect(codexRun('cd D:/repo && codex -m gpt-6-luna exec resume --last')).toEqual({ model: 'gpt-6-luna', effort: undefined })
+  expect(codexRun('& "C:\\Tools\\codex.exe" exec --model=gpt-6.2-astra "review"')?.model).toBe('gpt-6.2-astra')
+  expect(codexRun('node "C:/plugins/codex/scripts/codex-companion.mjs" task --effort medium')?.effort).toBe('medium')
+  expect(codexRun('Select-String -Path "C:\\Users\\me\\.codex\\config.toml" -Pattern exec')).toBe(null)
+  expect(codexRun('git commit -m "codex exec notes"')).toBe(null)
+})
+
+test("a Codex run's output names its model and effort and its latest step", async () => {
+  expect(codexHeader(CODEX_OUTPUT)).toEqual({ model: 'gpt-6.2-sol', effort: 'high' })
+  expect(codexActivity(CODEX_OUTPUT)).toBe('running npm test')
+  expect(codexActivity('thinking\n**Planning the fix**\n')).toBe('thinking · Planning the fix')
+  expect(codexActivity('[2026-12-05T13:00:00] file update\nM src/map.ts\n')).toBe('editing src/map.ts')
+  expect(codexActivity('exec\n/bin/bash -lc "rg labels" in /repo\n')).toBe('running rg labels')
+  expect(codexActivity(`exec\n"C:\\\\WindowsPowerShell\\\\powershell.exe" -Command 'rg --files; Get-Content \nD:/KNOWLEDGE.md' in D:\\repo\n`)).toBe('running rg --files; Get-Content')
+  expect(codexActivity('codex\nDone.\ntokens used\n246,929\nDone.')).toBe('finishing')
+  expect(codexActivity('codex\nDone: labels fixed.')).toBe('writing its answer')
+  expect(codexActivity('just output')).toBe(undefined)
+})
+
+test("a background task's notice says which task ended, how, and its exit code", async () => {
+  const text = [
+    '<task-notification>',
+    '<task-id>b1</task-id>',
+    '<tool-use-id>toolu_1</tool-use-id>',
+    '<status>completed</status>',
+    '<summary>Background command "Fix map labels" completed (exit code 1)</summary>',
+    '</task-notification>',
+  ].join('\n')
+  expect(notice(text)).toEqual({ taskId: 'b1', toolUseId: 'toolu_1', status: 'failed', exitCode: 1 })
+  expect(notice('<task-id>b2</task-id><status>killed</status>')).toEqual({ taskId: 'b2', toolUseId: undefined, status: 'killed', exitCode: undefined })
+  expect(notice('<task-id>b3</task-id><status>completed</status> (exit code 0)').status).toBe('completed')
+})
+
+test('model names: short for the groups, full with effort for the session', async () => {
+  expect(shortModel('claude-opus-5-5')).toBe('Opus')
+  expect(shortModel('sonnet')).toBe('Sonnet')
+  expect(shortModel('gpt-6.2-sol')).toBe('Sol')
+  expect(shortModel('gpt-6.1')).toBe('gpt-6.1')
+  expect(modelName('claude-sonnet-5-5')).toBe('Sonnet 5.5')
+  expect(modelName('gpt-6.2-sol')).toBe('gpt-6.2-sol')
+  expect(modelWithEffort('claude-opus-5-5', 'xhigh')).toBe('Opus 5.5 · xhigh')
+  expect(modelWithEffort('claude-opus-5-5', null)).toBe('Opus 5.5')
+})
+
+test('the map nests agents under their parents, puts orphans under the session, and says how each is doing', async () => {
+  const rows = treeRows([
+    agent('a'),
+    agent('b', { parentId: 'a', startedAt: NOW - MIN }),
+    agent('c', { parentId: 'gone', startedAt: NOW }),
+  ])
+  expect(rows.map(r => `${r.prefix}${r.agent.id}`)).toEqual(['├─ a', '│  └─ b', '└─ c'])
+  expect(rows.map(r => r.depth)).toEqual([0, 1, 0])
+  expect(agentLine(agent('a', { effort: 'high' }), NOW)).toBe('Explore · Sonnet 5.5 high · running · 3m · searching hooks')
+  expect(agentLine(agent('a', { status: 'waiting' }), NOW)).toBe('Explore · Sonnet 5.5 · waiting · 3m · searching hooks')
+  expect(agentLine(agent('a', { status: 'completed', endedAt: NOW - 2 * MIN }), NOW)).toBe('Explore · Sonnet 5.5 · done 2m ago · took 1m · searching hooks')
+  const run = agent('r', { family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', effort: 'high', label: 'Fix labels', activity: 'running npm test' })
+  expect(agentLine(run, NOW)).toBe('Codex · gpt-6.2-sol high · running · 3m · Fix labels · running npm test')
+  expect(agentLine({ ...run, status: 'failed', endedAt: NOW, exitCode: 1 }, NOW)).toBe('Codex · gpt-6.2-sol high · failed <1m ago · took 3m · Fix labels · exit 1')
+})
+
+test('each agent row is its own drawing: its card, the tree lines through it, its marks, and its details when open', async () => {
+  const { shown } = mapRows(
+    [
+      agent('a', { label: 'fix <labels> & names' }),
+      agent('r', { parentId: 'a', family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', effort: 'high', activity: 'running npm test', outputPath: 'D:/s/r-run.log' }),
+      agent('ok', { status: 'completed', startedAt: NOW - 9 * MIN, endedAt: NOW - 2 * MIN }),
+      agent('bad', { family: 'codex', type: 'Codex', status: 'failed', exitCode: 1, startedAt: NOW - 8 * MIN, endedAt: NOW - MIN }),
+    ],
+    {},
+    false,
+  )
+  const drawn = shown.map(r => rowSvg(r, NOW, 560))
+  const of = (id: string) => {
+    const d = drawn[shown.findIndex(r => r.agent.id === id)]
+    if (d === undefined) throw new Error(`no row for ${id}`)
+    return d
+  }
+  const draw = { a: of('a'), r: of('r'), ok: of('ok'), bad: of('bad') }
+  expect(draw.a.source.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="560"')).toBe(true)
+  expect(draw.a.source).toContain('fix &#60;labels&#62; &#38; names')
+  expect(drawn.map(d => d.source.match(/<title>/g)?.length)).toEqual([1, 1, 1, 1])
+  // Running: open, its mark pinging with two rings, its link streaming; the branch to the run it started begins under its card.
+  expect([draw.a.source.match(/class="ring"/g)?.length, draw.a.source.includes('class="kick"'), draw.a.source.includes('class="flow"')]).toEqual([2, true, true])
+  expect(draw.a.source).toContain('d="M50 50 V60"')
+  expect(draw.r.source).toContain('running npm test')
+  expect(draw.r.source).toContain('output D:/s/r-run.log')
+  expect([draw.a.height, draw.r.height]).toEqual([60, 96])
+  // Finished: closed to one line, a check or a cross for its mark, its link still.
+  expect([draw.ok.height, draw.ok.source.includes('class="ok"'), draw.ok.source.includes('class="ring"'), draw.ok.source.includes('class="flow"')]).toEqual([34, true, false, false])
+  expect(draw.bad.source).toContain('class="no failed"')
+  expect(draw.bad.source).toContain('exit 1')
+  expect(draw.r.alt).toBe('Codex · gpt-6.2-sol high · running · 3m · searching hooks · running npm test')
+
+  const root = rootSvg('Opus 5.5 · xhigh', 560, true)
+  expect(root.source).toContain('Claude Code · this session')
+  expect(root.source).toContain('Opus 5.5 · xhigh')
+  expect(root.source).not.toContain('Timeline')
+  expect([root.height, rootSvg('Opus 5.5', 560, false).height]).toEqual([64, 54])
+})
+
+test('the map opens what runs and closes what finished, folds the older finished agents until shown, and sums them up', async () => {
+  const agents = [
+    agent('p', { status: 'completed', startedAt: NOW - 55 * MIN, endedAt: NOW - 30 * MIN }),
+    agent('c', { parentId: 'p', startedAt: NOW - 40 * MIN }),
+    ...[1, 2, 3, 4, 5].map(i => agent(`d${i}`, { status: 'completed', startedAt: NOW - 50 * MIN, endedAt: NOW - i * MIN })),
+    agent('run', { family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', startedAt: NOW - 20 * MIN }),
+  ]
+  const ids = (m: ReturnType<typeof mapRows>) => m.shown.map(r => `${'  '.repeat(r.depth)}${r.agent.id}${r.isOpen ? ' open' : ''}`)
+  // A finished agent stays open while one below it runs; of the five finished leaves the three that ended last stay.
+  const docked = mapRows(agents, {}, false)
+  expect([docked.folded, docked.foldable]).toEqual([2, 2])
+  expect(ids(docked)).toEqual(['p open', '  c open', 'd1', 'd2', 'd3', 'run open'])
+  expect(mapRows(agents, {}, true).shown.length).toBe(8)
+  // The person's choice wins: closing p hides the agent it started; opening d1 shows its details.
+  expect(ids(mapRows(agents, { p: false, d1: true }, false))).toEqual(['p', 'd1 open', 'd2', 'd3', 'run open'])
+  // A branch ends at its last shown agent, not at one folded away.
+  expect(mapRows(agents.slice(0, 7), {}, false).shown.at(-1)?.prefix).toBe('└─ ')
+
+  expect(mapSummary(agents)).toEqual({ text: '2 running · 6 finished' })
+  expect(mapSummary(agents.filter(a => a.id === 'p' || a.id === 'd1'))).toEqual({ text: 'All 2 finished ✓', tone: 'success' })
+  expect(mapSummary([agent('x', { status: 'failed', endedAt: NOW })])).toEqual({ text: '1 finished · 1 failed', tone: 'error' })
+  expect(mapSummary([])).toEqual({ text: 'No agents running yet.' })
+
+  // From 960 px the map has a timeline: 55 minutes on 10-minute ticks, the tree in the first 540 px.
+  expect(timeline(agents, NOW, 900)).toBe(undefined)
+  const tl = timeline(agents, NOW, 1200)
+  expect(tl).toEqual({ t0: NOW - 55 * MIN, now: NOW, x0: 568, x1: 1176, step: 10 * MIN })
+  const head = rootSvg('Opus 5.5', 1200, true, tl).source
+  expect([head.includes('>Timeline</text>'), head.includes('>now</text>'), head.match(/class="tick"/g)?.length]).toEqual([true, true, 6])
+  const run = rowSvg(docked.shown.at(-1)!, NOW, 1200, tl).source
+  expect([run.match(/height="12"/g)?.length, run.match(/class="tick"/g)?.length, run.includes('width="496"')]).toEqual([1, 6, true])
+
+  expect([viewWidth(70), viewWidth(300), viewWidth(10)]).toEqual([560, 2000, 340])
+})
+
+test('the row groups running agents by family and model', async () => {
+  const all = [agent('a'), agent('b'), agent('c', { family: 'codex', model: 'gpt-6.2-sol' }), agent('d', { status: 'completed' })]
+  expect(groups(all).map(g => `${glyphs(g)} ${g.name}`)).toEqual(['●● Sonnet', '■ Sol'])
+})
+
+test('activity and wakes', async () => {
+  expect(spark([0, 10, 10, 40])).toBe('▃▁█')
+  expect(spark([5, 5])).toBe('')
+  expect(wakeWhen({ id: '1', schedule: '1 15 5 12 *', recurring: false, prompt: 'x' })).toBe('15:01')
+  expect(wakeWhen({ id: '2', schedule: '43 */5 * * *', recurring: true, prompt: 'x' })).toBe('every 5 h at :43')
+  expect(wakeWhen({ id: '3', schedule: '7 * * * *', recurring: true, prompt: 'x' })).toBe('every hour at :07')
+  expect(wakeWhen({ id: '4', schedule: '57 8 * * *', recurring: true, prompt: 'x' })).toBe('daily at 08:57')
+  expect(wakeWhen({ id: '5', schedule: '0 9 * * 1-5', recurring: true, prompt: 'x' })).toBe('0 9 * * 1-5')
+})
+
+test('keep warm pings an idle, large, warm cache 3 minutes before it expires, once per expiry, for up to 8 idle hours', () => {
+  const big = { ...warm, recacheTokens: 300_000 }
+  const idle = { busy: false, pings: 0, idleSince: NOW }
+  const plan = warmPlan(big, idle, undefined, NOW)
+  expect(plan).toEqual({ at: NOW + 39 * MIN, expiry: NOW + 42 * MIN })
+  expect(pingDue(plan, idle, NOW + 38 * MIN)).toBe(false)
+  expect(pingDue(plan, idle, NOW + 39 * MIN)).toBe(true)
+  expect(pingDue(plan, { ...idle, pingedFor: NOW + 42 * MIN }, NOW + 40 * MIN)).toBe(false)
+
+  // A ping's later expiry wins over the engine's, in the plan and in what the row shows.
+  const pinged = { ...idle, warmUntil: NOW + 99 * MIN }
+  expect(warmPlan(big, pinged, undefined, NOW)).toEqual({ at: NOW + 96 * MIN, expiry: NOW + 99 * MIN })
+  expect(keptCache(big, pinged)?.expiresAt).toBe(NOW + 99 * MIN)
+  expect(keptCache(big, idle)).toBe(big)
+
+  expect(warmPlan(big, { ...idle, busy: true }, undefined, NOW)).toEqual({ why: 'waiting while Claude works' })
+  expect(warmPlan(big, { busy: false, pings: 0 }, undefined, NOW)).toEqual({ why: 'starts after Claude replies' })
+  expect(warmPlan(warm, idle, 12_000, NOW)).toEqual({ why: 'under 20k tokens, not worth a ping' })
+  expect(warmPlan(big, idle, undefined, NOW + 43 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
+  expect(warmPlan(big, { ...idle, idleSince: NOW - 8 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 8 idle hours' })
+  expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 1 idle hour' })
+  expect(warmPlan(big, { ...idle, stopped: 'stopped after a ping missed the cache' }, undefined, NOW)).toEqual({ why: 'stopped after a ping missed the cache' })
+
+  expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 400 })).toBe(true)
+  expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 3_000, cache_creation_input_tokens: 297_000 })).toBe(false)
+  expect(pingHeld({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })).toBe(false)
+})
