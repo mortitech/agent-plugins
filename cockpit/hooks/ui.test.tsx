@@ -438,7 +438,7 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'c1', backgroundOutputPath: 'C:/t/c1.output' } }))
-  const session = '01a24b4d-dd22-73f1-ac60-735e0adb3de7'
+  const session = '01a24b4d-dd22-7000-8000-000000000001'
   const output = `model: gpt-6-astra\nreasoning effort: high\nsession id: ${session}\n--------\nuser\nfix\n`
   // Its session file sits in the folder of the local day its id (a UUIDv7) was made.
   const made = new Date(parseInt('01a24b4ddd22', 16))

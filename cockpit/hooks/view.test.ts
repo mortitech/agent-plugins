@@ -206,7 +206,7 @@ test("a finished agent's cache stays warm for its tier from its last request, or
 
 test('a finished agent says how to resume it on its own model and effort, only with a session UUID and plain names', async () => {
   const done = { status: 'completed', endedAt: NOW }
-  const S = '01a24b4d-dd22-73f1-ac60-735e0adb3de7'
+  const S = '01a24b4d-dd22-7000-8000-000000000001'
   const codex = agent('r', { ...done, family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', effort: 'high', session: S })
   expect(resumeHint(agent('agent-7', done))).toBe('SendMessage to agent-7')
   expect(resumeHint(codex)).toBe(`codex exec resume ${S} -m gpt-6.2-sol -c model_reasoning_effort="high"`)
@@ -220,14 +220,14 @@ test('a finished agent says how to resume it on its own model and effort, only w
 })
 
 test("a Codex run's header names its session; another model than the launch asked for is kept as asked", async () => {
-  expect(codexHeader('model: gpt-6-astra\nreasoning effort: medium\nsession id: 01a24b4d-dd22-73f1-ac60-735e0adb3de7\n')).toEqual({
+  expect(codexHeader('model: gpt-6-astra\nreasoning effort: medium\nsession id: 01a24b4d-dd22-7000-8000-000000000001\n')).toEqual({
     model: 'gpt-6-astra',
     effort: 'medium',
-    session: '01a24b4d-dd22-73f1-ac60-735e0adb3de7',
+    session: '01a24b4d-dd22-7000-8000-000000000001',
   })
   // Only the header counts: not the prompt below its `user` line, a session id that is not a UUID or a model that is
   // not a plain name.
-  expect(codexHeader('model: gpt-6-astra\nsession id: 01a2-x\nuser\nsession id: 01a24b4d-dd22-73f1-ac60-735e0adb3de7\nmodel: other\n')).toEqual({ model: 'gpt-6-astra', effort: undefined, session: undefined })
+  expect(codexHeader('model: gpt-6-astra\nsession id: 01a2-x\nuser\nsession id: 01a24b4d-dd22-7000-8000-000000000001\nmodel: other\n')).toEqual({ model: 'gpt-6-astra', effort: undefined, session: undefined })
   expect(codexHeader('model: gpt; rm -rf ~\nreasoning effort: high now\n')).toEqual({ model: undefined, effort: undefined, session: undefined })
   const run = agent('r', { family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', effort: 'medium' })
   const read = withHeader(run, { model: 'gpt-6-astra', effort: 'medium', session: 's' })
@@ -255,7 +255,7 @@ test("a Codex session file's last token count gives its last request's time and 
   // A resume that ends before it logs a count does not take the earlier run's.
   expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22))).toEqual({})
   expect(codexLastRequest('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity)).toEqual({})
-  expect(sessionStart('01a24b4d-dd22-73f1-ac60-735e0adb3de7')).toBe(Date.UTC(2026, 11, 6, 12, 22, 3, 810))
+  expect(sessionStart('01a24b4d-dd22-7000-8000-000000000001')).toBe(Date.UTC(2026, 11, 6, 12, 22, 3, 810))
   expect(sessionStart('5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f')).toBe(undefined)
 })
 
@@ -293,7 +293,7 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
   // resume it, and the model its launch asked for in the warning colour.
   expect(draw.bad.source).toContain(`failed 1m ago<tspan class="success"> · warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
   const badRow = shown.find(r => r.agent.id === 'bad')!
-  const S = '01a24b4d-dd22-73f1-ac60-735e0adb3de7'
+  const S = '01a24b4d-dd22-7000-8000-000000000001'
   const open = rowSvg({ ...badRow, isOpen: true, agent: { ...badRow.agent, session: S, model: 'gpt-6-astra', asked: 'gpt-6.2-sol' } }, NOW, 560).source
   expect(open).toContain('text-anchor="end">failed 1m ago · took 7m</text>')
   expect(open).toContain(`><tspan class="success">warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
