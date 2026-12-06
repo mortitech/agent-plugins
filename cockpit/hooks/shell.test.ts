@@ -148,6 +148,8 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   expect(await families('if (claude -p check); then echo yes; fi')).toEqual(['claude'])
   expect(await families('time (codex exec hi)')).toEqual(['codex'])
   expect(await families('echo $(pwd)#fragment; claude -p check')).toEqual(['claude'])
+  expect(await families('(echo ok)# note; claude -p fake')).toEqual([])
+  expect(await families('echo $((1+2))#x; claude -p check')).toEqual(['claude'])
   launch['D:/repo/f.sh'] = 'codex exec go > report.log\n'
   expect((await run('bash f.sh $(date +%F)')).map(f => f.name)).toEqual([undefined])
 })

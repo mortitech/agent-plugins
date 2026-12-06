@@ -32,20 +32,25 @@ function code(text: string): string {
   const lines = text.split(/\r?\n/)
   const kept: string[] = []
   let q: string | null = null
+  const opened: boolean[] = [] // per open paren: does it open a substitution ($( <( >( ) rather than a group?
+  let closedSub = false
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? ''
     let end = line.length
     let mask = ''
     for (let k = 0; k < line.length; k++) {
       const c = line[k] ?? ''
-      // A # that starts a word: after a space or an operator, as in `true;# note`. Not after ), which may close a
-      // substitution inside a word, as in $(pwd)#x.
-      if (q === null && c === '#' && (k === 0 || /[\s;&|(<>]/.test(line[k - 1] ?? ''))) {
+      // A # that starts a word: after a space, an operator or a group's ), as in `true;# note` or `(true)# note`. Not
+      // after the ) of a substitution inside a word, as in $(pwd)#x.
+      const prev = line[k - 1] ?? ''
+      if (q === null && c === '#' && (k === 0 || /[\s;&|(<>]/.test(prev) || (prev === ')' && !closedSub))) {
         end = k
         break
       }
       if (q === null) {
         if (c === '"' || c === "'") q = c
+        else if (c === '(') opened.push(/[$<>]/.test(prev))
+        else if (c === ')') closedSub = opened.pop() ?? false
         mask += c
       } else if (c === q && !(q === '"' && line[k - 1] === '\\')) {
         q = null
