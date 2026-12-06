@@ -459,13 +459,18 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   })
   let size = output.length
   on('fs.stat', () => ({ value: { kind: 'file', size, mtimeMs: now, isLink: false, version: 1 } }))
-  // A tick's read of the output, held until the test lets it go.
+  // A tick's read of the output, held until the test lets it go; it says when it is held.
   let releaseRead = () => {}
   const readGate = new Promise<void>(r => (releaseRead = r))
+  let reachGate = () => {}
+  const atGate = new Promise<void>(r => (reachGate = r))
   let isHeld = false
   on('fs.read', async (_, e) => {
     if (e.path.endsWith('.jsonl')) return { value: tail }
-    if (isHeld) await readGate
+    if (isHeld) {
+      reachGate()
+      await readGate
+    }
     return { value: output }
   })
   // The test runner has timers; the mod's types leave them out.
@@ -488,7 +493,7 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   isHeld = true
   size += 10
   const tick = clock.advance(5_000)
-  await wait()
+  await atGate
   await $.prompt.submit({ text: '<task-notification>\n<task-id>c1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
   releaseRead()
   await tick
