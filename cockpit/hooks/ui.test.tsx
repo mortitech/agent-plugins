@@ -202,7 +202,12 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   let read = 300_000
   on('command.register', () => ({ value: { command: 'cockpit' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.toast', () => ({ value: undefined }))
+  const toasts: string[] = []
+  let failing = false
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.usage', () => ({
     value: {
@@ -221,7 +226,9 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   on('model.fork', () => {
     forks.push(clock.now())
     const usage = { input_tokens: 20, output_tokens: 2, cache_read_input_tokens: read, cache_creation_input_tokens: read > 0 ? 300 : 300_000 }
-    return { value: { isAnswered: true, text: 'ok', usage } }
+    if (!failing) return { value: { isAnswered: true as const, text: 'ok', usage } }
+    const none = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    return { value: { isAnswered: false as const, reason: 'api-error' as const, status: 529, error: 'overloaded' as const, usage: none } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -282,6 +289,22 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await hours(2)
   expect(forks.length).toBe(1)
   expect((await pane()).cache).toMatch(/ · keep warm: stopped after a ping missed the cache$/)
+
+  // A ping that fails stops keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await again.press({ key: 'keepWarm' })
+  await again.press({ key: 'keepWarm' })
+  await again.unmount()
+  forks.length = 0
+  toasts.length = 0
+  read = 300_000
+  failing = true
+  await turn('t4')
+  await hours(2)
+  expect(forks.length).toBe(1)
+  expect((await pane()).cache).toMatch(/ · keep warm: stopped after a ping failed \(api-error\)$/)
+  expect(toasts).toEqual([expect.stringMatching(/^The prompt cache expires at \d\d:\d\d, in 3 min$/)])
+  failing = false
 
   // Another session switches it off: this one follows within a tick.
   store.set('keepWarm', false)

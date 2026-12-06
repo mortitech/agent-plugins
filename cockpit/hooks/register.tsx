@@ -342,6 +342,8 @@ async function ping($: EngineInterface, expiry: number, ttl: '5m' | '1h') {
     if (u !== undefined && pingHeld(u)) await update($, warm, w => ({ ...w, pings: w.pings + 1, warmUntil: start + LIFETIME[ttl] }))
     // A ping that wrote the conversation again would do so each time: stop for this session.
     else if (u !== undefined && u.cache_creation_input_tokens > 0) await update($, warm, w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))
+    // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry; an interrupted one gives way to the new turn.
+    else if (r.isAnswered || r.reason !== 'aborted') await update($, warm, w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))
   } finally {
     pinging = false
   }

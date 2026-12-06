@@ -102,7 +102,7 @@ export const toastDue = (cache: CacheFigures | null, now: number, warnedFor?: nu
 export const KEEP_ALIVE = 'Keep-alive check from the cockpit plugin. Reply with the single word ok. You have no tools; answer straight away without thinking it over.'
 const LEAD = { '1h': 3 * MINUTE, '5m': MINUTE }
 // How long an idle stretch is kept warm: past it, the pings would cost more than the re-cache they save.
-// A 1-hour read costs about 1/40 of its re-cache; a 5-minute one is read every 4 minutes, so it stops sooner.
+// On Opus 5.5 and Sonnet 5.5 a 1-hour read costs about 1/40 of its re-cache; a 5-minute one is read every 4 minutes, so it stops sooner.
 export const IDLE_CAP = { '1h': 8 * 60 * MINUTE, '5m': 60 * MINUTE }
 export const MIN_CONTEXT = 20_000
 
