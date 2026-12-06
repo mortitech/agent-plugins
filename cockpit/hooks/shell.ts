@@ -10,6 +10,13 @@ type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: n
 const DEPTH = 4
 const READS = 12
 
+// Whether the character at j is escaped: an odd run of backslashes before it (\\ is one literal backslash).
+const isEscaped = (s: string, j: number) => {
+  let n = 0
+  while (s[j - 1 - n] === '\\') n++
+  return n % 2 === 1
+}
+
 // The text with what is inside quotes blanked out, so separators, pipes and redirects are found only outside quotes.
 export function bare(s: string): string {
   let out = ''
@@ -17,9 +24,9 @@ export function bare(s: string): string {
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? ''
     if (q === null) {
-      if (c === '"' || c === "'") q = c
+      if ((c === '"' || c === "'") && !isEscaped(s, i)) q = c
       out += c
-    } else if (c === q && !(q === '"' && s[i - 1] === '\\')) {
+    } else if (c === q && !(q === '"' && isEscaped(s, i))) {
       q = null
       out += c
     } else out += '_'
@@ -46,17 +53,16 @@ function code(text: string): string {
       // A # that starts a word: after an unescaped space or operator, or a group's ), as in `true;# note` or
       // `(true)# note`. Not after the ) of a substitution inside a word, as in $(pwd)#x, nor an escaped one, as in x\)#y.
       const prev = line[k - 1] ?? ''
-      const isEscaped = line[k - 2] === '\\'
-      if (q === null && c === '#' && (k === 0 || (/[\s;&|(<>]/.test(prev) && !isEscaped) || groupEnd === k - 1)) {
+      if (q === null && c === '#' && (k === 0 || (/[\s;&|(<>]/.test(prev) && !isEscaped(line, k - 1)) || groupEnd === k - 1)) {
         end = k
         break
       }
       if (q === null) {
-        if (c === '"' || c === "'") q = c
-        else if (c === '(' && prev !== '\\') opened.push(/[$<>]/.test(prev))
-        else if (c === ')' && prev !== '\\' && !(opened.pop() ?? false)) groupEnd = k
+        if ((c === '"' || c === "'") && !isEscaped(line, k)) q = c
+        else if (c === '(' && !isEscaped(line, k)) opened.push(/[$<>]/.test(prev))
+        else if (c === ')' && !isEscaped(line, k) && !(opened.pop() ?? false)) groupEnd = k
         mask += c
-      } else if (c === q && !(q === '"' && line[k - 1] === '\\')) {
+      } else if (c === q && !(q === '"' && isEscaped(line, k))) {
         q = null
         mask += c
       } else mask += '_'

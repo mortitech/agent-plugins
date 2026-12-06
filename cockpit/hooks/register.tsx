@@ -230,7 +230,7 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, 
 // A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.family !== 'codex' || r.outputPath === undefined) return r
-  if (r.endedAt !== undefined) return settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.endedAt)
+  if (r.endedAt !== undefined) return settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
@@ -247,15 +247,15 @@ const settled = new Set<string>()
 const settling = new Set<string>()
 const failed = new Map<string, number>()
 const FAILS = 3
-// A finished Codex run: its header if no tick read it, then its session file's last model request before its end.
-async function settle($: EngineInterface, r: Agent, outputPath: string, endedAt: number): Promise<Agent> {
+// A finished Codex run: its header if no tick read it, then its session file's last model request while it ran.
+async function settle($: EngineInterface, r: Agent, outputPath: string, startedAt: number, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
     if (r.session === undefined) done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
     if (done.session === undefined || done.resumable === false) return done
-    return { ...done, ...(await lastRequest($, done.session, endedAt)) }
+    return { ...done, ...(await lastRequest($, done.session, startedAt, endedAt)) }
   } catch (e) {
     // A failed read is tried again on the next ticks, FAILS times in all; then the card keeps what was read.
     const n = (failed.get(v) ?? 0) + 1
@@ -272,16 +272,17 @@ async function settle($: EngineInterface, r: Agent, outputPath: string, endedAt:
 const ROLLOUT = 65_536
 // A Codex session's file, CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl, in the folder of the local
 // day it started, which its id (a UUIDv7) carries: a resumed session goes on in the file it started.
-async function lastRequest($: EngineInterface, session: string, until: number) {
+async function lastRequest($: EngineInterface, session: string, from: number, until: number) {
   const started = sessionStart(session)
   if (started === undefined) return {}
   const home = (await $.env.get('CODEX_HOME')) ?? `${(await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))}/.codex`
   const d = new Date(started)
   const dir = `${home}/sessions/${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
   const file = (await $.fs.list(dir)).find(f => f.name.endsWith(`-${session}.jsonl`))
-  if (file === undefined) return {}
+  // Not there yet: a failed read, tried again as one is.
+  if (file === undefined) throw new Error(`no session file for ${session}`)
   const offset = Math.max(0, file.size - ROLLOUT)
-  return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }), until)
+  return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }), from, until)
 }
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
@@ -354,7 +355,7 @@ async function refresh($: EngineInterface, readPct?: number) {
 
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
-  const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]) }] as const])))
+  const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
   await update($, runs, list => {
@@ -366,6 +367,8 @@ async function refresh($: EngineInterface, readPct?: number) {
         const { asked: _, ...was } = r
         const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize }
+        // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
+        if (!w.isFinal) return heard
         // A finished card took its one read: neither it nor what it becomes is read again.
         const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))

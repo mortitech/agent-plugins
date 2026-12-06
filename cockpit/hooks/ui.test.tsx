@@ -453,10 +453,23 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   on('fs.list', (_, e) => {
     const path = e.path.replace(/\\/g, '/')
     lists.push(path)
-    return { value: path === dir ? [{ name: `rollout-2026-12-06T13-22-03-${session}.jsonl`, kind: 'file' as const, size: tail.length, mtimeMs: now, isLink: false }] : [] }
+    // The first listing comes before the session file is there.
+    const file = { name: `rollout-2026-12-06T13-22-03-${session}.jsonl`, kind: 'file' as const, size: tail.length, mtimeMs: now, isLink: false }
+    return { value: path === dir && lists.length > 1 ? [file] : [] }
   })
-  on('fs.stat', () => ({ value: { kind: 'file', size: output.length, mtimeMs: now, isLink: false, version: 1 } }))
-  on('fs.read', (_, e) => ({ value: e.path.endsWith('.jsonl') ? tail : output }))
+  let size = output.length
+  on('fs.stat', () => ({ value: { kind: 'file', size, mtimeMs: now, isLink: false, version: 1 } }))
+  // A tick's read of the output, held until the test lets it go.
+  let releaseRead = () => {}
+  const readGate = new Promise<void>(r => (releaseRead = r))
+  let isHeld = false
+  on('fs.read', async (_, e) => {
+    if (e.path.endsWith('.jsonl')) return { value: tail }
+    if (isHeld) await readGate
+    return { value: output }
+  })
+  // The test runner has timers; the mod's types leave them out.
+  const wait = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix" > D:/s/fix.log', description: 'Fix', run_in_background: true })
   await clock.advance(5_000)
@@ -469,11 +482,20 @@ test("a Codex run warns when another model answers than its launch asked for; fi
 
   // Finished: warm until about an hour after its last request (~, as its time is logged after the response), with
   // that request's context, read once.
+  // It finishes while a tick reads its grown output: that read gives the card its header alone, and a later tick its
+  // finished read. The session file is not listed at first; it is listed again on the next tick, and then left alone.
   await clock.advance(MIN)
+  isHeld = true
+  size += 10
+  const tick = clock.advance(5_000)
+  await wait()
   await $.prompt.submit({ text: '<task-notification>\n<task-id>c1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
-  await clock.advance(5_000)
-  await clock.advance(5_000)
-  expect(lists).toEqual([dir])
+  releaseRead()
+  await tick
+  await wait()
+  isHeld = false
+  for (let i = 0; i < 3; i++) await clock.advance(5_000)
+  expect(lists).toEqual([dir, dir])
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra high asked gpt-6\.2-sol · done <1m ago · took 1m · warm until ~\d\d:\d\d · 34k ctx · Fix · exit 0$/)
   expect((await after.find({ type: 'Text', text: /^ · warm until/ }))?.props.color).toBe('success')

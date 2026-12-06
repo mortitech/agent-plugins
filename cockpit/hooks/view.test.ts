@@ -183,8 +183,8 @@ test("a finished agent's cache stays warm for its tier from its last request, or
   expect(warmth(done, NOW, '5m')).toEqual({ text: `warm until ~${clockTime(NOW + 3 * MIN)}`, isWarm: true })
   expect(warmth({ ...done, family: 'codex', type: 'Codex' }, NOW, '5m')?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)}`)
   // Cold once the tier has passed; the context size beside it either way; nothing while it runs.
-  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toEqual({ text: 'cold · ≤182k ctx', isWarm: false })
-  expect(warmth({ ...done, contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · ≤34k ctx`)
+  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toEqual({ text: 'cold · ≤183k ctx', isWarm: false })
+  expect(warmth({ ...done, contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · ≤35k ctx`)
   expect(warmth({ ...done, family: 'codex', type: 'Codex', contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · 34k ctx`)
   // A last request whose tier the engine did not report is an estimate too.
   expect(warmth({ ...done, lastAt: NOW - 4 * MIN }, NOW, '5m')?.text).toBe(`warm until ~${clockTime(NOW + MIN)}`)
@@ -248,11 +248,13 @@ test("a Codex session file's last token count gives its last request's time and 
     '{"timestamp":"2026-12-06T12:26:01.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
     '',
   ].join('\n')
-  expect(codexLastRequest(tail, Infinity)).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
+  expect(codexLastRequest(tail, 0, Infinity)).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
   // A later resume writes on in the same file: a card takes only what its own run logged, up to its end.
-  expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 22))).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
-  expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 10))).toEqual({})
-  expect(codexLastRequest('{"type":"event_msg","payload":{"type":"token_count","info":null}}', Infinity)).toEqual({})
+  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 22))).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
+  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 10))).toEqual({})
+  // A resume that ends before it logs a count does not take the earlier run's.
+  expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22))).toEqual({})
+  expect(codexLastRequest('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity)).toEqual({})
   expect(sessionStart('01a24b4d-dd22-73f1-ac60-735e0adb3de7')).toBe(Date.UTC(2026, 11, 6, 12, 22, 3, 810))
   expect(sessionStart('5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f')).toBe(undefined)
 })

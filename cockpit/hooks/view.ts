@@ -18,7 +18,8 @@ export const clockTime = (ms: number) => {
   const d = new Date(ms)
   return `${two(d.getHours())}:${two(d.getMinutes())}`
 }
-const tokens = (n: number) => (n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
+// A token count in k or M, to the nearest unit, or up where it is a bound (Math.ceil).
+const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n / 100_000) / 10}M` : n >= 1000 ? `${round(n / 1000)}k` : String(n))
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export const firstLine = (s: string) => (s.split('\n', 1)[0] ?? '').trim()
 
@@ -182,10 +183,11 @@ export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agen
 // When a Codex session started, from its id where that is a UUIDv7 (its first 48 bits, milliseconds since the epoch).
 export const sessionStart = (id: string) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id) ? parseInt(id.replace(/-/g, '').slice(0, 12), 16) : undefined)
 
-// A Codex session file's last model request up to `until` (the run's end: a later resume writes on in the same
-// file), from the token count it logs after each: when it was logged, after the response, so later than the request
-// began (the map marks the time it gives with ~), and its context, its input and output.
-export function codexLastRequest(tail: string, until: number): { lastAt?: number; contextTokens?: number } {
+// A Codex session file's last model request between `from` and `until` (the run's start and end: an earlier run and
+// a later resume write in the same file), from the token count it logs after each: when it was logged, after the
+// response, so later than the request began (the map marks the time it gives with ~), and its context, its input and
+// output.
+export function codexLastRequest(tail: string, from: number, until: number): { lastAt?: number; contextTokens?: number } {
   const lines = tail.split('\n')
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i] ?? ''
@@ -194,7 +196,7 @@ export function codexLastRequest(tail: string, until: number): { lastAt?: number
       const e = JSON.parse(line)
       const u = e.payload?.info?.last_token_usage
       const at = Date.parse(e.timestamp)
-      if (u && !Number.isNaN(at) && at <= until) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
+      if (u && at >= from && at <= until) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
     } catch {
       // The tail's first line may start mid-line.
     }
@@ -279,7 +281,7 @@ export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): 
   if (from === undefined) return undefined
   const isExact = a.lastAt !== undefined && a.ttl !== undefined
   const until = from + LIFETIME[a.ttl ?? (a.family === 'codex' ? '1h' : ttl)]
-  const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? '≤' : ''}${tokens(a.contextTokens)} ctx` : ''
+  const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? `≤${tokens(a.contextTokens, Math.ceil)}` : tokens(a.contextTokens)} ctx` : ''
   return until > now ? { text: `warm until ${isExact ? '' : '~'}${clockTime(until)}${ctx}`, isWarm: true } : { text: `cold${ctx}`, isWarm: false }
 }
 

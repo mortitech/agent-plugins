@@ -164,6 +164,10 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   // An escaped bracket is part of the word, so is the # after it.
   expect(await families('echo literal\\)#suffix; claude -p check')).toEqual(['claude'])
   expect(await families('echo literal\\(x; claude -p check')).toEqual(['claude'])
+  // Two backslashes are one literal backslash: the space after them starts a word, so the # starts a comment;
+  // an escaped quote opens no quoted text.
+  expect(await families('echo literal\\\\ # comment; claude -p fake')).toEqual([])
+  expect(await families('echo \\" ; claude -p check')).toEqual(['claude'])
   launch['D:/repo/f.sh'] = 'codex exec go > report.log\n'
   expect((await run('bash f.sh $(date +%F)')).map(f => f.name)).toEqual([undefined])
 })
