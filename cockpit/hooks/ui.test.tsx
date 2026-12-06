@@ -148,7 +148,8 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   const ended = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command "Fix map labels" completed (exit code 1)</summary>\n</task-notification>'
   await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toBe('Codex · gpt-6.2-sol high · failed <1m ago · took 2m · Fix map labels · exit 1')
+  // Finished, it says until when its cache stays warm: an hour from its end, as its header names no session to read.
+  expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol high · failed <1m ago · took 2m · warm until ~\d\d:\d\d · Fix map labels · exit 1$/)
   await after.unmount()
   expect(opened).toEqual(['cockpit', 'cockpit'])
 })
@@ -389,7 +390,7 @@ test('a Claude CLI run started from a shell is on the map until its background t
   on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b2', backgroundOutputPath: 'C:/t/b2.output' } }))
 
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
-  const command = 'claude -p --model claude-opus-5-5 --effort high "Review the diff" > review.md'
+  const command = 'claude -p --model claude-opus-5-5 --effort high --session-id 5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f "Review the diff" > review.md'
   await $.tool.call({ tool: 'Bash', command, description: 'Opus review', run_in_background: true })
   await clock.advance(5_000)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -404,8 +405,72 @@ test('a Claude CLI run started from a shell is on the map until its background t
   const ended = '<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n<summary>Background command "Opus review" completed (exit code 0)</summary>\n</task-notification>'
   await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toBe('Claude CLI · Opus 5.5 high · done <1m ago · took 1m · Opus review · exit 0')
+  expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago · took 1m · warm until ~\d\d:\d\d · Opus review · exit 0$/)
+  // Opened, it says how to resume it: its session, on its own model and effort.
+  await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Claude CLI Opus review')?.key) })
+  expect((await after.find({ type: 'Text', text: /--resume/ }))?.text.trim()).toBe('claude -p --resume 5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f --model claude-opus-5-5 --effort high')
   await after.unmount()
+})
+
+test("a Codex run warns when another model answers than its launch asked for; finished, its session file gives its last request's time and context", async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'c1', backgroundOutputPath: 'C:/t/c1.output' } }))
+  const session = '01a24b4d-dd22-73f1-ac60-735e0adb3de7'
+  const output = `model: gpt-6-astra\nreasoning effort: high\nsession id: ${session}\n--------\nuser\nfix\n`
+  // Its session file sits in the folder of the local day its id (a UUIDv7) was made.
+  const made = new Date(parseInt('01a24b4ddd22', 16))
+  const dir = `C:/Users/me/.codex/sessions/${made.getFullYear()}/${String(made.getMonth() + 1).padStart(2, '0')}/${String(made.getDate()).padStart(2, '0')}`
+  const tail = [
+    '{"timestamp":"2026-12-05T13:00:20.000Z","type":"event_msg","payload":{"type":"agent_message"}}',
+    JSON.stringify({ timestamp: new Date(now + 30_000).toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } }),
+    '{"timestamp":"2026-12-05T13:00:40.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
+  ].join('\n')
+  const lists: string[] = []
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Users/me' : undefined }))
+  on('fs.list', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    lists.push(path)
+    return { value: path === dir ? [{ name: `rollout-2026-12-06T13-22-03-${session}.jsonl`, kind: 'file' as const, size: tail.length, mtimeMs: now, isLink: false }] : [] }
+  })
+  on('fs.stat', () => ({ value: { kind: 'file', size: output.length, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('.jsonl') ? tail : output }))
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix" > D:/s/fix.log', description: 'Fix', run_in_background: true })
+  await clock.advance(5_000)
+
+  // Running: the model its header names, in the warning tone, with the one it was asked for.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toBe('Codex · gpt-6-astra high asked gpt-6.2-sol · running · <1m · Fix')
+  expect((await pane.find({ type: 'Text', text: /^ · gpt-6-astra high asked gpt-6\.2-sol$/ }))?.props.color).toBe('warning')
+  await pane.unmount()
+
+  // Finished: warm until an hour after its last request (no ~), with that request's context, read once.
+  await clock.advance(MIN)
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>c1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await clock.advance(5_000)
+  await clock.advance(5_000)
+  expect(lists).toEqual([dir])
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra high asked gpt-6\.2-sol · done <1m ago · took 1m · warm until \d\d:\d\d · 34k ctx · Fix · exit 0$/)
+  expect((await after.find({ type: 'Text', text: /^ · warm until/ }))?.props.color).toBe('success')
+  await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Codex Fix')?.key) })
+  expect((await after.find({ type: 'Text', text: /exec resume/ }))?.text.trim()).toBe(`codex exec resume ${session} -m gpt-6-astra -c model_reasoning_effort="high"`)
+  await after.unmount()
+
+  // The desktop draws the same: the model in its warning colour, the warm time in its own, how to resume it when open.
+  const drawn = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const source = String((await drawn.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.source)
+  expect(source).toContain('<tspan class="warning">gpt-6-astra · high · asked gpt-6.2-sol</tspan>')
+  expect(source).toMatch(/<tspan class="success"> · warm until \d\d:\d\d · 34k ctx<\/tspan>/)
+  expect(source).toContain(`codex exec resume ${session}`)
+  await drawn.unmount()
 })
 
 test('a run whose launcher the command writes itself is on the map once the command has written it', async ($, on) => {
@@ -570,7 +635,8 @@ test('a watched call follows a launcher named by a variable or started by anothe
   })
   const lines = async (text: RegExp) => {
     const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-    const found = (await pane.findAll({ type: 'Text', text })).map(t => t.text?.trimEnd())
+    // An agent's line, not the runs inside it in their own tones.
+    const found = (await pane.findAll({ type: 'Text', text })).filter(t => t.props.wrap === 'truncate-end').map(t => t.text?.trimEnd())
     await pane.unmount()
     return found
   }
@@ -664,7 +730,8 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
     $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n<status>${status}</status>\n<summary>(exit code ${exit})</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
   const lines = async (text: RegExp) => {
     const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-    const found = (await pane.findAll({ type: 'Text', text })).map(t => t.text?.trimEnd())
+    // An agent's line, not the runs inside it in their own tones.
+    const found = (await pane.findAll({ type: 'Text', text })).filter(t => t.props.wrap === 'truncate-end').map(t => t.text?.trimEnd())
     await pane.unmount()
     return found
   }

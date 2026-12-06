@@ -6,13 +6,14 @@ import { COLORS, sessionBody } from './rows'
 import { findRuns, stem } from './shell'
 import type { Found } from './shell'
 import {
-  agentLine,
+  agentParts,
   bar,
   cacheRow,
   cacheView,
   clockTime,
   codexActivity,
   codexHeader,
+  codexLastRequest,
   contextRow,
   firstLine,
   glyphs,
@@ -32,14 +33,17 @@ import {
   notice,
   pingDue,
   pingHeld,
+  resumeHint,
   rootSvg,
   rowSvg,
+  sessionStart,
   spark,
   timeline,
   toastDue,
   viewWidth,
   wakeWhen,
   warmPlan,
+  withHeader,
 } from './view'
 import type { Renewal, SessionProps, Shown } from './view'
 
@@ -162,6 +166,8 @@ const cards = (found: Found[], call: Call): Agent[] =>
       status: 'running',
       startedAt: call.startedAt,
       samples: [],
+      ...(f.session ? { session: f.session } : {}),
+      ...(f.resumable === false ? { resumable: false as const } : {}),
     }
   })
 
@@ -220,17 +226,44 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 // What makes a card the same run as when its output was read.
 const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort].join('|') : '')
 
-// A running background Codex run's output file: the model and effort its header names, and its latest step. A Claude
-// CLI run writes its answer only at the end, so its file says nothing while it runs.
+// A running background Codex run's output file: the model, effort and session its header names, and its latest step.
+// A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
-  if (r.family !== 'codex' || r.outputPath === undefined || r.endedAt !== undefined) return r
+  if (r.family !== 'codex' || r.outputPath === undefined) return r
+  if (r.endedAt !== undefined) return settled.has(r.id) ? r : settle($, r, r.outputPath)
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
   const head = (r.outputSize ?? 0) < HEAD || size < (r.outputSize ?? 0) ? codexHeader(await $.fs.read(r.outputPath, { length: HEAD })) : {}
   const offset = Math.max(0, size - TAIL)
   const activity = codexActivity(await $.fs.read(r.outputPath, { offset, length: size - offset })) ?? r.activity
-  return { ...r, model: head.model ?? r.model, effort: head.effort ?? r.effort, activity, outputSize: size }
+  return { ...withHeader(r, head), activity, outputSize: size }
+}
+
+// The finished Codex runs already read once (kept in the module: a reload reads each again).
+const settled = new Set<string>()
+// A finished Codex run, read once: its header if no tick read it, then its session file's last model request.
+async function settle($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
+  settled.add(r.id)
+  const done = r.session === undefined ? withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD }))) : r
+  if (done.session === undefined || done.resumable === false) return done
+  return { ...done, ...(await lastRequest($, done.session).catch(() => ({}))) }
+}
+
+// How much of a Codex session file's end is read for its last token count.
+const ROLLOUT = 65_536
+// A Codex session's file, CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl, in the folder of the local
+// day it started, which its id (a UUIDv7) carries: a resumed session goes on in the file it started.
+async function lastRequest($: EngineInterface, session: string) {
+  const started = sessionStart(session)
+  if (started === undefined) return {}
+  const home = (await $.env.get('CODEX_HOME')) ?? `${(await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))}/.codex`
+  const d = new Date(started)
+  const dir = `${home}/sessions/${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  const file = (await $.fs.list(dir)).find(f => f.name.endsWith(`-${session}.jsonl`))
+  if (file === undefined) return {}
+  const offset = Math.max(0, file.size - ROLLOUT)
+  return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }))
 }
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
@@ -273,6 +306,9 @@ async function refresh($: EngineInterface, readPct?: number) {
       startedAt: a.startTime,
       endedAt: ENDED.has(a.status) ? (before?.endedAt ?? now) : undefined,
       samples: a.tokenSamples,
+      ...(a.lastRequest ? { lastAt: a.lastRequest.at } : {}),
+      ...(a.lastRequest?.cacheTtl ? { ttl: a.lastRequest.cacheTtl } : {}),
+      ...(a.tokenCount > 0 ? { contextTokens: a.tokenCount } : {}),
     }
   })
   // An agent gone from the engine's list stays as finished until KEEP has passed.
@@ -301,13 +337,18 @@ async function refresh($: EngineInterface, readPct?: number) {
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]) }] as const])))
-  // A still-running card takes only what its output said; the rest (its task, its end) may have changed meanwhile. A
-  // card replaced during the read (another run, file, model or effort under the same id) takes nothing from it.
+  // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
+  // during the read (another run, file, model or effort under the same id) takes nothing from it.
   await update($, runs, list => {
     const kept = list
       .map(r => {
         const w = seen.get(r.id)
-        return r.endedAt === undefined && w?.from === sameRun(r) ? { ...r, model: w.read.model, effort: w.read.effort, activity: w.read.activity, outputSize: w.read.outputSize } : r
+        if (w?.from !== sameRun(r)) return r
+        const { model, effort, session, asked, lastAt, contextTokens } = w.read
+        const heard = { model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}) }
+        return r.endedAt === undefined
+          ? { ...r, ...heard, activity: w.read.activity, outputSize: w.read.outputSize }
+          : { ...r, ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
       })
       .filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
     return seen.size === 0 && kept.length === list.length ? list : kept
@@ -587,7 +628,7 @@ export const register: Register = on => {
             {shown.map(r => (
               <Box flexDirection="row">
                 {toggle(r)}
-                <els.Svg {...rowSvg(r, drawnAt, width, tl)} isInteractive />
+                <els.Svg {...rowSvg(r, drawnAt, width, tl, g?.cache?.ttl)} isInteractive />
               </Box>
             ))}
           </Box>
@@ -597,17 +638,33 @@ export const register: Register = on => {
             {shown.map(r => {
               const a = r.agent
               const isDone = isEnded(a)
+              // An open finished agent says under its line how to resume it.
+              const hint = r.isOpen ? resumeHint(a) : undefined
               return (
-                <Box flexDirection="row">
-                  {toggle(r)}
-                  <Text dimColor>{r.prefix}</Text>
-                  <Text color={isDone ? (a.status === 'completed' ? 'success' : 'inactive') : COLOR[a.family]}>
-                    {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
-                  </Text>
-                  <Text dimColor={isDone} wrap="truncate-end">
-                    {agentLine(a, now)}
-                    {isDone ? '' : `  ${spark(a.samples)}`}
-                  </Text>
+                <Box flexDirection="column">
+                  <Box flexDirection="row">
+                    {toggle(r)}
+                    <Text dimColor>{r.prefix}</Text>
+                    <Text color={isDone ? (a.status === 'completed' ? 'success' : 'inactive') : COLOR[a.family]}>
+                      {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
+                    </Text>
+                    <Text wrap="truncate-end">
+                      {agentParts(a, now, g?.cache?.ttl).map((p, i) => (
+                        <Text color={p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
+                          {(i > 0 ? ' · ' : '') + p.text}
+                        </Text>
+                      ))}
+                      {isDone ? '' : `  ${spark(a.samples)}`}
+                    </Text>
+                  </Box>
+                  {hint && (
+                    <Box flexDirection="row">
+                      <Box width={GUTTER} flexShrink={0} />
+                      <Text dimColor wrap="truncate-end">
+                        {`${r.prefix.replace(/├─ $/, '│  ').replace(/└─ $/, '   ')}  ${hint}`}
+                      </Text>
+                    </Box>
+                  )}
                 </Box>
               )
             })}

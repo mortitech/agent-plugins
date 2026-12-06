@@ -37,17 +37,19 @@ const read = async (path: string) => FILES[path]
 const LOG = 'D:/code/shop/.runs'
 
 test('Codex runs are found inside the scripts a command runs, whatever the scripts are called', async () => {
-  // A batch started from PowerShell through Git Bash: two runs, each named, with the model, effort and log its runner uses.
+  // A batch started from PowerShell through Git Bash: two runs, each named, with the model, effort and log its runner
+  // uses; its runner's --ephemeral keeps no session to resume.
   const batch = `& 'C:\\Program Files\\Git\\bin\\bash.exe' -c 'cd ${S} && ./batch-fixes.sh'`
   expect(await findRuns(batch, 'D:/elsewhere', read)).toEqual([
-    { family: 'codex', model: 'gpt-6.2-sol', effort: 'high', name: 'coupon-fix-sol', output: `${LOG}/coupon-fix-sol-run.log` },
-    { family: 'codex', model: 'gpt-6-luna', effort: 'medium', name: 'cart-tests-luna', output: `${LOG}/cart-tests-luna-run.log` },
+    { family: 'codex', model: 'gpt-6.2-sol', effort: 'high', resumable: false, name: 'coupon-fix-sol', output: `${LOG}/coupon-fix-sol-run.log` },
+    { family: 'codex', model: 'gpt-6-luna', effort: 'medium', resumable: false, name: 'cart-tests-luna', output: `${LOG}/cart-tests-luna-run.log` },
   ])
   // One wrapper call from the session's folder, its own output redirected and grepped after.
   const one = `cd ${S} && ./run-codex.sh gift-card-sol gpt-6.2-sol high /d/code/shop/api ${S}/brief.md > gift-card-sol.out 2>&1; grep -E "attempt|^model:" gift-card-sol.out`
-  expect(await findRuns(one, 'D:/elsewhere', read)).toEqual([{ family: 'codex', model: 'gpt-6.2-sol', effort: 'high', name: 'gift-card-sol', output: `${LOG}/gift-card-sol-run.log` }])
-  // codex itself, as before.
+  expect(await findRuns(one, 'D:/elsewhere', read)).toEqual([{ family: 'codex', model: 'gpt-6.2-sol', effort: 'high', resumable: false, name: 'gift-card-sol', output: `${LOG}/gift-card-sol-run.log` }])
+  // codex itself, as before; it keeps its session unless told not to.
   expect(await findRuns('codex exec -m gpt-6.2-sol "fix it" > run.out', 'D:/repo', read)).toEqual([{ family: 'codex', model: 'gpt-6.2-sol', effort: undefined, output: 'D:/repo/run.out' }])
+  expect((await findRuns('codex exec --ephemeral -m gpt-6.2-sol "fix it" > run.out', 'D:/repo', read))[0]?.resumable).toBe(false)
   // Reading or naming a script runs nothing, and a script that never reaches codex is no run.
   for (const command of [`Get-Content ${S}/run-codex.sh`, `cat ${S}/codex-run.sh | head`, 'grep -n codex notes.md', './gradlew test'])
     expect(await findRuns(command, 'D:/repo', read)).toEqual([])
@@ -65,6 +67,13 @@ test('Claude CLI runs (claude -p or --print) are found as Codex runs are, with t
   const exe = '& "C:\\Users\\me\\AppData\\Roaming\\Claude\\claude-code\\2.1.335\\claude.exe" -p "Reply ok." --model claude-haiku-5-5 --max-turns 1'
   expect(await findRuns(exe, 'D:/repo', read)).toEqual([{ family: 'claude', model: 'claude-haiku-5-5', effort: undefined, output: undefined }])
   expect(await findRuns('claude --print --model sonnet < brief.md', 'D:/repo', read)).toEqual([{ family: 'claude', model: 'sonnet', effort: undefined, output: undefined }])
+  // Its session: the id it is given or resumes; a forked resume gets one of its own; one kept on no disk is not resumable.
+  const id = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  expect((await findRuns(`claude -p --session-id ${id} --model claude-opus-5-5 "go"`, 'D:/repo', read))[0]?.session).toBe(id)
+  expect((await findRuns(`claude -p --resume=${id} "fix"`, 'D:/repo', read))[0]?.session).toBe(id)
+  expect((await findRuns(`claude -p -r ${id} "fix"`, 'D:/repo', read))[0]?.session).toBe(id)
+  expect((await findRuns(`claude -p --resume ${id} --fork-session "fix"`, 'D:/repo', read))[0]?.session).toBe(undefined)
+  expect((await findRuns('claude -p --no-session-persistence "go"', 'D:/repo', read))[0]?.resumable).toBe(false)
   // The CLI's other commands, an interactive session, and text that only names it are no run.
   for (const command of ['claude plugin validate cockpit', 'claude --version', 'claude', 'claude --model opus', 'grep -n "claude -p" notes.md', 'echo use claude -p'])
     expect(await findRuns(command, 'D:/repo', read)).toEqual([])

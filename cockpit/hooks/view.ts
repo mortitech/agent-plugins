@@ -156,9 +156,37 @@ export function modelName(id?: string): string {
 // A model with its effort: Opus 5.5 · xhigh.
 export const modelWithEffort = (model?: string, effort?: string | null) => [modelName(model), effort].filter(Boolean).join(' · ')
 
-// The model and effort a Codex run reports in the header it writes first.
-export function codexHeader(head: string): { model?: string; effort?: string } {
-  return { model: /^model:\s*(\S+)/m.exec(head)?.[1], effort: /^reasoning effort:\s*(\w+)/m.exec(head)?.[1] }
+// The model, effort and session id a Codex run reports in the header it writes first.
+export function codexHeader(head: string): { model?: string; effort?: string; session?: string } {
+  return { model: /^model:\s*(\S+)/m.exec(head)?.[1], effort: /^reasoning effort:\s*(\w+)/m.exec(head)?.[1], session: /^session id:\s*(\S+)/m.exec(head)?.[1] }
+}
+
+// A Codex run with what its header says; the model its launch asked for is kept where the header names another.
+export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agent {
+  const asked = r.asked ?? (head.model !== undefined && r.model !== undefined && head.model !== r.model ? r.model : undefined)
+  return { ...r, model: head.model ?? r.model, effort: head.effort ?? r.effort, session: head.session ?? r.session, ...(asked ? { asked } : {}) }
+}
+
+// When a Codex session started, from its id where that is a UUIDv7 (its first 48 bits, milliseconds since the epoch).
+export const sessionStart = (id: string) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id) ? parseInt(id.replace(/-/g, '').slice(0, 12), 16) : undefined)
+
+// A Codex session file's last model request, from the token count it logs after each: when it was logged (just after
+// the request, a little later than it began) and its context, its input and output.
+export function codexLastRequest(tail: string): { lastAt?: number; contextTokens?: number } {
+  const lines = tail.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? ''
+    if (!line.includes('"token_count"')) continue
+    try {
+      const e = JSON.parse(line)
+      const u = e.payload?.info?.last_token_usage
+      const at = Date.parse(e.timestamp)
+      if (u && !Number.isNaN(at)) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
+    } catch {
+      // The tail's first line may start mid-line.
+    }
+  }
+  return {}
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -212,21 +240,62 @@ export function since(ms: number): string {
 export const isActive = (a: Agent) => a.endedAt === undefined && !ENDED.has(a.status) && a.status !== 'idle'
 export const isEnded = (a: Agent) => a.endedAt !== undefined || ENDED.has(a.status)
 
-// An agent's state and time: running · 3m, waiting · 1m, done 2m ago · took 11m.
-export function agentState(a: Agent, now: number): string {
+// An agent's state and time: running · 3m, waiting · 1m, done 2m ago · took 11m (without took where room is short).
+export function agentState(a: Agent, now: number, withTook = true): string {
   if (!isEnded(a)) return `${a.status === 'pending' ? 'starting' : a.status} · ${since(now - a.startedAt)}`
   const end = a.endedAt ?? now
   const word = a.status === 'failed' ? 'failed' : a.status === 'killed' ? 'stopped' : 'done'
-  return `${word} ${since(now - end)} ago · took ${since(end - a.startedAt)}`
+  return `${word} ${since(now - end)} ago${withTook ? ` · took ${since(end - a.startedAt)}` : ''}`
 }
 
 // What an agent works on, and for a finished Codex run its exit code.
 export const agentDetail = (a: Agent) =>
   [a.label, isEnded(a) ? (a.exitCode === undefined ? undefined : `exit ${a.exitCode}`) : a.activity].filter(Boolean).join(' · ')
 
-// One agent's line on the terminal's map: type, model and effort, state and time, task and activity.
-export const agentLine = (a: Agent, now: number) =>
-  [a.type, [modelName(a.model), a.effort].filter(Boolean).join(' '), agentState(a, now), agentDetail(a)].filter(Boolean).join(' · ')
+// An agent's model and effort, and the model its launch asked for where another answered.
+export const agentModel = (a: Agent) => [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' ')
+
+// How long a finished agent's prompt cache stays warm, from its last model request on the tier that request wrote (a
+// Claude agent without one on the session's tier `ttl`, a Codex run an hour), or from its end (~) where that request
+// is unknown; with its last context size.
+export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): { text: string; isWarm: boolean } | undefined {
+  if (!isEnded(a)) return undefined
+  if (a.resumable === false) return { text: 'not resumable', isWarm: false }
+  const from = a.lastAt ?? a.endedAt
+  if (from === undefined) return undefined
+  const until = from + LIFETIME[a.ttl ?? (a.family === 'codex' ? '1h' : ttl)]
+  const ctx = a.contextTokens ? ` · ${tokens(a.contextTokens)} ctx` : ''
+  return until > now ? { text: `warm until ${a.lastAt === undefined ? '~' : ''}${clockTime(until)}${ctx}`, isWarm: true } : { text: `cold${ctx}`, isWarm: false }
+}
+
+// How to continue a finished agent in its own session, on its own model and effort: a Codex or Claude CLI run by its
+// session id, a Claude subagent by SendMessage to its id.
+export function resumeHint(a: Agent): string | undefined {
+  if (!isEnded(a) || a.resumable === false) return undefined
+  if (a.family === 'codex')
+    return a.session && ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
+  if (a.type === 'Claude CLI') return a.session && ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
+  return `SendMessage to ${a.id}`
+}
+
+// One agent's line on the map in parts: type, model and effort (the warning tone where the launch asked for another),
+// state and time, for a finished one how long its cache stays warm (dim once cold), then task and activity.
+export type Part = { text: string; tone?: 'warning' | 'success'; dim?: true }
+export function agentParts(a: Agent, now: number, ttl?: CacheFigures['ttl']): Part[] {
+  const w = warmth(a, now, ttl)
+  const parts: Part[] = [
+    { text: a.type },
+    { text: agentModel(a), ...(a.asked ? { tone: 'warning' as const } : {}) },
+    { text: agentState(a, now) },
+    ...(w ? [w.isWarm ? { text: w.text, tone: 'success' as const } : { text: w.text, dim: true as const }] : []),
+    { text: agentDetail(a) },
+  ]
+  return parts.filter(p => p.text !== '')
+}
+export const agentLine = (a: Agent, now: number, ttl?: CacheFigures['ttl']) =>
+  agentParts(a, now, ttl)
+    .map(p => p.text)
+    .join(' · ')
 
 export type Row = { prefix: string; depth: number; parentId?: string; agent: Agent }
 // The agents as a tree under the main session: each under its parent, one whose parent is not on the map under the main session.
@@ -251,6 +320,19 @@ const HUE = { claude: '#D85A30', codex: '#378ADD', ended: '#888780', done: '#639
 // Rough glyph widths of the 13 px and 12 px text, to clip lines before they run past their card.
 const GLYPH = { t: 7.4, s: 6.8 }
 const fit = (s: string, px: number, glyph: number) => clip(s, Math.max(4, Math.floor(px / glyph)))
+// Parts drawn as one line joined by ' · ', clipped as fit clips it, each part in its tone's colour or dim.
+const spans = (parts: Part[], px: number, glyph: number) => {
+  let left = Math.max(4, Math.floor(px / glyph))
+  let out = ''
+  for (const [i, p] of parts.entries()) {
+    if (left <= 0) break
+    const text = (i > 0 ? ' · ' : '') + p.text
+    const shown = esc(clip(text, left))
+    left -= text.length
+    out += p.tone ? `<tspan class="${p.tone}">${shown}</tspan>` : p.dim ? `<tspan class="dim">${shown}</tspan>` : shown
+  }
+  return out
+}
 // Past this many finished agents the map folds the older ones into a count, until the person shows them.
 export const FOLD_AFTER = 3
 // Cells left of each drawn row for its open/close button.
@@ -343,14 +425,14 @@ const STYLE =
   'text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}.t{fill:#2C2C2A;font-size:13px;font-weight:500}.s{fill:#5F5E5A;font-size:12px;font-weight:400}' +
   '.card{fill:none;stroke:#D3D1C7}.card.ended{stroke-opacity:.55}.root{stroke:#B4B2A9}.rail{fill:none;stroke:#B4B2A9}' +
   `.ok{fill:none;stroke:${HUE.done};stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.no{fill:none;stroke:${HUE.ended};stroke-width:1.6;stroke-linecap:round}.no.failed{stroke:${HUE.failed}}` +
-  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}' +
+  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}.success{fill:#3B6D11}.warning{fill:#BA7517}.dim{fill-opacity:.6}' +
   `.ring{transform-box:fill-box;transform-origin:center;opacity:0;animation:ring 1.6s linear infinite}${RING}` +
   `.kick{transform-box:fill-box;transform-origin:center;animation:kick 1.6s linear infinite}${KICK}` +
   // motion: dash-flow. The link to a running agent streams toward it at a constant speed, two dash periods a
   // second, dash and gap in the library's 3.2 : 2.2 for a 1.5 px line.
   '.flow{fill:none;stroke-width:1.5;stroke-dasharray:4 2.75;animation:flow .5s linear infinite}@keyframes flow{to{stroke-dashoffset:-6.75}}' +
   '@media (prefers-reduced-motion:reduce){.ring{display:none}.kick,.flow{animation:none}.flow{stroke-dasharray:none}}' +
-  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}}'
+  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}.success{fill:#97C459}.warning{fill:#EF9F27}}'
 const svg = (width: number, height: number, body: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><style>${STYLE}</style>${body}</svg>`
 const cardX = (depth: number) => 40 + Math.min(depth, 4) * 28
@@ -376,22 +458,31 @@ export function rootSvg(session: string, width: number, hasRows: boolean, tl?: T
 }
 
 // One agent's row of the map: the tree's lines through it, its card (one line closed; open, its model and task, its
-// step or exit code and its output file), and its bar on the timeline when there is one.
-export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline) {
+// step or exit code, how to resume it and its output file; at the right its state and, once finished, how long its
+// cache stays warm), and its bar on the timeline when there is one. `ttl` is the session's cache tier.
+export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?: CacheFigures['ttl']) {
   const { depth: d, agent: a, isOpen } = r
   const ended = isEnded(a)
   const x = cardX(d)
   const w = treeWidth(width, tl) - x - 4
   const hue = HUE[a.family]
-  const model = [modelName(a.model), a.effort].filter(Boolean).join(' · ')
-  const state = agentState(a, now)
-  const room = w - 38 - state.length * GLYPH.s
-  const details = isOpen
+  const model: Part = { text: [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' · '), ...(a.asked ? { tone: 'warning' as const } : {}) }
+  const warm = warmth(a, now, ttl)
+  // A closed card's one line gives how long it took to the warm time; the open card and the timeline keep it.
+  const state = agentState(a, now, isOpen || warm === undefined)
+  const right: Part[] = [{ text: state }, ...(warm ? [warm.isWarm ? { text: warm.text, tone: 'success' as const } : { text: warm.text, dim: true as const }] : [])]
+  const rightText = right.map(p => p.text).join(' · ')
+  const room = w - 38 - rightText.length * GLYPH.s
+  const hint = resumeHint(a)
+  const details: Part[][] = isOpen
     ? [
-        [model, a.label].filter(Boolean).join(' · '),
-        ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? ''),
-        a.outputPath ? `output ${a.outputPath}` : '',
-      ].filter(Boolean)
+        [model, { text: a.label }],
+        [{ text: ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? '') }],
+        [{ text: hint ?? '' }],
+        [{ text: a.outputPath ? `output ${a.outputPath}` : '' }],
+      ]
+        .map(line => line.filter(p => p.text !== ''))
+        .filter(line => line.length > 0)
     : []
   const h = isOpen ? 32 + 18 * details.length : 28
   const height = h + (isOpen ? 10 : 6)
@@ -415,11 +506,11 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline) {
     : a.status === 'completed'
       ? `<path class="ok" d="M${x + 9.5} ${my} l3 3 l5.5 -6"/>`
       : `<path class="no${a.status === 'failed' ? ' failed' : ''}" d="M${x + 10.5} ${my - 3.5} l7 7 m0 -7 l-7 7"/>`
-  const tip = `<title>${esc([a.type, model, state, a.label, a.activity, a.outputPath].filter(Boolean).join('\n'))}</title>`
+  const tip = `<title>${esc([a.type, model.text, agentState(a, now), warm?.text, a.label, a.activity, hint, a.outputPath].filter(Boolean).join('\n'))}</title>`
   const text = isOpen
     ? `<text class="t${ended ? ' s' : ''}" x="${x + 26}" y="22">${esc(fit(a.type, room, GLYPH.t))}</text>` +
-      details.map((s, i) => `<text class="s" x="${x + 26}" y="${41 + i * 18}">${esc(fit(s, w - 38, GLYPH.s))}</text>`).join('')
-    : `<text class="s" x="${x + 26}" y="18">${esc(fit([a.type, model, agentDetail(a)].filter(Boolean).join(' · '), room, GLYPH.s))}</text>`
+      details.map((line, i) => `<text class="s" x="${x + 26}" y="${41 + i * 18}">${spans(line, w - 38, GLYPH.s)}</text>`).join('')
+    : `<text class="s" x="${x + 26}" y="18">${spans([{ text: a.type }, model, { text: agentDetail(a) }].filter(p => p.text !== ''), room, GLYPH.s)}</text>`
   let bar = ''
   if (tl) {
     // Drawn at the minute, an agent may have started or ended since: it is held at now.
@@ -434,8 +525,8 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline) {
   }
   const body =
     `${bar}${lines}<g>${tip}<rect class="card${ended ? ' ended' : ''}" x="${x}" y="0.5" width="${w}" height="${h - 1}" rx="6"/>${mark}` +
-    `${text}<text class="s" x="${x + w - 12}" y="${isOpen ? 22 : 18}" text-anchor="end">${esc(state)}</text></g>`
-  return { source: svg(width, height, body), alt: agentLine(a, now), width, height }
+    `${text}<text class="s" x="${x + w - 12}" y="${isOpen ? 22 : 18}" text-anchor="end">${spans(right, Infinity, GLYPH.s)}</text></g>`
+  return { source: svg(width, height, body), alt: agentLine(a, now, ttl), width, height }
 }
 
 export type Group = { family: Agent['family']; name: string; count: number }

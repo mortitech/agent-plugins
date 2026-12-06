@@ -48,6 +48,14 @@ export type Agent = {
   exitCode?: number
   // Its end was guessed at a turn's close, which no longer listed its task; the task's own notice replaces it.
   guessed?: true
+  // What resumes a run (its session id) and whether its launch kept none; when its last model request began, the
+  // cache tier that request wrote and its context; the model a Codex launch asked for where its header names another.
+  session?: string
+  resumable?: false
+  lastAt?: number
+  ttl?: '5m' | '1h'
+  contextTokens?: number
+  asked?: string
 }
 
 // A scheduled wake of this session: a cron task or a one-shot wakeup.

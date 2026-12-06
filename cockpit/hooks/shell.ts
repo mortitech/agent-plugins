@@ -1,5 +1,5 @@
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
-export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string }
+export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string; session?: string; resumable?: false }
 type Read = (path: string) => Promise<string | undefined>
 type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number } }
 
@@ -227,16 +227,24 @@ const plain = (v?: string) => {
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
-// program in the first place counts, and only its own options, before a `--`; quoted text is a word like any other.
+// program in the first place counts, and only its own options, before a `--`; quoted text is a word like any other. A
+// Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
+// `--no-session-persistence`) cannot be resumed.
 export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
-  if (name === 'codex' && args.includes('exec')) return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort') }
+  const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
+  if (name === 'codex' && args.includes('exec'))
+    return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
-  if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) return { family: 'claude', model: option(args, '--model'), effort: option(args, '--effort') }
+  if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
+    // A forked resume runs in a new session, under an id of its own.
+    const session = args.includes('--fork-session') ? undefined : option(args, '--session-id', '--resume', '-r')
+    return { family: 'claude', model: option(args, '--model'), effort: option(args, '--effort'), ...(session ? { session } : {}), ...kept('--no-session-persistence') }
+  }
   return null
 }
 
