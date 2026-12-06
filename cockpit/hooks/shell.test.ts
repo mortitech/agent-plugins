@@ -73,6 +73,8 @@ test('Claude CLI runs (claude -p or --print) are found as Codex runs are, with t
   expect((await findRuns(`claude -p --resume=${id} "fix"`, 'D:/repo', read))[0]?.session).toBe(id)
   expect((await findRuns(`claude -p -r ${id} "fix"`, 'D:/repo', read))[0]?.session).toBe(id)
   expect((await findRuns(`claude -p --resume ${id} --fork-session "fix"`, 'D:/repo', read))[0]?.session).toBe(undefined)
+  const fork = '6c1d4f3a-2e3b-4d6c-8f9a-1b2c3d4e5f60'
+  expect((await findRuns(`claude -p --resume ${id} --fork-session --session-id ${fork} "fix"`, 'D:/repo', read))[0]?.session).toBe(fork)
   expect((await findRuns('claude -p --no-session-persistence "go"', 'D:/repo', read))[0]?.resumable).toBe(false)
   // The CLI's other commands, an interactive session, and text that only names it are no run.
   for (const command of ['claude plugin validate cockpit', 'claude --version', 'claude', 'claude --model opus', 'grep -n "claude -p" notes.md', 'echo use claude -p'])
@@ -159,6 +161,9 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   expect(await families('echo $(pwd)#fragment; claude -p check')).toEqual(['claude'])
   expect(await families('(echo ok)# note; claude -p fake')).toEqual([])
   expect(await families('echo $((1+2))#x; claude -p check')).toEqual(['claude'])
+  // An escaped bracket is part of the word, so is the # after it.
+  expect(await families('echo literal\\)#suffix; claude -p check')).toEqual(['claude'])
+  expect(await families('echo literal\\(x; claude -p check')).toEqual(['claude'])
   launch['D:/repo/f.sh'] = 'codex exec go > report.log\n'
   expect((await run('bash f.sh $(date +%F)')).map(f => f.name)).toEqual([undefined])
 })

@@ -1,6 +1,7 @@
 import type { ModelUsage } from 'claude-code'
 
 import type { Agent, CacheFigures, Limit, Wake, Warm } from '../types'
+import { UUID } from './shell'
 
 export type Tone = 'success' | 'warning' | 'error' | 'inactive'
 
@@ -156,23 +157,35 @@ export function modelName(id?: string): string {
 // A model with its effort: Opus 5.5 · xhigh.
 export const modelWithEffort = (model?: string, effort?: string | null) => [modelName(model), effort].filter(Boolean).join(' · ')
 
-// The model, effort and session id a Codex run reports in the header it writes first.
+// The model, effort and session id a Codex run reports in the header it writes first: read only above the prompt
+// (its `user` line), and only plain names and a UUID, as they go into the resume command the map suggests.
 export function codexHeader(head: string): { model?: string; effort?: string; session?: string } {
-  return { model: /^model:\s*(\S+)/m.exec(head)?.[1], effort: /^reasoning effort:\s*(\w+)/m.exec(head)?.[1], session: /^session id:\s*(\S+)/m.exec(head)?.[1] }
+  const header = head.split(/^user\s*$/m)[0] ?? ''
+  const session = /^session id:\s*(\S+)\s*$/m.exec(header)?.[1]
+  return {
+    model: /^model:\s*([\w.:-]+)\s*$/m.exec(header)?.[1],
+    effort: /^reasoning effort:\s*(\w+)\s*$/m.exec(header)?.[1],
+    session: session !== undefined && UUID.test(session) ? session : undefined,
+  }
 }
 
-// A Codex run with what its header says; the model its launch asked for is kept where the header names another.
+// A Codex run with what its header says. The model its launch asked for is kept as asked while the header names
+// another, and dropped once a retry's header names it again.
 export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agent {
-  const asked = r.asked ?? (head.model !== undefined && r.model !== undefined && head.model !== r.model ? r.model : undefined)
-  return { ...r, model: head.model ?? r.model, effort: head.effort ?? r.effort, session: head.session ?? r.session, ...(asked ? { asked } : {}) }
+  const { asked: _, ...rest } = r
+  const launched = r.asked ?? r.model
+  const model = head.model ?? r.model
+  const asked = launched !== undefined && model !== undefined && model !== launched ? launched : undefined
+  return { ...rest, model, effort: head.effort ?? r.effort, session: head.session ?? r.session, ...(asked ? { asked } : {}) }
 }
 
 // When a Codex session started, from its id where that is a UUIDv7 (its first 48 bits, milliseconds since the epoch).
 export const sessionStart = (id: string) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id) ? parseInt(id.replace(/-/g, '').slice(0, 12), 16) : undefined)
 
-// A Codex session file's last model request, from the token count it logs after each: when it was logged (just after
-// the request, a little later than it began) and its context, its input and output.
-export function codexLastRequest(tail: string): { lastAt?: number; contextTokens?: number } {
+// A Codex session file's last model request up to `until` (the run's end: a later resume writes on in the same
+// file), from the token count it logs after each: when it was logged, after the response, so later than the request
+// began (the map marks the time it gives with ~), and its context, its input and output.
+export function codexLastRequest(tail: string, until: number): { lastAt?: number; contextTokens?: number } {
   const lines = tail.split('\n')
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i] ?? ''
@@ -181,7 +194,7 @@ export function codexLastRequest(tail: string): { lastAt?: number; contextTokens
       const e = JSON.parse(line)
       const u = e.payload?.info?.last_token_usage
       const at = Date.parse(e.timestamp)
-      if (u && !Number.isNaN(at)) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
+      if (u && !Number.isNaN(at) && at <= until) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
     } catch {
       // The tail's first line may start mid-line.
     }
@@ -255,27 +268,33 @@ export const agentDetail = (a: Agent) =>
 // An agent's model and effort, and the model its launch asked for where another answered.
 export const agentModel = (a: Agent) => [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' ')
 
-// How long a finished agent's prompt cache stays warm, from its last model request on the tier that request wrote (a
-// Claude agent without one on the session's tier `ttl`, a Codex run an hour), or from its end (~) where that request
-// is unknown; with its last context size.
+// How long a finished agent's prompt cache stays warm: from its last model request on the tier the engine says that
+// request's cache holds, exactly; otherwise an estimate (~) from what is known, its last request or its end, on the
+// session's tier `ttl` for a Claude agent and an hour for a Codex run. With its last context size: a Claude agent's
+// figure counts all its output on top of its last input, so it is at most that (≤).
 export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): { text: string; isWarm: boolean } | undefined {
   if (!isEnded(a)) return undefined
   if (a.resumable === false) return { text: 'not resumable', isWarm: false }
   const from = a.lastAt ?? a.endedAt
   if (from === undefined) return undefined
+  const isExact = a.lastAt !== undefined && a.ttl !== undefined
   const until = from + LIFETIME[a.ttl ?? (a.family === 'codex' ? '1h' : ttl)]
-  const ctx = a.contextTokens ? ` · ${tokens(a.contextTokens)} ctx` : ''
-  return until > now ? { text: `warm until ${a.lastAt === undefined ? '~' : ''}${clockTime(until)}${ctx}`, isWarm: true } : { text: `cold${ctx}`, isWarm: false }
+  const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? '≤' : ''}${tokens(a.contextTokens)} ctx` : ''
+  return until > now ? { text: `warm until ${isExact ? '' : '~'}${clockTime(until)}${ctx}`, isWarm: true } : { text: `cold${ctx}`, isWarm: false }
 }
 
 // How to continue a finished agent in its own session, on its own model and effort: a Codex or Claude CLI run by its
-// session id, a Claude subagent by SendMessage to its id.
+// session id, a Claude subagent by SendMessage to its id. It is a command to paste, so it is given only for a session
+// UUID and plain model and effort names, and not at all rather than without the model or effort it ran on.
+const PLAIN = /^[\w.:[\]-]+$/
 export function resumeHint(a: Agent): string | undefined {
   if (!isEnded(a) || a.resumable === false) return undefined
-  if (a.family === 'codex')
-    return a.session && ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
-  if (a.type === 'Claude CLI') return a.session && ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
-  return `SendMessage to ${a.id}`
+  const isCodex = a.family === 'codex'
+  if (!isCodex && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
+  if (a.session === undefined || !UUID.test(a.session) || ![a.model, a.effort].every(v => v === undefined || PLAIN.test(v))) return undefined
+  return isCodex
+    ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
+    : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
 }
 
 // One agent's line on the map in parts: type, model and effort (the warning tone where the launch asked for another),
@@ -320,6 +339,8 @@ const HUE = { claude: '#D85A30', codex: '#378ADD', ended: '#888780', done: '#639
 // Rough glyph widths of the 13 px and 12 px text, to clip lines before they run past their card.
 const GLYPH = { t: 7.4, s: 6.8 }
 const fit = (s: string, px: number, glyph: number) => clip(s, Math.max(4, Math.floor(px / glyph)))
+// The least a closed card's line keeps for its type, model and task beside its state.
+const LEFT_MIN = 120
 // Parts drawn as one line joined by ' · ', clipped as fit clips it, each part in its tone's colour or dim.
 const spans = (parts: Part[], px: number, glyph: number) => {
   let left = Math.max(4, Math.floor(px / glyph))
@@ -468,16 +489,21 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
   const hue = HUE[a.family]
   const model: Part = { text: [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' · '), ...(a.asked ? { tone: 'warning' as const } : {}) }
   const warm = warmth(a, now, ttl)
-  // A closed card's one line gives how long it took to the warm time; the open card and the timeline keep it.
-  const state = agentState(a, now, isOpen || warm === undefined)
-  const right: Part[] = [{ text: state }, ...(warm ? [warm.isWarm ? { text: warm.text, tone: 'success' as const } : { text: warm.text, dim: true as const }] : [])]
-  const rightText = right.map(p => p.text).join(' · ')
-  const room = w - 38 - rightText.length * GLYPH.s
+  const warmPart: Part | undefined = warm && (warm.isWarm ? { text: warm.text, tone: 'success' } : { text: warm.text, dim: true })
+  // The state at the right leaves the left at least LEFT_MIN: a closed card's line trades how long it took for the
+  // warm time where both fit, and drops how long it took where even that does not; the open card gives the warm time
+  // a line of its own. The timeline and the tip keep both.
+  const leaves = (parts: Part[]) => w - 38 - parts.map(p => p.text).join(' · ').length * GLYPH.s >= LEFT_MIN
+  const short: Part = { text: agentState(a, now, false) }
+  const full: Part = { text: agentState(a, now) }
+  const right: Part[] = !isOpen && warmPart && leaves([short, warmPart]) ? [short, warmPart] : [leaves([full]) ? full : short]
+  const room = w - 38 - right.map(p => p.text).join(' · ').length * GLYPH.s
   const hint = resumeHint(a)
   const details: Part[][] = isOpen
     ? [
         [model, { text: a.label }],
         [{ text: ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? '') }],
+        warmPart ? [warmPart] : [],
         [{ text: hint ?? '' }],
         [{ text: a.outputPath ? `output ${a.outputPath}` : '' }],
       ]

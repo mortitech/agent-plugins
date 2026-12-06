@@ -205,6 +205,7 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   on('ui.open', () => ({ value: { isPlaced: true } }))
   const toasts: string[] = []
   let failing = false
+  let aborting = false
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
     return { value: undefined }
@@ -227,6 +228,8 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   on('model.fork', () => {
     forks.push(clock.now())
     const usage = { input_tokens: 20, output_tokens: 2, cache_read_input_tokens: read, cache_creation_input_tokens: read > 0 ? 300 : 300_000 }
+    // The next turn interrupts it after it wrote the conversation to the cache again.
+    if (aborting) return { value: { isAnswered: false as const, reason: 'aborted' as const, usage: { ...usage, cache_read_input_tokens: 0, cache_creation_input_tokens: 300_000 } } }
     if (!failing) return { value: { isAnswered: true as const, text: 'ok', usage } }
     const none = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     return { value: { isAnswered: false as const, reason: 'api-error' as const, status: 529, error: 'overloaded' as const, usage: none } }
@@ -282,6 +285,19 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await hours(9)
   expect(forks.map(t => (t - idleFrom) / MIN)).toEqual([57, 114, 171, 228, 285, 342, 399, 456])
   expect((await pane()).cache).toMatch(/^at \d\d:\d\d · next message re-caches 300k tokens$/)
+
+  // A ping the next turn interrupts gives way to it, whatever it used first: the next idle stretch pings again.
+  forks.length = 0
+  aborting = true
+  await turn('t2a')
+  await hours(1)
+  aborting = false
+  expect(forks.length).toBe(1)
+  expect((await pane()).cache).not.toMatch(/stopped/)
+  await turn('t2b')
+  await hours(1)
+  expect(forks.length).toBe(2)
+  expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
 
   // A ping that misses the cache stops keep warm for the session; the next idle stretch stays stopped.
   forks.length = 0
@@ -451,14 +467,15 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   expect((await pane.find({ type: 'Text', text: /^ · gpt-6-astra high asked gpt-6\.2-sol$/ }))?.props.color).toBe('warning')
   await pane.unmount()
 
-  // Finished: warm until an hour after its last request (no ~), with that request's context, read once.
+  // Finished: warm until about an hour after its last request (~, as its time is logged after the response), with
+  // that request's context, read once.
   await clock.advance(MIN)
   await $.prompt.submit({ text: '<task-notification>\n<task-id>c1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
   await clock.advance(5_000)
   await clock.advance(5_000)
   expect(lists).toEqual([dir])
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra high asked gpt-6\.2-sol · done <1m ago · took 1m · warm until \d\d:\d\d · 34k ctx · Fix · exit 0$/)
+  expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra high asked gpt-6\.2-sol · done <1m ago · took 1m · warm until ~\d\d:\d\d · 34k ctx · Fix · exit 0$/)
   expect((await after.find({ type: 'Text', text: /^ · warm until/ }))?.props.color).toBe('success')
   await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Codex Fix')?.key) })
   expect((await after.find({ type: 'Text', text: /exec resume/ }))?.text.trim()).toBe(`codex exec resume ${session} -m gpt-6-astra -c model_reasoning_effort="high"`)
@@ -468,7 +485,7 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   const drawn = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const source = String((await drawn.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.source)
   expect(source).toContain('<tspan class="warning">gpt-6-astra · high · asked gpt-6.2-sol</tspan>')
-  expect(source).toMatch(/<tspan class="success"> · warm until \d\d:\d\d · 34k ctx<\/tspan>/)
+  expect(source).toMatch(/<tspan class="success">warm until ~\d\d:\d\d · 34k ctx<\/tspan>/)
   expect(source).toContain(`codex exec resume ${session}`)
   await drawn.unmount()
 })

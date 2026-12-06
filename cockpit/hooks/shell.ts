@@ -1,5 +1,7 @@
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
 export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string; session?: string; resumable?: false }
+// A session id as the CLIs write one.
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
 type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number } }
 
@@ -33,24 +35,26 @@ function code(text: string): string {
   const kept: string[] = []
   let q: string | null = null
   const opened: boolean[] = [] // per open paren: does it open a substitution ($( <( >( ) rather than a group?
-  let closedSub = false
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? ''
     let end = line.length
     let mask = ''
+    // Where this line's last ) closing a group stands.
+    let groupEnd = -1
     for (let k = 0; k < line.length; k++) {
       const c = line[k] ?? ''
-      // A # that starts a word: after a space, an operator or a group's ), as in `true;# note` or `(true)# note`. Not
-      // after the ) of a substitution inside a word, as in $(pwd)#x.
+      // A # that starts a word: after an unescaped space or operator, or a group's ), as in `true;# note` or
+      // `(true)# note`. Not after the ) of a substitution inside a word, as in $(pwd)#x, nor an escaped one, as in x\)#y.
       const prev = line[k - 1] ?? ''
-      if (q === null && c === '#' && (k === 0 || /[\s;&|(<>]/.test(prev) || (prev === ')' && !closedSub))) {
+      const isEscaped = line[k - 2] === '\\'
+      if (q === null && c === '#' && (k === 0 || (/[\s;&|(<>]/.test(prev) && !isEscaped) || groupEnd === k - 1)) {
         end = k
         break
       }
       if (q === null) {
         if (c === '"' || c === "'") q = c
-        else if (c === '(') opened.push(/[$<>]/.test(prev))
-        else if (c === ')') closedSub = opened.pop() ?? false
+        else if (c === '(' && prev !== '\\') opened.push(/[$<>]/.test(prev))
+        else if (c === ')' && prev !== '\\' && !(opened.pop() ?? false)) groupEnd = k
         mask += c
       } else if (c === q && !(q === '"' && line[k - 1] === '\\')) {
         q = null
@@ -241,8 +245,10 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
     return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
-    // A forked resume runs in a new session, under an id of its own.
-    const session = args.includes('--fork-session') ? undefined : option(args, '--session-id', '--resume', '-r')
+    // The id it is given, else the one it resumes; a forked resume runs under an id of its own. Only a session id
+    // (a UUID) counts: --resume also takes a search term.
+    const id = option(args, '--session-id') ?? (args.includes('--fork-session') ? undefined : option(args, '--resume', '-r'))
+    const session = id !== undefined && UUID.test(id) ? id : undefined
     return { family: 'claude', model: option(args, '--model'), effort: option(args, '--effort'), ...(session ? { session } : {}), ...kept('--no-session-persistence') }
   }
   return null

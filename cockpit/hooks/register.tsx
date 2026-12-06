@@ -224,13 +224,13 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
 
 // A running background Codex run's output file: the model, effort and session its header names, and its latest step.
 // A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.family !== 'codex' || r.outputPath === undefined) return r
-  if (r.endedAt !== undefined) return settled.has(r.id) ? r : settle($, r, r.outputPath)
+  if (r.endedAt !== undefined) return settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.endedAt)
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
@@ -240,21 +240,39 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   return { ...withHeader(r, head), activity, outputSize: size }
 }
 
-// The finished Codex runs already read once (kept in the module: a reload reads each again).
+// A finished Codex run is read once per version of its card: once the map took a read of it, or after FAILS reads
+// that failed. In flight it is not read again. Kept in the module: a reload reads each again.
+const version = (r: Agent) => `${r.id}|${sameRun(r)}`
 const settled = new Set<string>()
-// A finished Codex run, read once: its header if no tick read it, then its session file's last model request.
-async function settle($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
-  settled.add(r.id)
-  const done = r.session === undefined ? withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD }))) : r
-  if (done.session === undefined || done.resumable === false) return done
-  return { ...done, ...(await lastRequest($, done.session).catch(() => ({}))) }
+const settling = new Set<string>()
+const failed = new Map<string, number>()
+const FAILS = 3
+// A finished Codex run: its header if no tick read it, then its session file's last model request before its end.
+async function settle($: EngineInterface, r: Agent, outputPath: string, endedAt: number): Promise<Agent> {
+  const v = version(r)
+  settling.add(v)
+  let done = r
+  try {
+    if (r.session === undefined) done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
+    if (done.session === undefined || done.resumable === false) return done
+    return { ...done, ...(await lastRequest($, done.session, endedAt)) }
+  } catch (e) {
+    // A failed read is tried again on the next ticks, FAILS times in all; then the card keeps what was read.
+    const n = (failed.get(v) ?? 0) + 1
+    failed.set(v, n)
+    if (n < FAILS) throw e
+    settled.add(v)
+    return done
+  } finally {
+    settling.delete(v)
+  }
 }
 
 // How much of a Codex session file's end is read for its last token count.
 const ROLLOUT = 65_536
 // A Codex session's file, CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl, in the folder of the local
 // day it started, which its id (a UUIDv7) carries: a resumed session goes on in the file it started.
-async function lastRequest($: EngineInterface, session: string) {
+async function lastRequest($: EngineInterface, session: string, until: number) {
   const started = sessionStart(session)
   if (started === undefined) return {}
   const home = (await $.env.get('CODEX_HOME')) ?? `${(await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))}/.codex`
@@ -263,7 +281,7 @@ async function lastRequest($: EngineInterface, session: string) {
   const file = (await $.fs.list(dir)).find(f => f.name.endsWith(`-${session}.jsonl`))
   if (file === undefined) return {}
   const offset = Math.max(0, file.size - ROLLOUT)
-  return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }))
+  return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }), until)
 }
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
@@ -345,10 +363,13 @@ async function refresh($: EngineInterface, readPct?: number) {
         const w = seen.get(r.id)
         if (w?.from !== sameRun(r)) return r
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
-        const heard = { model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}) }
-        return r.endedAt === undefined
-          ? { ...r, ...heard, activity: w.read.activity, outputSize: w.read.outputSize }
-          : { ...r, ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
+        const { asked: _, ...was } = r
+        const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}) }
+        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize }
+        // A finished card took its one read: neither it nor what it becomes is read again.
+        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
+        settled.add(version(r)).add(version(taken))
+        return taken
       })
       .filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
     return seen.size === 0 && kept.length === list.length ? list : kept
@@ -379,12 +400,14 @@ async function ping($: EngineInterface, expiry: number, ttl: '5m' | '1h') {
     await update($, warm, w => ({ ...w, pingedFor: expiry }))
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
+    // An interrupted ping gives way to the new turn, whatever it used before it stopped.
+    if (!r.isAnswered && r.reason === 'aborted') return
     const u = 'usage' in r ? r.usage : undefined
     if (u !== undefined && pingHeld(u)) await update($, warm, w => ({ ...w, pings: w.pings + 1, warmUntil: start + LIFETIME[ttl] }))
     // A ping that wrote the conversation again would do so each time: stop for this session.
     else if (u !== undefined && u.cache_creation_input_tokens > 0) await update($, warm, w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))
-    // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry; an interrupted one gives way to the new turn.
-    else if (r.isAnswered || r.reason !== 'aborted') await update($, warm, w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))
+    // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry.
+    else await update($, warm, w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))
   } finally {
     pinging = false
   }
@@ -660,7 +683,8 @@ export const register: Register = on => {
                   {hint && (
                     <Box flexDirection="row">
                       <Box width={GUTTER} flexShrink={0} />
-                      <Text dimColor wrap="truncate-end">
+                      {/* It wraps, so the whole command can be read and copied. */}
+                      <Text dimColor wrap="wrap">
                         {`${r.prefix.replace(/├─ $/, '│  ').replace(/└─ $/, '   ')}  ${hint}`}
                       </Text>
                     </Box>
