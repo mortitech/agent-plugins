@@ -255,11 +255,16 @@ function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; o
   return { help: false, others }
 }
 
-// How many of a stage's words come before its first redirect: its first word that holds an unquoted < or >. A word
-// after it may be the redirect's target, or text the shell reads another way (an escape, a PowerShell *>).
-const beforeRedirect = (s: string) => {
-  const at = bare(s).search(/\S*[<>]/)
-  return words(at === -1 ? s : s.slice(0, at)).length
+// How many of a stage's words, as written, the reader is sure the program gets as they read: those before its first
+// word that holds an unquoted redirect, escape, glob or brace (< > \ * ? [ {), or a $, a backtick or a substitution
+// anywhere. That word and the rest may be a redirect's target, joined by an escape, or expanded otherwise than
+// `expand` does (it also expands inside single quotes).
+const sure = (s: string) => {
+  const m = bare(s)
+  let at = 0
+  while (at < s.length && !/[$`\u0001]/.test(s[at] ?? '') && !/[<>\\*?[{]/.test(m[at] ?? '')) at++
+  if (at < s.length) while (at > 0 && !/\s/.test(m[at - 1] ?? '')) at--
+  return words(s.slice(0, at)).length
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -267,9 +272,9 @@ const beforeRedirect = (s: string) => {
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
 // `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run: a
 // help or version flag among the program's options (`codex … exec`'s, `claude`'s), the `help` subcommand around
-// `exec`, or a help word as the companion's subcommand. Only the first `plain` words are read for it (`walk` stops
-// them at the first redirect): a run is never hidden by a word that may not reach the program as a flag, and a flag
-// that is another option's value asks for nothing.
+// `exec`, or a help word as the companion's subcommand. Only the first `plain` words are read for it (`walk` passes
+// the count it is sure of): a run is never hidden by a word that may not reach the program as a flag, and a flag that
+// is another option's value asks for nothing.
 export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
@@ -359,7 +364,8 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       }
       const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
-      const run = runOf(w, beforeRedirect(stage))
+      // The words before the first unsure one are the same as written and expanded.
+      const run = runOf(w, sure(part))
       if (run) {
         found.push({ ...run, output: out(stage, ctx.cwd) })
         continue

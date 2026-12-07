@@ -191,16 +191,21 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('claude -p -v')).toEqual([])
   expect(await families('node codex-companion.mjs --help')).toEqual([])
   expect(await families('bash -xn launch.sh')).toEqual([])
-  // Help after other options and their values, after a prompt, after a subcommand of exec, and from a variable.
+  // Help after other options and their values, after a prompt, and after a subcommand of exec.
   expect(await families('codex exec -m gpt-6.2-sol --help')).toEqual([])
   expect(await families('claude -p --model opus --help')).toEqual([])
   expect(await families("claude 'Review this' -p --help")).toEqual([])
   expect(await families('codex exec resume --help')).toEqual([])
-  expect(await families('p=--help; claude -p ${p:-a>b}')).toEqual([])
-  // Help as a prompt's word, an option's value or anything after a redirect, a -n after the script, and shell options
-  // that only contain an n or a c still start their runs. After a redirect a word may be its target or text the shell
-  // reads another way, so a run there is kept, even one that only asks for help.
+  // Help as a prompt's word, an option's value or anything after a word the reader is not sure of, a -n after the
+  // script, and shell options that only contain an n or a c still start their runs. After a redirect, an escape or an
+  // expansion a word may not reach the program as the reader sees it, so a run there is kept, even one that only asks
+  // for help.
   expect(await families('claude < brief.md -p --help')).toEqual(['claude'])
+  expect(await families('codex exec explain\\ --help')).toEqual(['codex'])
+  expect(await families('claude -p explain\\ --version')).toEqual(['claude'])
+  expect(await families("flag=--help; claude -p '$flag'")).toEqual(['claude'])
+  expect(await families('flag=--help; claude -p $flag')).toEqual(['claude'])
+  expect(await families('p=--help; claude -p ${p:-a>b}')).toEqual(['claude'])
   expect(await families("pwsh -Command 'codex exec *> all.log help'")).toEqual(['codex'])
   expect(await families("pwsh -Command 'claude -p --append-system-prompt *>out.log --help go'")).toEqual(['claude'])
   expect(await families('claude -p --append-system-prompt \\${name > --help explain}')).toEqual(['claude'])
