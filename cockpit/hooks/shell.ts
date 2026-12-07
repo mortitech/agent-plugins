@@ -3,7 +3,9 @@ export type Found = { family: 'codex' | 'claude'; model?: string; effort?: strin
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
-type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number } }
+// unsure: text whose words the reader cannot split as its shell does (a batch file, or one with a CR, which bash keeps
+// in a word), so it finds no call for help in it.
+type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number }; unsure: boolean }
 
 // shortcut: a small reader of shell text, enough for scripts that call scripts that run codex or claude; eval,
 // functions and loops over files are not followed. Upgrade only if a real launcher goes unseen.
@@ -260,9 +262,9 @@ function parse(args: string[], valued: RegExp, help: RegExp, flags = /^$/): { he
   return { help: false, others }
 }
 
-// A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = , + -), or one
-// quoted string, not empty, with no quote, $, backtick or backslash in it.
-const SURE = /^(?:[\w./:=,+-]+|'[^'"$`\\]+'|"[^'"$`\\]+")$/
+// A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = + -), or one
+// quoted string, not empty, with no quote, $, %, backtick or backslash in it. (A comma may make a PowerShell array.)
+const SURE = /^(?:[\w./:=+-]+|'[^'"$%`\\]+'|"[^'"$%`\\]+")$/
 // How many of a stage's words, as written and split at spaces, tabs and newlines, come before its first word that is
 // not sure. That word and the rest may reach the program otherwise than the reader reads them: a redirect, an escape,
 // an expansion or substitution (a shell's or a batch file's %), a glob, a splat, other whitespace, an empty argument
@@ -354,7 +356,7 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read): Promise<Found[]> {
-  return walk(command, { cwd, vars: {}, args: [], depth: 0, reads: { left: READS } }, read)
+  return walk(command, { cwd, vars: {}, args: [], depth: 0, reads: { left: READS }, unsure: command.includes('\r') }, read)
 }
 
 // Reads shell text level by level; a lifted body comes already freed of its comments and heredocs (isCode).
@@ -374,7 +376,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
       // The words before the first unsure one are the same as written and expanded.
-      const run = runOf(w, sure(part))
+      const run = runOf(w, ctx.unsure ? 0 : sure(part))
       if (run) {
         found.push({ ...run, output: out(stage, ctx.cwd) })
         continue
@@ -405,7 +407,8 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       if (body === undefined || body.includes('\0')) continue
       const end = w.findIndex((x, i) => i > at && /^(?:\d?>|&>|<)/.test(x))
       const args = w.slice(at + 1, end === -1 ? undefined : end)
-      const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads }, read)
+      const unsure = body.includes('\r') || /\.(?:cmd|bat)$/i.test(script ?? '')
+      const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads, unsure }, read)
       if (got.length !== 1) {
         found.push(...got)
         continue

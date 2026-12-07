@@ -178,6 +178,8 @@ test('a call for help or the version, and a shell that only checks syntax, start
     'D:/repo/review scripts/launch.sh': 'codex exec go\n',
     'D:/repo/forward.sh': 'claude "$@"\n',
     'D:/repo/stop.cmd': 'set STOP=--\r\ncodex exec %STOP% --help\r\n',
+    'D:/repo/quoted.cmd': 'set STOP=--\ncodex exec "%STOP%" --help\nnode codex-companion.mjs \'help\'\n',
+    'D:/repo/crlf.sh': 'codex exec help\r\n',
   }
   const families = async (command: string) => (await findRuns(command, 'D:/repo', async path => launch[path])).map(f => f.family)
   expect(await families('codex exec --help | head -2')).toEqual([])
@@ -213,6 +215,9 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('codex exec help ')).toEqual(['codex'])
   expect(await families('codex exec explain\r--help')).toEqual(['codex'])
   expect(await families('stop.cmd')).toEqual(['codex'])
+  // A batch file's words and a CR are read by rules the reader does not follow: no call for help is found there.
+  expect(await families('quoted.cmd')).toEqual(['codex', 'codex'])
+  expect(await families('bash crlf.sh')).toEqual(['codex'])
   expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
   // An option the reader does not know, or one that takes several values, may take the next word as its value.
   expect(await families('claude -p --system-prompt-file --help review')).toEqual(['claude'])
