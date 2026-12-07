@@ -237,34 +237,39 @@ const plain = (v?: string) => {
 }
 
 // The options of `codex` (its own and `exec`'s) and `claude` that take a value, from their --help. One missing here
-// reads its value as the first other word, which ends the options.
+// ends the help check where it stands (`parse`).
 const VALUED_BY = {
   codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
-// A program's words as it parses them, options anywhere among the others: each valued option skips its value. Whether
-// a help or version flag is among its options, and its other words (subcommands, prompts) in order.
-function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; others: string[] } {
+// A program's words as it parses them, options anywhere among the others: each valued option skips its value, and
+// `flags` names the options it knows take none. Whether a help or version flag is among its options, and its other
+// words (subcommands, prompts) in order. Any other option ends the reading: whether it takes the next word is unknown.
+function parse(args: string[], valued: RegExp, help: RegExp, flags = /^$/): { help: boolean; others: string[] } {
   const others: string[] = []
   for (let k = 0; k < args.length; k++) {
     const a = args[k] ?? ''
     if (help.test(a)) return { help: true, others }
-    if (a.startsWith('-') && a !== '-') k += valued.test(a) ? 1 : 0
-    else others.push(a)
+    if (!a.startsWith('-') || a === '-') others.push(a)
+    else if (valued.test(a)) k++
+    else if (!flags.test(a)) break
   }
   return { help: false, others }
 }
 
-// How many of a stage's words, as written, the reader is sure the program gets as they read: those before its first
-// word that holds an unquoted redirect, escape, glob or brace (< > \ * ? [ {), or a $, a backtick or a substitution
-// anywhere. That word and the rest may be a redirect's target, joined by an escape, or expanded otherwise than
-// `expand` does (it also expands inside single quotes).
+// A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = , + % -), or one
+// quoted string with no quote, $, backtick or backslash in it.
+const SURE = /^(?:[\w./:=,+%-]+|'[^'"$`\\]*'|"[^'"$`\\]*")$/
+// How many of a stage's words, as written, come before its first word that is not sure. That word and the rest may
+// reach the program otherwise than the reader reads them: a redirect, an escape, an expansion or substitution, a glob,
+// a splat, other whitespace, or quotes the shells join differently.
 const sure = (s: string) => {
-  const m = bare(s)
-  let at = 0
-  while (at < s.length && !/[$`\u0001]/.test(s[at] ?? '') && !/[<>\\*?[{]/.test(m[at] ?? '')) at++
-  if (at < s.length) while (at > 0 && !/\s/.test(m[at - 1] ?? '')) at--
-  return words(s.slice(0, at)).length
+  let n = 0
+  for (const m of bare(s).matchAll(/[^ \t\r\n]+/g)) {
+    if (!SURE.test(s.slice(m.index, m.index + m[0].length))) break
+    n++
+  }
+  return n
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -293,7 +298,7 @@ export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'outp
     return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
   }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
-    if (parse(asked, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/).help) return null
+    if (parse(asked, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/, /^(?:-p|--print)$/).help) return null
     // The id it is given, else the one it resumes; a forked resume runs under an id of its own. Only a session id
     // (a UUID) counts: --resume also takes a search term.
     const id = option(args, '--session-id') ?? (args.includes('--fork-session') ? undefined : option(args, '--resume', '-r'))

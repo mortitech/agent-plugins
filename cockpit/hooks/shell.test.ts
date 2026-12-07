@@ -206,6 +206,11 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families("flag=--help; claude -p '$flag'")).toEqual(['claude'])
   expect(await families('flag=--help; claude -p $flag')).toEqual(['claude'])
   expect(await families('p=--help; claude -p ${p:-a>b}')).toEqual(['claude'])
+  expect(await families("$opts = , '--'; codex exec @opts --help")).toEqual(['codex'])
+  expect(await families("codex exec 'he''lp'")).toEqual(['codex'])
+  expect(await families('codex exec explain --help')).toEqual(['codex'])
+  // An option the reader does not know may take the next word as its value.
+  expect(await families('claude -p --system-prompt-file --help review')).toEqual(['claude'])
   expect(await families("pwsh -Command 'codex exec *> all.log help'")).toEqual(['codex'])
   expect(await families("pwsh -Command 'claude -p --append-system-prompt *>out.log --help go'")).toEqual(['claude'])
   expect(await families('claude -p --append-system-prompt \\${name > --help explain}')).toEqual(['claude'])
