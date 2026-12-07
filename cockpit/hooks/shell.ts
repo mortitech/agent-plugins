@@ -256,18 +256,18 @@ function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; o
   return { help: false, others }
 }
 
-// One redirect where it starts: an fd number or * only at a word's start, the operator, and its whole target word
-// (quoted and bare parts together, escapes kept) or an &N.
-const REDIRECT = /(?:(?<=^|[\s;|&()])(?:\d+|\*)|&)?(?:>>?|<<<|<<-?|<)(?:&\d*-?|\s*(?:"[^"]*"|'[^']*'|\\.|[^\s&|;<>"'\\])+)/y
+// One redirect where it starts: an fd number only at a word's start, the operator, and its whole target word (quoted
+// and bare parts together, escapes kept), after an & for >&2, >&- or >&file.
+const REDIRECT = /(?:(?<=^|[\s;|&()])\d+|&)?(?:>>?|<<<|<<-?|<)&?\s*(?:"[^"]*"|'[^']*'|\\.|[^\s&|;<>"'\\])+/y
 // A stage without its redirects (`> out`, `explain>out`, `2>&1`, `< in`), as the shell finds them: outside quotes and
-// not escaped (`explain\>` is a word). The words the program itself is given; read before expansion, as an operator
-// in a variable's value or an argument is text.
+// ${…}, and not escaped (`explain\>` is a word). The words the program itself is given; read before expansion, as an
+// operator in a variable's value or an argument is text.
 const unredirected = (s: string) => {
-  const m = bare(s)
+  const m = bare(s).replace(/\$\{[^}]*\}/g, x => '_'.repeat(x.length))
   let kept = ''
   for (let i = 0; i < s.length; i++) {
     REDIRECT.lastIndex = i
-    const r = /[<>&*\d]/.test(m[i] ?? '') && !isEscaped(s, i) ? REDIRECT.exec(m) : null
+    const r = /[<>&\d]/.test(m[i] ?? '') && !isEscaped(s, i) ? REDIRECT.exec(m) : null
     if (r === null) kept += s[i]
     else {
       kept += ' '

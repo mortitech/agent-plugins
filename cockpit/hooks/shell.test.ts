@@ -199,6 +199,8 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('codex < brief.md exec --help')).toEqual([])
   expect(await families('codex exec resume --help')).toEqual([])
   expect(await families('codex exec explain\\> --help')).toEqual([])
+  expect(await families('p=--help; claude -p ${p:-a>b}')).toEqual([])
+  expect(await families("bash -fc 'codex exec -m *>/dev/null --help'")).toEqual([])
   // Help as a prompt's word, an option's value or a redirect's whole target, a -n after the script, and shell options
   // that only contain an n or a c still start their runs; an escaped > or one in a forwarded argument is text.
   expect(await families('codex -C help exec review')).toEqual(['codex'])
@@ -213,6 +215,8 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families("codex exec >'agent-'--help explain")).toEqual(['codex'])
   expect(await families('claude explain\\> -p')).toEqual(['claude'])
   expect(await families("./forward.sh 'List<T>' -p")).toEqual(['claude'])
+  expect(await families('codex exec >&help explain')).toEqual(['codex'])
+  expect((await findRuns('p=opus; claude -p --model ${p:-<default>} go', 'D:/repo', async () => undefined))[0]?.model).toBe('opus')
   expect(await families('claude -p --append-system-prompt --help "Explain that option"')).toEqual(['claude'])
   expect(await families('node codex-companion.mjs task explain --help')).toEqual(['codex'])
   expect(await families('bash launch.sh -n')).toEqual(['codex'])
