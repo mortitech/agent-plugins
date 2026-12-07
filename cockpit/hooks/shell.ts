@@ -239,13 +239,14 @@ const plain = (v?: string) => {
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
 // program in the first place counts, and only its own options, before a `--`; quoted text is a word like any other. A
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
-// `--no-session-persistence`) cannot be resumed.
+// `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run.
 export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
+  if (args.some(a => /^(?:-h|--help|-V|--version)$/.test(a))) return null
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
   if (name === 'codex' && args.includes('exec'))
     return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
@@ -268,13 +269,15 @@ const VALUED = {
 }
 // A shell's own options, read up to its first operand: the shell text it runs (bash's -c, which may share a group
 // such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
-// the script are the script's arguments, not the shell's options.
+// the script are the script's arguments, not the shell's options. A shell with -n only checks the syntax: it runs
+// nothing, so it gives no text and no script.
 function shellOf(w: string[]): { text: string } | { at: number } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
   if (!SHELL.test(w[i] ?? '')) return undefined
   const isPwsh = /^(?:pwsh|powershell)$/.test(program(w[i]))
   let hasC = false
+  let noExec = false
   let k = i + 1
   for (; k < w.length; k++) {
     const a = w[k] ?? ''
@@ -283,11 +286,13 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
       break
     }
     if (!a.startsWith('-') || a === '-') break
+    if (!isPwsh && /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a)) noExec = true
     if (isPwsh ? /^-(?:c|command)$/i.test(a) : /^-[a-z]*c[a-z]*$/.test(a)) {
       if (isPwsh) return { text: w[k + 1] ?? '' }
       hasC = true
     } else if ((isPwsh ? VALUED.pwsh : VALUED.sh).test(a)) k++
   }
+  if (noExec) return hasC ? { text: '' } : { at: w.length }
   return hasC ? { text: w[k] ?? '' } : { at: k }
 }
 

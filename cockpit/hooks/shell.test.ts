@@ -172,6 +172,22 @@ test('groups, branches, shells inside a pipeline and their own options are read 
   expect((await run('bash f.sh $(date +%F)')).map(f => f.name)).toEqual([undefined])
 })
 
+test('a call for help or the version, and a shell that only checks syntax, start no run', async () => {
+  const launch: Record<string, string> = { 'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n' }
+  const families = async (command: string) => (await findRuns(command, 'D:/repo', async path => launch[path])).map(f => f.family)
+  expect(await families('codex exec --help | head -2')).toEqual([])
+  expect(await families('codex exec -h')).toEqual([])
+  expect(await families('codex --version exec')).toEqual([])
+  expect(await families('claude -p --help')).toEqual([])
+  expect(await families('bash -n launch.sh')).toEqual([])
+  expect(await families("& 'C:\\Program Files\\Git\\bin\\bash.exe' -n D:/repo/launch.sh; 'syntax ok'")).toEqual([])
+  expect(await families("bash -nc 'codex exec go'")).toEqual([])
+  // A prompt that mentions help, a -n after the script and other option groups still start their runs.
+  expect(await families('codex exec "print --help for me"')).toEqual(['codex'])
+  expect(await families('bash launch.sh -n')).toEqual(['codex'])
+  expect(await families('bash -x launch.sh')).toEqual(['codex'])
+})
+
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {
   expect(statements('a && b; c || d & e\n# note\nf > x 2>&1 &')).toEqual(['a', 'b', 'c', 'd', 'e', 'f > x 2>&1'])
   expect(statements(`x 'a; b' "c && d"`)).toEqual([`x 'a; b' "c && d"`])
