@@ -69,7 +69,7 @@ const PANE = 'cockpit'
 const TICK = 5_000
 const ENDED = new Set(['completed', 'failed', 'killed'])
 const COLOR = { claude: 'claude', codex: 'suggestion' } as const
-// How much of a Codex run's output file is read: its header once, then its end on each tick it grew.
+// How much of a Codex run's output file is read on each tick it changed: its header, and its end.
 const HEAD = 4096
 // A command's output can run to tens of kilobytes between two steps.
 const TAIL = 32_768

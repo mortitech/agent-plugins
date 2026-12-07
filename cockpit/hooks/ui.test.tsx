@@ -573,8 +573,8 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   // Finished: warm until about an hour after its last request (~, as its time is logged after the response), with
   // that request's context, read once.
   // Once its header names its session, the run reads its session file, which is not listed at first; it is listed
-  // again on the next tick, and then left alone. It finishes while a tick reads that grown file: that read gives the
-  // card its details alone, and a later tick its finished read.
+  // again on the next tick, and then left alone. It finishes while a tick reads that grown file: that read is dropped,
+  // and a later tick gives it its finished read.
   await clock.advance(MIN)
   isHeld = true
   size += 10
@@ -1233,6 +1233,8 @@ test("a run whose session is known takes its details from its own records in its
   expect(await line(/· draft$/)).toMatch(/^Claude CLI · sonnet · running/)
   expect(await line(/· final$/)).toMatch(/^Claude CLI · opus · running/)
   await finish(`t${task}`)
+  expect(await line(/· draft(?: ·|$)/)).toMatch(/^Claude CLI · sonnet · done/)
+  expect(await line(/· final(?: ·|$)/)).toMatch(/^Claude CLI · opus · done/)
 
   // A read that began while it ran and ended after a later resume answered: the finished card keeps its own model.
   const late = '9b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e63'
