@@ -272,7 +272,7 @@ test('the shell reader splits, unquotes, expands and resolves as bash does for t
   expect(statements('a && b; c || d & e\n# note\nf > x 2>&1 &')).toEqual(['a', 'b', 'c', 'd', 'e', 'f > x 2>&1'])
   expect(statements(`x 'a; b' "c && d"`)).toEqual([`x 'a; b' "c && d"`])
   expect(words(`run "a b" 'c' -c model="\\"high\\""`)).toEqual(['run', 'a b', 'c', '-c', 'model="high"'])
-  expect(expand('$1 ${2} "$@" ${X:-dflt} ${SP:?}/$name', { SP: '/d/s', name: 'n' }, ['a', 'b'])).toBe('a b a b dflt /d/s/n')
+  expect(expand('$1 ${2} "$@" ${X:-dflt} ${SP:?}/$name', { SP: '/d/s', name: 'n', X: null }, ['a', 'b'])).toBe('a b a b dflt /d/s/n')
   expect(resolve('/d/W/x.sh', 'C:/')).toBe('D:/W/x.sh')
   expect(resolve('./run.sh', 'D:\\W\\Repos')).toBe('D:/W/Repos/run.sh')
   expect(resolve('C:\\t\\a.out', 'D:/')).toBe('C:/t/a.out')
@@ -418,4 +418,78 @@ test('Windows launcher bodies do not use Bash backslash continuation', async () 
       { family: 'codex', model: 'test', effort: undefined, name: undefined, output: undefined },
     ])
   }
+})
+
+test('Bash defaults require a known unset variable and export sets its value', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  const card = { family: 'codex', model: undefined, effort: undefined, output: undefined }
+  expect(await run('export LOG=actual.log; codex exec ok 2>> "${LOG-stale.log}"')).toEqual([{ ...card, output: 'D:/repo/actual.log' }])
+  for (const op of ['-', ':-']) {
+    const command = 'codex exec ok 2>> "${LOG' + op + 'stale.log}"'
+    expect(await run(command)).toEqual([card])
+    expect(await run('unset LOG; ' + command)).toEqual([{ ...card, output: 'D:/repo/stale.log' }])
+  }
+})
+
+test('PowerShell quoted words and escaped spaces share the redirect tokenizer', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read, 'PowerShell')
+  const card = { family: 'codex', model: undefined, effort: undefined, output: undefined }
+  expect(await run("codex exec 'ok'>both.log 2>&1")).toEqual([{ ...card, output: 'D:/repo/both.log' }])
+  expect(await run('codex exec tag\x60 >old.log 2>&1')).toEqual([card])
+  expect(await run('codex exec x>old.log 2>&1')).toEqual([card])
+  expect(await run('codex exec tag\x60 >old.log 2>&1 >actual.log')).toEqual([{ ...card, output: 'D:/repo/actual.log' }])
+})
+
+test('redirects do not count as location operands', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'codex exec ok 2> header.log')
+  const card = { family: 'codex', model: undefined, effort: undefined, name: undefined, output: 'D:/repo/work/header.log' }
+  expect(await findRuns('cd work >/dev/null && bash launch.sh', 'D:/repo', reader)).toEqual([card])
+  expect(await findRuns("Set-Location 'work'>ignored.log; & './launch.ps1'", 'D:/repo', reader, 'PowerShell')).toEqual([card])
+  expect(paths).toEqual(['D:/repo/work/launch.sh', 'D:/repo/work/launch.ps1'])
+})
+
+test('literal script and folder paths retain their quoting', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'codex exec ok')
+  const card = { family: 'codex', model: undefined, effort: undefined, name: undefined, output: undefined }
+  expect(await findRuns("bash '100%/launch.sh'", 'D:/repo', reader)).toEqual([card])
+  expect(await findRuns("& '.\\$tools\\launch.ps1'", 'D:/repo', reader, 'PowerShell')).toEqual([card])
+  expect(await findRuns("cd '$tools'; bash launch.sh", 'D:/repo', reader)).toEqual([card])
+  expect(await findRuns('bash "$UNKNOWN/launch.sh"', 'D:/repo', reader)).toEqual([])
+  expect(paths).toEqual(['D:/repo/100%/launch.sh', 'D:/repo/$tools/launch.ps1', 'D:/repo/$tools/launch.sh'])
+})
+
+test('PowerShell writes forget only the variables on the left of an assignment', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'codex exec ok')
+  const run = (command: string) => findRuns("$s='.\\launch.ps1'; $x='old'; $y='old'; " + command + '; & $s; codex exec ok 2> "$x/$y/header.log"', 'D:/repo', reader, 'PowerShell')
+  const card = { family: 'codex', model: undefined, effort: undefined, output: undefined }
+  expect(await run("$s.Contains('=')")).toEqual([{ ...card, name: undefined }, { ...card, output: 'D:/repo/old/old/header.log' }])
+  expect(await run('$x,$y = 1,2')).toEqual([{ ...card, name: undefined }, card])
+  expect(paths).toEqual(['D:/repo/launch.ps1', 'D:/repo/launch.ps1'])
+})
+
+test('an explicit interpreter takes precedence over the script extension', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'codex \\\nexec -m known ok')
+  const card = { family: 'codex', model: 'known', effort: undefined, name: undefined, output: undefined }
+  expect(await findRuns('bash launch.ps1', 'D:/repo', reader)).toEqual([card])
+  expect(await findRuns('bash launch.cmd', 'D:/repo', reader)).toEqual([card])
+  expect(paths).toEqual(['D:/repo/launch.ps1', 'D:/repo/launch.cmd'])
+})
+
+test('Bash assignment defaults set the variable and absent script arguments are empty', async () => {
+  const card = { family: 'codex', model: 'known', effort: undefined, output: undefined }
+  expect(await findRuns('unset m; codex exec -m "${m:=known}" ok; codex exec -m "$m" ok', 'D:/repo', read)).toEqual([card, card])
+  expect(await findRuns('codex exec -m "${m:=known}" ok', 'D:/repo', read)).toEqual([{ ...card, model: undefined }])
+  expect(await findRuns('bash launch.sh', 'D:/repo', async () => '$1 codex exec ok')).toEqual([{ ...card, model: undefined, name: undefined }])
+})
+
+test('path-qualified commands are not PowerShell aliases', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'codex exec ok')
+  const card = { family: 'codex', model: undefined, effort: undefined, name: undefined, output: undefined }
+  expect(await findRuns('.\\sv.cmd; ./rv', 'D:/repo', reader, 'PowerShell')).toEqual([card, card])
+  expect(paths).toEqual(['D:/repo/sv.cmd', 'D:/repo/rv'])
 })
