@@ -239,19 +239,27 @@ const plain = (v?: string) => {
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
 // program in the first place counts, and only its own options, before a `--`; quoted text is a word like any other. A
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
-// `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run.
+// `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run: its
+// flag stands right after the word that makes the run (`exec`, `-p`, the companion script), where it is no option's
+// value and no prompt's word.
 export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
-  if (args.some(a => /^(?:-h|--help|-V|--version)$/.test(a))) return null
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
-  if (name === 'codex' && args.includes('exec'))
+  if (name === 'codex' && args.includes('exec')) {
+    const x = args.indexOf('exec')
+    if (/^(?:-h|--help|-V|--version|help)$/.test(args[x + 1] ?? '') || /^(?:-h|--help|-V|--version|help)$/.test(args[x - 1] ?? '')) return null
     return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
-  if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
+  }
+  if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) {
+    if (/^(?:-h|--help|help)$/.test(args[1] ?? '')) return null
+    return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
+  }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
+    if (/^(?:-h|--help|-v|--version)$/.test(args[args.findIndex(a => a === '-p' || a === '--print') + 1] ?? '')) return null
     // The id it is given, else the one it resumes; a forked resume runs under an id of its own. Only a session id
     // (a UUID) counts: --resume also takes a search term.
     const id = option(args, '--session-id') ?? (args.includes('--fork-session') ? undefined : option(args, '--resume', '-r'))
@@ -261,6 +269,8 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   return null
 }
 
+// Bash's whole option names, which it also takes after one dash.
+const SH_LONG = /^--?(?:debug|debugger|dump-po-strings|dump-strings|help|init-file|login|noediting|noprofile|norc|posix|pretty-print|protected|rcfile|restricted|verbose|version|wordexp)$/
 // A shell's options that take a value, which is no script.
 const VALUED = {
   pwsh: /^-(?:executionpolicy|ep|ex|windowstyle|w|workingdirectory|wd|version|configurationname|settingsfile|outputformat|of|o|inputformat)$/i,
@@ -286,7 +296,9 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
       break
     }
     if (!a.startsWith('-') || a === '-') break
-    if (!isPwsh && /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a)) noExec = true
+    // A group of short options with n, before any o whose option name is attached (zsh -onounset); bash's whole
+    // option names (-noprofile) are no group.
+    if (!isPwsh && !SH_LONG.test(a) && /^-[a-zA-Z]+$/.test(a) && (a.slice(1).split(/[oO]/)[0] ?? '').includes('n')) noExec = true
     if (isPwsh ? /^-(?:c|command)$/i.test(a) : /^-[a-z]*c[a-z]*$/.test(a)) {
       if (isPwsh) return { text: w[k + 1] ?? '' }
       hasC = true

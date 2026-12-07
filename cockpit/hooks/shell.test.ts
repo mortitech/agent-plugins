@@ -182,10 +182,21 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('bash -n launch.sh')).toEqual([])
   expect(await families("& 'C:\\Program Files\\Git\\bin\\bash.exe' -n D:/repo/launch.sh; 'syntax ok'")).toEqual([])
   expect(await families("bash -nc 'codex exec go'")).toEqual([])
-  // A prompt that mentions help, a -n after the script and other option groups still start their runs.
+  expect(await families('codex exec help')).toEqual([])
+  expect(await families('codex help exec')).toEqual([])
+  expect(await families('claude -p -v')).toEqual([])
+  expect(await families('node codex-companion.mjs --help')).toEqual([])
+  expect(await families('bash -xn launch.sh')).toEqual([])
+  // Help as a prompt's word, an option's value or a redirect's target, a -n after the script, and shell options that
+  // only contain an n still start their runs.
   expect(await families('codex exec "print --help for me"')).toEqual(['codex'])
+  expect(await families('codex exec explain > --help')).toEqual(['codex'])
+  expect(await families('claude -p --append-system-prompt --help "Explain that option"')).toEqual(['claude'])
+  expect(await families('node codex-companion.mjs task explain --help')).toEqual(['codex'])
   expect(await families('bash launch.sh -n')).toEqual(['codex'])
   expect(await families('bash -x launch.sh')).toEqual(['codex'])
+  expect(await families('bash -noprofile launch.sh')).toEqual(['codex'])
+  expect(await families('zsh -onounset launch.sh')).toEqual(['codex'])
 })
 
 test('the shell reader splits, unquotes, expands and resolves as bash does for these scripts', () => {
