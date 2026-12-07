@@ -225,6 +225,12 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('zsh -n -o exec launch.sh')).toEqual(['codex'])
   expect(await families('zsh -no exec launch.sh')).toEqual(['codex'])
   expect(await families('zsh -o exec -n launch.sh')).toEqual([])
+  expect(await families('zsh -n -o e_x_e_c launch.sh')).toEqual(['codex'])
+  expect(await families('zsh -n -o noexec launch.sh')).toEqual([])
+  expect(await families('bash -o noexec launch.sh')).toEqual([])
+  // The -c text is still read with this level's folder and variables, as before.
+  const nested: Record<string, string> = { ...launch, 'D:/repo/sub/nested.sh': 'codex exec go\n' }
+  expect((await findRuns("dir=sub; bash -c 'cd sub; dir=.'; bash \"$dir/nested.sh\"", 'D:/repo', async path => nested[path])).map(f => f.family)).toEqual(['codex'])
   expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
   // An option the reader does not know, or one that takes several values, may take the next word as its value.
   expect(await families('claude -p --system-prompt-file --help review')).toEqual(['claude'])

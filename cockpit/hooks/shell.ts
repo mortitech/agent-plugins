@@ -324,8 +324,8 @@ const VALUED = {
 }
 // A shell's own options, read up to its first operand: the shell text it runs (bash's -c, which may share a group
 // such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
-// the script are the script's arguments, not the shell's options. A shell with -n only checks the syntax: it runs
-// nothing, so it gives no text and no script.
+// the script are the script's arguments, not the shell's options. A shell with -n or -o noexec in force after its
+// options only checks the syntax: it runs nothing, so it gives no text and no script.
 function shellOf(w: string[]): { text: string } | { at: number } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
@@ -348,9 +348,14 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
     if (group.includes('c')) hasC = true
     if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '' }
     // A group's option value, as -cO's: -c's text comes after it.
-    const value = (isPwsh ? VALUED.pwsh : VALUED.sh).test(a) ? (w[++k] ?? '') : ''
-    // zsh turns execution back on for a later -o exec (or --exec): any option naming exec after -n undoes it.
-    if (/exec/i.test(a + value)) noExec = false
+    const valued = (isPwsh ? VALUED.pwsh : VALUED.sh).test(a)
+    const value = valued ? (w[++k] ?? '') : ''
+    // An option set by name (-o name, zsh's attached -oname or --name), in order: noexec only checks the syntax, as -n
+    // does, and zsh's exec turns execution back on. zsh ignores case and underscores in the name.
+    const named = /^-[a-zA-Z]*o$/.test(a) ? value : ((/^--(.+)$/.exec(a) ?? /^-[a-zA-Z]*?o(.+)$/.exec(a))?.[1] ?? '')
+    const name = isPwsh ? '' : named.toLowerCase().replace(/_/g, '')
+    if (name === 'noexec') noExec = true
+    else if (name === 'exec') noExec = false
   }
   if (noExec) return hasC ? { text: '' } : { at: w.length }
   return hasC ? { text: w[k] ?? '' } : { at: k }
@@ -373,7 +378,13 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       // which the reader does not decode as every shell does (PowerShell's ''), so no call for help is found in it.
       const inner = shellOf(words(part))
       if (inner !== undefined && 'text' in inner) {
-        found.push(...(await walk(inner.text, { ...ctx, unsure: true }, read)))
+        const was = ctx.unsure
+        ctx.unsure = true
+        try {
+          found.push(...(await walk(inner.text, ctx, read)))
+        } finally {
+          ctx.unsure = was
+        }
         continue
       }
       const stage = expand(part, ctx.vars, ctx.args)
