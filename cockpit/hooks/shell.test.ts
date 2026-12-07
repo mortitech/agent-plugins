@@ -191,18 +191,19 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('claude -p -v')).toEqual([])
   expect(await families('node codex-companion.mjs --help')).toEqual([])
   expect(await families('bash -xn launch.sh')).toEqual([])
-  // Help after other options and their values, after a prompt or a redirect, and after a subcommand of exec.
+  // Help after other options and their values, after a prompt, after a subcommand of exec, and from a variable.
   expect(await families('codex exec -m gpt-6.2-sol --help')).toEqual([])
   expect(await families('claude -p --model opus --help')).toEqual([])
   expect(await families("claude 'Review this' -p --help")).toEqual([])
-  expect(await families('claude < brief.md -p --help')).toEqual([])
-  expect(await families('codex < brief.md exec --help')).toEqual([])
   expect(await families('codex exec resume --help')).toEqual([])
-  expect(await families('codex exec explain\\> --help')).toEqual([])
   expect(await families('p=--help; claude -p ${p:-a>b}')).toEqual([])
-  expect(await families("bash -fc 'codex exec -m *>/dev/null --help'")).toEqual([])
-  // Help as a prompt's word, an option's value or a redirect's whole target, a -n after the script, and shell options
-  // that only contain an n or a c still start their runs; an escaped > or one in a forwarded argument is text.
+  // Help as a prompt's word, an option's value or anything after a redirect, a -n after the script, and shell options
+  // that only contain an n or a c still start their runs. After a redirect a word may be its target or text the shell
+  // reads another way, so a run there is kept, even one that only asks for help.
+  expect(await families('claude < brief.md -p --help')).toEqual(['claude'])
+  expect(await families("pwsh -Command 'codex exec *> all.log help'")).toEqual(['codex'])
+  expect(await families("pwsh -Command 'claude -p --append-system-prompt *>out.log --help go'")).toEqual(['claude'])
+  expect(await families('claude -p --append-system-prompt \\${name > --help explain}')).toEqual(['claude'])
   expect(await families('codex -C help exec review')).toEqual(['codex'])
   expect(await families("bash -norc './review scripts/launch.sh'")).toEqual(['codex'])
   expect(await families("zsh -onoclobber './review scripts/launch.sh'")).toEqual(['codex'])
@@ -213,6 +214,7 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('codex exec "explain > --help"')).toEqual(['codex'])
   expect(await families("claude 'Review this' -p --append-system-prompt >out --help")).toEqual(['claude'])
   expect(await families("codex exec >'agent-'--help explain")).toEqual(['codex'])
+  expect(await families('codex exec explain\\> --help')).toEqual(['codex'])
   expect(await families('claude explain\\> -p')).toEqual(['claude'])
   expect(await families("./forward.sh 'List<T>' -p")).toEqual(['claude'])
   expect(await families('codex exec >&help explain')).toEqual(['codex'])

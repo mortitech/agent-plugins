@@ -242,9 +242,8 @@ const VALUED_BY = {
   codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
-// A program's words as it parses them (its redirects already gone), options anywhere among the others: each valued
-// option skips its value. Whether a help or version flag is among its options, and its other words (subcommands,
-// prompts) in order.
+// A program's words as it parses them, options anywhere among the others: each valued option skips its value. Whether
+// a help or version flag is among its options, and its other words (subcommands, prompts) in order.
 function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; others: string[] } {
   const others: string[] = []
   for (let k = 0; k < args.length; k++) {
@@ -256,25 +255,11 @@ function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; o
   return { help: false, others }
 }
 
-// One redirect where it starts: an fd number only at a word's start, the operator, and its whole target word (quoted
-// and bare parts together, escapes kept), after an & for >&2, >&- or >&file.
-const REDIRECT = /(?:(?<=^|[\s;|&()])\d+|&)?(?:>>?|<<<|<<-?|<)&?\s*(?:"[^"]*"|'[^']*'|\\.|[^\s&|;<>"'\\])+/y
-// A stage without its redirects (`> out`, `explain>out`, `2>&1`, `< in`), as the shell finds them: outside quotes and
-// ${…}, and not escaped (`explain\>` is a word). The words the program itself is given; read before expansion, as an
-// operator in a variable's value or an argument is text.
-const unredirected = (s: string) => {
-  const m = bare(s).replace(/\$\{[^}]*\}/g, x => '_'.repeat(x.length))
-  let kept = ''
-  for (let i = 0; i < s.length; i++) {
-    REDIRECT.lastIndex = i
-    const r = /[<>&\d]/.test(m[i] ?? '') && !isEscaped(s, i) ? REDIRECT.exec(m) : null
-    if (r === null) kept += s[i]
-    else {
-      kept += ' '
-      i += r[0].length - 1
-    }
-  }
-  return kept
+// How many of a stage's words come before its first redirect: its first word that holds an unquoted < or >. A word
+// after it may be the redirect's target, or text the shell reads another way (an escape, a PowerShell *>).
+const beforeRedirect = (s: string) => {
+  const at = bare(s).search(/\S*[<>]/)
+  return words(at === -1 ? s : s.slice(0, at)).length
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -282,26 +267,28 @@ const unredirected = (s: string) => {
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
 // `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run: a
 // help or version flag among the program's options (`codex … exec`'s, `claude`'s), the `help` subcommand around
-// `exec`, or a help word as the companion's subcommand. A flag that is another option's value, or a redirect's target
-// (`walk` passes the words without their redirects), asks for nothing.
-export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
+// `exec`, or a help word as the companion's subcommand. Only the first `plain` words are read for it (`walk` stops
+// them at the first redirect): a run is never hidden by a word that may not reach the program as a flag, and a flag
+// that is another option's value asks for nothing.
+export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
+  const asked = args.slice(0, Math.max(0, plain - i - 1))
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
   if (name === 'codex' && args.includes('exec')) {
-    const { help, others } = parse(args, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
+    const { help, others } = parse(asked, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
     if (help || others[0] === 'help' || (others[0] === 'exec' && others[1] === 'help')) return null
     return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
   }
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) {
-    if (/^(?:-h|--help|help)$/.test(args[1] ?? '')) return null
+    if (/^(?:-h|--help|help)$/.test(asked[1] ?? '')) return null
     return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
   }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
-    if (parse(args, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/).help) return null
+    if (parse(asked, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/).help) return null
     // The id it is given, else the one it resumes; a forked resume runs under an id of its own. Only a session id
     // (a UUID) counts: --resume also takes a search term.
     const id = option(args, '--session-id') ?? (args.includes('--fork-session') ? undefined : option(args, '--resume', '-r'))
@@ -372,7 +359,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       }
       const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
-      const run = runOf(words(expand(unredirected(part), ctx.vars, ctx.args)))
+      const run = runOf(w, beforeRedirect(stage))
       if (run) {
         found.push({ ...run, output: out(stage, ctx.cwd) })
         continue
