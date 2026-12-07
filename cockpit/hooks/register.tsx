@@ -11,9 +11,11 @@ import {
   cacheRow,
   cacheView,
   clockTime,
+  claudeSessionMeta,
   codexActivity,
   codexHeader,
   codexLastRequest,
+  codexSessionMeta,
   contextRow,
   firstLine,
   glyphs,
@@ -37,7 +39,9 @@ import {
   resumeHint,
   rootSvg,
   rowSvg,
+  sameFolder,
   sessionStart,
+  sessionTail,
   spark,
   timeline,
   toastDue,
@@ -168,6 +172,7 @@ const cards = (found: Found[], call: Call): Agent[] =>
       startedAt: call.startedAt,
       samples: [],
       ...(f.session ? { session: f.session } : {}),
+      ...(f.cwd !== undefined ? { cwd: f.cwd } : {}),
       ...(f.resumable === false ? { resumable: false as const } : {}),
     }
   })
@@ -210,7 +215,7 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
     }
     return update($, runs, list => list.filter(r => !ofThis(r)))
   }
-  const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
+  const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string; stdout?: unknown; stderr?: unknown } | undefined
   const now = await $.clock.now()
   if (out?.backgroundTaskId) {
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
@@ -222,7 +227,14 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
     unwatch(watch)
     await reread($, watch)
   }
-  await update($, runs, endRun(ofThis, result.isError ? 'failed' : 'completed', now))
+  // A foreground Codex run that wrote its header to the call's own output, as the call's only Codex run: what it names.
+  const shown = [out?.stderr, out?.stdout].filter((s): s is string => typeof s === 'string').join('\n')
+  const head = shown.includes('session id:') ? codexHeader(shown) : {}
+  await update($, runs, list => {
+    const mine = list.filter(r => ofThis(r) && r.family === 'codex')
+    const only = mine.length === 1 && mine[0]?.outputPath === undefined && mine[0]?.session === undefined && head.session !== undefined ? mine[0] : undefined
+    return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => (r === only ? withHeader(r, head) : r)))
+  })
 }
 
 // What makes a card the same run as when its output was read.
@@ -231,6 +243,7 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, 
 // A running background Codex run's output file: the model, effort and session its header names, and its latest step.
 // A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
+  if (r.sessionPath !== undefined) return watchSession($, r, r.sessionPath)
   if (r.family !== 'codex' || r.outputPath === undefined) return r
   if (r.endedAt !== undefined) return r.endedAt < loadedAt || settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
   const { size } = await $.fs.stat(r.outputPath)
@@ -240,6 +253,23 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   const offset = Math.max(0, size - TAIL)
   const activity = codexActivity(await $.fs.read(r.outputPath, { offset, length: size - offset })) ?? r.activity
   return { ...withHeader(r, head), activity, outputSize: size }
+}
+
+// A run matched to its session file: its model, effort and latest step from the file's end, read when it grew. A Claude
+// CLI run's model is the one its answers name; an alias it was launched with (`opus`) is no other model.
+async function watchSession($: EngineInterface, r: Agent, path: string): Promise<Agent> {
+  if (r.endedAt !== undefined) return r.endedAt < loadedAt || settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath ?? path, r.startedAt, r.endedAt)
+  const { size } = await $.fs.stat(path)
+  if (size === r.sessionSize) return r
+  const read = await readSession($, r, path, size)
+  return { ...read.card, activity: read.activity ?? r.activity, sessionSize: size }
+}
+async function readSession($: EngineInterface, r: Agent, path: string, size: number) {
+  const offset = Math.max(0, size - ROLLOUT)
+  const text = await $.fs.read(path, { offset, length: size - offset })
+  const { model, effort, activity } = sessionTail(r.family, text)
+  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model ?? r.model }
+  return { card, activity, text }
 }
 
 // A finished Codex run is read once per version of its card: once the map took a read of it, or after FAILS reads
@@ -258,6 +288,10 @@ async function settle($: EngineInterface, r: Agent, outputPath: string, startedA
   settling.add(v)
   let done = r
   try {
+    if (r.sessionPath !== undefined) {
+      const { card, text } = await readSession($, r, r.sessionPath, (await $.fs.stat(r.sessionPath)).size)
+      return r.family === 'codex' && r.resumable !== false ? { ...card, ...codexLastRequest(text, startedAt, endedAt) } : card
+    }
     if (r.session === undefined) done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
     if (done.session === undefined || done.resumable === false) return done
     return { ...done, ...(await lastRequest($, done.session, startedAt, endedAt)) }
@@ -280,14 +314,106 @@ const ROLLOUT = 65_536
 async function lastRequest($: EngineInterface, session: string, from: number, until: number) {
   const started = sessionStart(session)
   if (started === undefined) return {}
-  const home = (await $.env.get('CODEX_HOME')) ?? `${(await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))}/.codex`
-  const d = new Date(started)
-  const dir = `${home}/sessions/${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  const dir = dayDir(await codexHome($), new Date(started))
   const file = (await $.fs.list(dir)).find(f => f.name.endsWith(`-${session}.jsonl`))
   // Not there yet: a failed read, tried again as one is.
   if (file === undefined) throw new Error(`no session file for ${session}`)
   const offset = Math.max(0, file.size - ROLLOUT)
   return codexLastRequest(await $.fs.read(`${dir}/${file.name}`, { offset, length: file.size - offset }), from, until)
+}
+
+const home = async ($: EngineInterface) => (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+const codexHome = async ($: EngineInterface) => (await $.env.get('CODEX_HOME')) ?? `${await home($)}/.codex`
+const dayDir = (root: string, d: Date) => `${root}/sessions/${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+
+// The folders a run's session file can be in: Codex's for each local day from the run's start to now, the Claude CLI's
+// for the folder it started in (every character but a letter or digit written as -).
+async function sessionDirs($: EngineInterface, r: Agent, now: number): Promise<string[]> {
+  if (r.family === 'claude') {
+    const root = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${await home($)}/.claude`
+    return r.cwd === undefined ? [] : [`${root}/projects/${r.cwd.replace(/[^A-Za-z0-9]/g, '-')}`]
+  }
+  const root = await codexHome($)
+  const dirs: string[] = []
+  for (const d = new Date(r.startedAt); d.getTime() <= now || dirs.length === 0; d.setDate(d.getDate() + 1)) {
+    d.setHours(0, 0, 0, 0)
+    dirs.push(dayDir(root, d))
+  }
+  return dirs
+}
+
+// The clock difference allowed between a call's start and its run's first record, and how long after its call ended
+// a run's session file may still be matched.
+const SKEW = 2_000
+const MATCH_FOR = 2 * MINUTE
+// How much of a session file's start is read for its first record: Codex writes it in the first few hundred bytes, a
+// Claude transcript ends it with its time, after the prompt it holds.
+const META = { codex: 4096, claude: 65_536 }
+type Meta = { id: string; startedAt: number; cwd: string; family: Agent['family']; path: string }
+// Session files whose first record was read: it never changes.
+const metas = new Map<string, Meta>()
+
+// A run whose card has no session yet takes the session file its CLI writes: the one new file of its kind that started
+// in the run's folder while its call ran. It is matched only when no other waiting card could own that file and no
+// other such file fits the card; anything less sure leaves the card's details unknown. Another session's run in the
+// same folder at the same moment could be the only fit, which is why a card needs its folder for certain.
+async function matchSessions($: EngineInterface) {
+  const now = await $.clock.now()
+  const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  // A Codex run's own header names its session for sure: a card whose output file is known waits until that file was
+  // read, or two ticks if it cannot be.
+  const hadHeader = (r: Agent) => r.family === 'claude' || r.outputPath === undefined || r.outputSize !== undefined || now - r.startedAt >= 2 * TICK
+  const waiting = held.filter(
+    r =>
+      r.session === undefined &&
+      r.resumable !== false &&
+      r.cwd !== undefined &&
+      hadHeader(r) &&
+      r.startedAt >= loadedAt - MATCH_FOR &&
+      (r.endedAt === undefined || now - r.endedAt < MATCH_FOR),
+  )
+  if (waiting.length === 0) return
+  const claimed = new Set(held.flatMap(r => (r.session ? [r.session] : [])))
+  const own = await $.session.id().catch(() => undefined)
+  if (own !== undefined) claimed.add(own)
+  const files = new Map<string, Meta>()
+  const listed = new Set<string>()
+  // A file last written before the earliest waiting call started is no run of theirs.
+  const since = Math.min(...waiting.map(r => r.startedAt)) - SKEW
+  for (const r of waiting)
+    for (const dir of await sessionDirs($, r, now)) {
+      if (listed.has(dir)) continue
+      listed.add(dir)
+      for (const f of await $.fs.list(dir).catch(() => [])) {
+        const path = `${dir}/${f.name}`
+        const isName = r.family === 'codex' ? f.name.startsWith('rollout-') && f.name.endsWith('.jsonl') : /^[0-9a-f-]{36}\.jsonl$/i.test(f.name)
+        if (f.kind !== 'file' || !isName || f.mtimeMs < since) continue
+        let meta = metas.get(path)
+        if (meta === undefined) {
+          const head = await $.fs.read(path, { length: META[r.family] }).catch(() => undefined)
+          const m = head === undefined ? undefined : r.family === 'codex' ? codexSessionMeta(head) : claudeSessionMeta(head)
+          if (m === undefined) continue
+          meta = { ...m, family: r.family, path }
+          metas.set(path, meta)
+        }
+        files.set(path, meta)
+      }
+    }
+  const fits = (r: Agent, m: Meta) =>
+    m.family === r.family && !claimed.has(m.id) && r.cwd !== undefined && sameFolder(m.cwd, r.cwd) && m.startedAt >= r.startedAt - SKEW && m.startedAt <= (r.endedAt ?? now)
+  const matched = new Map<string, Meta>()
+  for (const r of waiting) {
+    const mine = [...files.values()].filter(m => fits(r, m))
+    const only = mine.length === 1 ? mine[0] : undefined
+    if (only !== undefined && !waiting.some(o => o !== r && fits(o, only))) matched.set(r.id, only)
+  }
+  if (matched.size === 0) return
+  await update($, runs, list =>
+    list.map(r => {
+      const m = matched.get(r.id)
+      return m !== undefined && r.session === undefined ? { ...r, session: m.id, sessionPath: m.path } : r
+    }),
+  )
 }
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
@@ -363,6 +489,7 @@ async function refresh($: EngineInterface, readPct?: number) {
     await reread($, w)
   }
 
+  await matchSessions($).catch(() => undefined)
   const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
@@ -376,7 +503,7 @@ async function refresh($: EngineInterface, readPct?: number) {
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
         const { asked: _, ...was } = r
         const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}) }
-        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize }
+        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
         if (!w.isFinal) return heard
         // A finished card took its one read: neither it nor what it becomes is read again.

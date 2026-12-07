@@ -204,6 +204,86 @@ export function codexLastRequest(tail: string, from: number, until: number): { l
   return {}
 }
 
+// A folder as a session file writes it and as the shell gives it, compared alike: forward slashes, the drive letter
+// lower case, no slash at the end.
+export const sameFolder = (a: string, b: string) => {
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d: string) => `${d.toLowerCase()}:`).replace(/\/+$/, '')
+  return norm(a) === norm(b)
+}
+
+// A model's name as a session file gives it: a plain id, as the header's.
+const MODEL = /^[\w.:-]+$/
+
+// A JSON string field of a record, from its text: the first `"key":"…"`, unescaped. The head of a session file may
+// end mid-record, so its first fields are read without parsing the whole line.
+const field = (text: string, key: string) => {
+  const m = new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`).exec(text)
+  if (m === null) return undefined
+  try {
+    return JSON.parse(`"${m[1]}"`) as string
+  } catch {
+    return undefined
+  }
+}
+
+// The first record of a Codex session file: its id, when it started and the folder it ran in, for a session that
+// `codex exec` started.
+export function codexSessionMeta(head: string): { id: string; startedAt: number; cwd: string } | undefined {
+  const first = head.split('\n')[0] ?? ''
+  if (!first.includes('"type":"session_meta"') || field(first, 'originator') !== 'codex_exec') return undefined
+  const id = field(first, 'id')
+  const cwd = field(first, 'cwd')
+  const startedAt = Date.parse(field(first, 'timestamp') ?? '')
+  return id !== undefined && UUID.test(id) && cwd !== undefined && !Number.isNaN(startedAt) ? { id, startedAt, cwd } : undefined
+}
+
+// The first record of a Claude transcript that names its session: its id, when it was written and the folder.
+export function claudeSessionMeta(head: string): { id: string; startedAt: number; cwd: string } | undefined {
+  for (const line of head.split('\n')) {
+    const id = field(line, 'sessionId')
+    const at = Date.parse(field(line, 'timestamp') ?? '')
+    const cwd = field(line, 'cwd')
+    if (id !== undefined && cwd !== undefined && !Number.isNaN(at)) return UUID.test(id) ? { id, startedAt: at, cwd } : undefined
+  }
+  return undefined
+}
+
+// What a run's session file says of it, from its end: the model and effort of its latest turn and its latest step.
+// A Codex file names them in `turn_context` records and logs each step; a Claude transcript names the model on each
+// answer. The first line of a tail may start mid-record.
+export function sessionTail(family: 'codex' | 'claude', tail: string): { model?: string; effort?: string; activity?: string } {
+  const out: { model?: string; effort?: string; activity?: string } = {}
+  const lines = tail.split('\n')
+  for (let i = lines.length - 1; i >= 0 && (out.model === undefined || out.activity === undefined); i--) {
+    let e: { type?: string; payload?: Record<string, unknown>; message?: { model?: unknown; role?: unknown } }
+    try {
+      e = JSON.parse(lines[i] ?? '')
+    } catch {
+      continue
+    }
+    if (family === 'claude') {
+      const model = e.type === 'assistant' ? e.message?.model : undefined
+      if (typeof model === 'string' && MODEL.test(model)) out.model ??= model
+      continue
+    }
+    const p = e.payload ?? {}
+    if (e.type === 'turn_context' && out.model === undefined) {
+      if (typeof p.model === 'string' && MODEL.test(p.model)) out.model = p.model
+      if (typeof p.effort === 'string' && /^\w+$/.test(p.effort)) out.effort = p.effort
+    }
+    if (out.activity !== undefined) continue
+    if (e.type === 'event_msg' && p.type === 'task_complete') out.activity = 'finishing'
+    else if (e.type !== 'response_item') continue
+    else if (p.type === 'reasoning') out.activity = 'thinking'
+    else if (p.type === 'message' && p.role === 'assistant') out.activity = 'writing its answer'
+    else if ((p.type === 'custom_tool_call' || p.type === 'function_call') && typeof (p.input ?? p.arguments) === 'string') {
+      const step = firstLine(String(p.input ?? p.arguments).replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '')) ?? ''
+      out.activity = p.name === 'apply_patch' ? 'editing files' : `running ${clip(step.replace(/^["'[]+/, '').trim(), 60)}`
+    }
+  }
+  return out
+}
+
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 // What a Codex run is doing, from the end of its output: the last step it wrote (a command, a thought, a file edit).
 export function codexActivity(tail: string): string | undefined {

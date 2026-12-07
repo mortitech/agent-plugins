@@ -1047,7 +1047,7 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
 
   // A relative log and a relative launcher are read in the shell's folder, not the one the session started in.
-  await $.tool.call({ tool: 'PowerShell', command: '$d = "."; codex exec ok > "$D\\header.log" 2>&1', description: 'Relative log', run_in_background: true })
+  await $.tool.call({ tool: 'PowerShell', command: 'codex exec ok > .\\header.log 2>&1', description: 'Relative log', run_in_background: true })
   await $.tool.call({ tool: 'PowerShell', command: "$f = 'launch.sh'; bash \"$F\"", description: 'Relative script', run_in_background: true })
   expect(await card('Relative script')).toMatch(/^Codex · first-model · running/)
 
@@ -1073,4 +1073,94 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   await settle()
   expect(stats).toContain('D:/repo/fallback.log')
   expect(asked).toBe(4)
+})
+
+test('a run whose header the map cannot read takes its details from the one session file its CLI started in its folder during the call; anything less sure stays unknown', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const own = '0b0c3f2e-1d2a-4c5b-9e8f-00000000000a'
+  on('session.id', () => ({ value: own }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Users/me' : undefined }))
+  let task = 0
+  // Each call runs in the background; its task's output holds no header.
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: `t${++task}`, backgroundOutputPath: `C:/t/t${task}.output` } }))
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const d = new Date(NOW)
+  const day = `C:/Users/me/.codex/sessions/${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`
+  const claudeDir = 'C:/Users/me/.claude/projects/D--repo'
+  const iso = (at: number) => new Date(at).toISOString()
+  // A Codex session file's first record, long as the real ones (its instructions follow the fields the map reads).
+  const codex = (id: string, cwd: string, at: number, model: string) =>
+    [
+      JSON.stringify({ timestamp: iso(at), type: 'session_meta', payload: { id, timestamp: iso(at), cwd, originator: 'codex_exec', source: 'exec', base_instructions: 'x'.repeat(6000) } }),
+      JSON.stringify({ timestamp: iso(at), type: 'turn_context', payload: { cwd, model, effort: 'low' } }),
+      JSON.stringify({ timestamp: iso(at), type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: 'npm test' } }),
+    ].join('\n')
+  const files: Record<string, { text: string; at: number }> = {}
+  const put = (path: string, text: string, at: number) => (files[path] = { text, at })
+  on('fs.list', (_, e) => {
+    const dir = e.path.replace(/\\/g, '/')
+    const names = Object.keys(files).filter(f => f.startsWith(`${dir}/`))
+    return { value: names.map(f => ({ name: f.slice(dir.length + 1), kind: 'file' as const, size: files[f]?.text.length ?? 0, mtimeMs: files[f]?.at ?? 0, isLink: false })) }
+  })
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: files[e.path.replace(/\\/g, '/')]?.text.length ?? 0, mtimeMs: NOW, isLink: false, version: 1 } }))
+  on('fs.read', (_, e) => {
+    const text = files[e.path.replace(/\\/g, '/')]?.text ?? ''
+    const from = e.offset ?? 0
+    return { value: text.slice(from, from + (e.length ?? text.length)) }
+  })
+  const line = async (label: RegExp) => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const text = (await pane.findAll({ type: 'Text' })).map(t => t.text?.trimEnd() ?? '').find(t => label.test(t))
+    await pane.unmount()
+    return text
+  }
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // Its own file, started in its folder a second after the call, next to an older file and another session's run in
+  // another folder: the map takes its model, effort and current step from it.
+  const ours = '01a24b4d-dd22-7000-8000-0000000000a1'
+  put(`${day}/rollout-old-01a24b4d-dd22-7000-8000-0000000000a0.jsonl`, codex('01a24b4d-dd22-7000-8000-0000000000a0', 'D:\\repo', NOW - MIN, 'gpt-6-astra'), NOW - MIN)
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "fix the tests"', description: 'Fix', run_in_background: true })
+  put(`${day}/rollout-a-${ours}.jsonl`, codex(ours, 'D:\\repo', NOW + 1_000, 'gpt-6.1-sol'), NOW + 2_000)
+  put(`${day}/rollout-b-01a24b4d-dd22-7000-8000-0000000000b2.jsonl`, codex('01a24b4d-dd22-7000-8000-0000000000b2', 'E:\\other', NOW + 1_500, 'gpt-6-luna'), NOW + 2_000)
+  await clock.advance(5_000)
+  await clock.advance(5_000)
+  expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.1-sol low · running/)
+  expect(await line(/running npm test/)).toBeDefined()
+
+  // Two runs started together in one folder, two new files there: neither card can say which is its own.
+  const at = clock.now()
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "first"', description: 'First', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "second"', description: 'Second', run_in_background: true })
+  put(`${day}/rollout-c-01a24b4d-dd22-7000-8000-0000000000c3.jsonl`, codex('01a24b4d-dd22-7000-8000-0000000000c3', 'D:\\repo', at + 1_000, 'gpt-6-luna'), at + 1_000)
+  put(`${day}/rollout-d-01a24b4d-dd22-7000-8000-0000000000d4.jsonl`, codex('01a24b4d-dd22-7000-8000-0000000000d4', 'D:\\repo', at + 1_200, 'gpt-6.2-sol'), at + 1_200)
+  await clock.advance(5_000)
+  await clock.advance(5_000)
+  expect(await line(/First/)).toMatch(/^Codex · model unknown · running/)
+  expect(await line(/Second/)).toMatch(/^Codex · model unknown · running/)
+
+  // A Claude CLI run: its transcript in the folder's own projects folder names its session and model; this session's
+  // own transcript there is not its run.
+  const review = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const then = clock.now()
+  await $.tool.call({ tool: 'Bash', command: 'claude -p --model sonnet "Review the diff" > review.md', description: 'Review', run_in_background: true })
+  const record = (sessionId: string, type: string, extra: object) => JSON.stringify({ cwd: 'D:\\repo', sessionId, type, ...extra, timestamp: iso(then + 1_000) })
+  put(`${claudeDir}/${own}.jsonl`, record(own, 'assistant', { message: { role: 'assistant', model: 'claude-opus-5-5' } }), then + 1_000)
+  put(`${claudeDir}/${review}.jsonl`, [record(review, 'user', { message: { role: 'user', content: 'Review the diff' } }), record(review, 'assistant', { message: { role: 'assistant', model: 'claude-sonnet-5-5' } })].join('\n'), then + 1_500)
+  await clock.advance(5_000)
+  await clock.advance(5_000)
+  expect(await line(/Review/)).toMatch(/^Claude CLI · Sonnet 5\.5 · running/)
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>t4</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await clock.advance(5_000)
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Claude CLI Review')?.key) })
+  expect((await after.find({ type: 'Text', text: /--resume/ }))?.text.trim()).toBe(`claude -p --resume ${review} --model claude-sonnet-5-5`)
+  await after.unmount()
 })
