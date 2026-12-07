@@ -325,14 +325,16 @@ const VALUED = {
 // A shell's own options, read up to its first operand: the shell text it runs (bash's -c, which may share a group
 // such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
 // the script are the script's arguments, not the shell's options. A shell with -n or -o noexec in force after its
-// options only checks the syntax: it runs nothing, so it gives no text and no script.
-function shellOf(w: string[]): { text: string } | { at: number } | undefined {
+// options only checks the syntax (checks): it runs nothing. That is read from words as written, and only when each of
+// the shell's options and their values is plain text, so no expansion can change them.
+function shellOf(w: string[]): { text: string; checks: boolean } | { at: number; checks: boolean } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
   if (!SHELL.test(w[i] ?? '')) return undefined
   const isPwsh = /^(?:pwsh|powershell)$/.test(program(w[i]))
   let hasC = false
   let noExec = false
+  let isPlain = true
   let k = i + 1
   for (; k < w.length; k++) {
     const a = w[k] ?? ''
@@ -346,20 +348,22 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
     const group = !isPwsh && !SH_LONG.test(a) && /^-[a-zA-Z]+$/.test(a) ? (a.slice(1).split(/[oO]/)[0] ?? '') : ''
     if (group.includes('n')) noExec = true
     if (group.includes('c')) hasC = true
-    if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '' }
+    if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '', checks: false }
     // A group's option value, as -cO's: -c's text comes after it.
     const valued = (isPwsh ? VALUED.pwsh : VALUED.sh).test(a)
     const value = valued ? (w[++k] ?? '') : ''
+    if (!PLAIN.test(a) || (valued && !PLAIN.test(value))) isPlain = false
     // An option set by name (-o name, zsh's attached -oname or --name), in order: noexec only checks the syntax, as -n
-    // does, and zsh's exec turns execution back on. zsh ignores case and underscores in the name.
+    // does, and zsh's exec turns execution back on. zsh ignores case and underscores in the name, and hyphens in a
+    // --name; a name the shell does not know stops it before it runs anything.
     const named = /^-[a-zA-Z]*o$/.test(a) ? value : ((/^--(.+)$/.exec(a) ?? /^-[a-zA-Z]*?o(.+)$/.exec(a))?.[1] ?? '')
-    const name = isPwsh ? '' : named.toLowerCase().replace(/_/g, '')
+    const name = isPwsh ? '' : named.toLowerCase().replace(/[-_]/g, '')
     if (name === 'noexec') noExec = true
     else if (name === 'exec') noExec = false
   }
-  if (noExec) return hasC ? { text: '' } : { at: w.length }
-  return hasC ? { text: w[k] ?? '' } : { at: k }
+  return { ...(hasC ? { text: w[k] ?? '' } : { at: k }), checks: noExec && isPlain }
 }
+const PLAIN = /^[\w./:=+-]+$/
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read): Promise<Found[]> {
@@ -376,7 +380,9 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       for (const [, n] of part.matchAll(MARKED)) found.push(...(await walk(bodies[Number(n)] ?? '', { ...ctx, vars: { ...ctx.vars } }, read, true)))
       // A shell's -c text is read before this level's variables touch it. Its words come out of this level's quoting,
       // which the reader does not decode as every shell does (PowerShell's ''), so no call for help is found in it.
+      // A shell that only checks the syntax runs nothing, unless the reader is unsure of this text.
       const inner = shellOf(words(part))
+      if (inner?.checks && !ctx.unsure) continue
       if (inner !== undefined && 'text' in inner) {
         const was = ctx.unsure
         ctx.unsure = true
