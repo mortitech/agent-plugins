@@ -1074,7 +1074,7 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   expect(stats).toContain('D:/repo/fallback.log')
   expect(asked).toBe(4)
 })
-test('a run whose session is known takes its model, effort and step from its own session file, found by that id alone; a run with none stays unknown', async ($, on) => {
+test("a run whose session is known takes its details from its own records in its own session file, found by that id alone; a run with none stays unknown", async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   on('command.register', () => ({ value: { command: 'cockpit' } }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -1098,12 +1098,14 @@ test('a run whose session is known takes its model, effort and step from its own
     return `C:/Users/me/.codex/sessions/${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`
   }
   const iso = (at: number) => new Date(at).toISOString()
-  const rollout = (id: string, model: string, step: string) =>
+  // A Codex session file's records of one run, written at `at`.
+  const rollout = (id: string, model: string, step: string, at: number) =>
     [
-      JSON.stringify({ timestamp: iso(NOW), type: 'session_meta', payload: { id, timestamp: iso(NOW), cwd: 'D:\\repo', originator: 'codex_exec' } }),
-      JSON.stringify({ timestamp: iso(NOW), type: 'turn_context', payload: { cwd: 'D:\\repo', model, effort: 'low' } }),
-      JSON.stringify({ timestamp: iso(NOW), type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: step } }),
+      JSON.stringify({ timestamp: iso(at), type: 'session_meta', payload: { id, timestamp: iso(at), cwd: 'D:\\repo', originator: 'codex_exec' } }),
+      JSON.stringify({ timestamp: iso(at), type: 'turn_context', payload: { cwd: 'D:\\repo', model, effort: 'low' } }),
+      JSON.stringify({ timestamp: iso(at), type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: step } }),
     ].join('\n')
+  const answer = (id: string, model: string, at: number) => JSON.stringify({ cwd: 'D:\\repo', sessionId: id, type: 'assistant', message: { role: 'assistant', model }, timestamp: iso(at) })
   const header = (id: string, model: string) => `model: ${model}\nreasoning effort: low\nsession id: ${id}\n--------\n`
   const files: Record<string, string> = {}
   on('fs.list', (_, e) => {
@@ -1125,14 +1127,17 @@ test('a run whose session is known takes its model, effort and step from its own
     await pane.unmount()
     return text
   }
+  const ticks = async (n: number) => {
+    for (let i = 0; i < n; i++) await clock.advance(5_000)
+  }
   const finish = async (id: string) => {
     await $.prompt.submit({ text: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
-    for (let i = 0; i < 2; i++) await clock.advance(5_000)
+    await ticks(2)
   }
-  const resume = async (label: string, pattern: RegExp) => {
+  const resume = async (label: string, id: string) => {
     const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
     await pane.press({ key: String((await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)?.key) })
-    const text = (await pane.find({ type: 'Text', text: pattern }))?.text.trim()
+    const text = (await pane.find({ type: 'Text', text: new RegExp(`resume ${id}`) }))?.text.replace(/^[\s│]+/, '').trim()
     await pane.unmount()
     return text
   }
@@ -1141,39 +1146,72 @@ test('a run whose session is known takes its model, effort and step from its own
   // Its header names its session; its own session file, beside another run's in the same folder, gives its step.
   const ours = '01a24b4d-dd22-7000-8000-0000000000a1'
   const other = '01a24b4d-dd22-7000-8000-0000000000b2'
-  files[`${dayOf(other)}/rollout-b-${other}.jsonl`] = rollout(other, 'gpt-6-luna', 'npm run lint')
+  files[`${dayOf(other)}/rollout-b-${other}.jsonl`] = rollout(other, 'gpt-6-luna', 'npm run lint', clock.now())
   await $.tool.call({ tool: 'Bash', command: 'codex exec "fix the tests" > D:/repo/fix.log 2>&1', description: 'Fix', run_in_background: true })
   files['D:/repo/fix.log'] = header(ours, 'gpt-6.1-sol')
-  files[`${dayOf(ours)}/rollout-a-${ours}.jsonl`] = rollout(ours, 'gpt-6.1-sol', 'npm test')
-  for (let i = 0; i < 2; i++) await clock.advance(5_000)
+  files[`${dayOf(ours)}/rollout-a-${ours}.jsonl`] = rollout(ours, 'gpt-6.1-sol', 'npm test', clock.now() + 1_000)
+  await ticks(2)
   expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.1-sol low · running/)
   expect(await line(/running npm test/)).toBeDefined()
   expect(await line(/npm run lint/)).toBeUndefined()
 
+  // A retry that starts its log over names another session: the card leaves the first attempt's file for its own.
+  const second = '01a24b4d-dd22-7000-8000-0000000000e5'
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "fix the build" > D:/repo/retry.log 2>&1', description: 'Retry', run_in_background: true })
+  const first = '01a24b4d-dd22-7000-8000-0000000000e4'
+  files['D:/repo/retry.log'] = `${header(first, 'gpt-6-luna')}user\nfix the build\nI can't do that.\n`
+  files[`${dayOf(first)}/rollout-e-${first}.jsonl`] = rollout(first, 'gpt-6-luna', 'attempt one', clock.now() + 1_000)
+  await ticks(2)
+  expect(await line(/running attempt one/)).toBeDefined()
+  files['D:/repo/retry.log'] = header(second, 'gpt-6-luna')
+  files[`${dayOf(second)}/rollout-f-${second}.jsonl`] = rollout(second, 'gpt-6-luna', 'attempt two', clock.now())
+  await ticks(2)
+  expect(await line(/running attempt two/)).toBeDefined()
+  await finish(`t${task}`)
+  expect(await resume('Open Codex Retry', second)).toBe(`codex exec resume ${second} -m gpt-6-luna -c model_reasoning_effort="low"`)
+
   // A run whose log the map cannot follow names no session: a new file in its folder is not taken for its own.
   const unread = '01a24b4d-dd22-7000-8000-0000000000c3'
   await $.tool.call({ tool: 'Bash', command: 'codex exec "first" > "$(pwd)/first.log" 2>&1', description: 'First', run_in_background: true })
-  files[`${dayOf(unread)}/rollout-c-${unread}.jsonl`] = rollout(unread, 'gpt-6.2-sol', 'npm run build')
-  for (let i = 0; i < 2; i++) await clock.advance(5_000)
+  files[`${dayOf(unread)}/rollout-c-${unread}.jsonl`] = rollout(unread, 'gpt-6.2-sol', 'npm run build', clock.now() + 1_000)
+  await ticks(2)
   expect(await line(/First/)).toMatch(/^Codex · model unknown · running/)
   expect(await line(/npm run build/)).toBeUndefined()
 
   // A Claude CLI run started with its session id: its transcript, in whichever projects folder holds it, names its
   // model, and the finished card says how to resume it.
   const review = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  files['C:/Users/me/.claude/projects/D--other/notes.txt'] = 'not a transcript'
   await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${review} --model sonnet "Review the diff" > review.md`, description: 'Review', run_in_background: true })
-  files[`C:/Users/me/.claude/projects/D--repo/${review}.jsonl`] = JSON.stringify({ cwd: 'D:\\repo', sessionId: review, type: 'assistant', message: { role: 'assistant', model: 'claude-sonnet-5-5' }, timestamp: iso(NOW) })
-  for (let i = 0; i < 2; i++) await clock.advance(5_000)
+  const transcript = `C:/Users/me/.claude/projects/D--repo/${review}.jsonl`
+  files[transcript] = answer(review, 'claude-sonnet-5-5', clock.now() + 1_000)
+  await ticks(2)
   expect(await line(/Review/)).toMatch(/^Claude CLI · Sonnet 5\.5 · running/)
   await finish(`t${task}`)
-  expect(await resume('Open Claude CLI Review', /--resume/)).toBe(`claude -p --resume ${review} --model claude-sonnet-5-5`)
+  expect(await resume('Open Claude CLI Review', review)).toBe(`claude -p --resume ${review} --model claude-sonnet-5-5`)
 
-  // A foreground run that wrote its header to the call's own output: its session, then its file, once it finished.
+  // Resumed on another model: the earlier run's answers in the same transcript are not this run's.
+  await $.tool.call({ tool: 'Bash', command: `claude -p --resume ${review} --model claude-opus-5-5 "Again" > again.md`, description: 'Again', run_in_background: true })
+  await ticks(2)
+  expect(await line(/Again/)).toMatch(/^Claude CLI · Opus 5\.5 · running/)
+  await finish(`t${task}`)
+
+  // A context suffix the launch named stays, though the transcript names the bare model.
+  const wide = '6b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e60'
+  await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${wide} --model 'claude-opus-5-5[1m]' "Read it all" > wide.md`, description: 'Wide', run_in_background: true })
+  files[`C:/Users/me/.claude/projects/D--repo/${wide}.jsonl`] = answer(wide, 'claude-opus-5-5', clock.now() + 1_000)
+  await ticks(2)
+  await finish(`t${task}`)
+  expect(await resume('Open Claude CLI Wide', wide)).toBe(`claude -p --resume ${wide} --model claude-opus-5-5[1m]`)
+
+  // A foreground run that wrote its header to the call's own output: its session, then its file's last request.
   const quick = '01a24b4d-dd22-7000-8000-0000000000d4'
-  files[`${dayOf(quick)}/rollout-d-${quick}.jsonl`] = rollout(quick, 'gpt-6-luna', 'git status')
+  const at = clock.now()
+  const usage = JSON.stringify({ timestamp: iso(at), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } })
+  files[`${dayOf(quick)}/rollout-d-${quick}.jsonl`] = `${rollout(quick, 'gpt-6-luna', 'git status', at)}\n${usage}`
   foreground = { stdout: 'ok\n', stderr: header(quick, 'gpt-6-luna') }
   await $.tool.call({ tool: 'Bash', command: 'codex exec "check"', description: 'Check' })
-  for (let i = 0; i < 2; i++) await clock.advance(5_000)
-  expect(await line(/Check/)).toMatch(/^Codex · gpt-6-luna low · done/)
-  expect(await resume('Open Codex Check', /exec resume/)).toBe(`codex exec resume ${quick} -m gpt-6-luna -c model_reasoning_effort="low"`)
+  await ticks(2)
+  expect(await line(/Check/)).toMatch(/^Codex · gpt-6-luna low · done .* 34k ctx/)
+  expect(await resume('Open Codex Check', quick)).toBe(`codex exec resume ${quick} -m gpt-6-luna -c model_reasoning_effort="low"`)
 })

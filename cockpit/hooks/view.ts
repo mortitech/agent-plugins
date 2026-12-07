@@ -209,17 +209,20 @@ const MODEL = /^[\w.:-]+$/
 
 // What a run's session file says of it, from its end: the model and effort of its latest turn and its latest step.
 // A Codex file names them in `turn_context` records and logs each step; a Claude transcript names the model on each
-// answer. The first line of a tail may start mid-record.
-export function sessionTail(family: 'codex' | 'claude', tail: string): { model?: string; effort?: string; activity?: string } {
+// answer. Only records written between `from` and `until` (the run's start and end, or now) are its own: an earlier
+// run and a later resume write in the same file. The first line of a tail may start mid-record.
+export function sessionTail(family: 'codex' | 'claude', tail: string, from: number, until: number): { model?: string; effort?: string; activity?: string } {
   const out: { model?: string; effort?: string; activity?: string } = {}
   const lines = tail.split('\n')
-  for (let i = lines.length - 1; i >= 0 && (out.model === undefined || out.activity === undefined); i--) {
-    let e: { type?: string; payload?: Record<string, unknown>; message?: { model?: unknown; role?: unknown } }
+  for (let i = lines.length - 1; i >= 0 && (out.model === undefined || (family === 'codex' && out.activity === undefined)); i--) {
+    let e: { timestamp?: unknown; type?: string; payload?: Record<string, unknown>; message?: { model?: unknown; role?: unknown } }
     try {
       e = JSON.parse(lines[i] ?? '')
     } catch {
       continue
     }
+    const at = Date.parse(String(e?.timestamp))
+    if (!(at >= from && at <= until)) continue
     if (family === 'claude') {
       const model = e.type === 'assistant' ? e.message?.model : undefined
       if (typeof model === 'string' && MODEL.test(model)) out.model ??= model

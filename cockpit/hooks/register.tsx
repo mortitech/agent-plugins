@@ -236,42 +236,51 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 // What makes a card the same run as when its output was read.
 const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
 
-// A running background Codex run's output file: the model, effort and session its header names, and its latest step.
-// Once a run's session is known, its own session file says these instead. A Claude CLI run without a known session
-// writes its answer only at the end, so its file says nothing while it runs.
+// A running run: a background Codex run's output file first, for the model, effort and session its header names and
+// its latest step, read again if a retry started it over; then, once its session is known, its own session file. A
+// Claude CLI run without a known session writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.endedAt !== undefined) {
     const v = version(r)
     const readable = r.session !== undefined || (r.family === 'codex' && r.outputPath !== undefined)
     return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, r, r.endedAt)
   }
-  if (r.session !== undefined && r.resumable !== false) {
-    const path = r.sessionPath ?? (await sessionFile($, r.family, r.session))
-    if (path !== undefined) return watchSession($, { ...r, sessionPath: path }, path)
-  }
-  if (r.family !== 'codex' || r.outputPath === undefined) return r
-  const { size } = await $.fs.stat(r.outputPath)
+  const card = r.family === 'codex' && r.outputPath !== undefined ? await watchOutput($, r, r.outputPath) : r
+  if (card.session === undefined || card.resumable === false) return card
+  // A retry whose header names another session leaves the file of the session before. A session file that cannot be
+  // found or read yet leaves what the output said; the next tick tries again.
+  const { sessionPath: was, sessionSize: _, ...rest } = card
+  const path = (card.session === r.session ? was : undefined) ?? (await sessionFile($, card.family, card.session).catch(() => undefined))
+  if (path === undefined) return was === undefined ? card : rest
+  const linked = path === was ? card : { ...rest, sessionPath: path }
+  return watchSession($, linked, path).catch(() => linked)
+}
+async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
+  const { size } = await $.fs.stat(outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
-  const head = (r.outputSize ?? 0) < HEAD || size < (r.outputSize ?? 0) ? codexHeader(await $.fs.read(r.outputPath, { length: HEAD })) : {}
+  const head = (r.outputSize ?? 0) < HEAD || size < (r.outputSize ?? 0) ? codexHeader(await $.fs.read(outputPath, { length: HEAD })) : {}
   const offset = Math.max(0, size - TAIL)
-  const activity = codexActivity(await $.fs.read(r.outputPath, { offset, length: size - offset })) ?? r.activity
+  const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
   return { ...withHeader(r, head), activity, outputSize: size }
 }
 
-// A running run's session file: its model, effort and latest step from the file's end, read when it grew. A Claude
-// CLI run's model is the one its answers name; an alias it was launched with (`opus`) is no other model.
+// A running run's session file: its model, effort and latest step from the file's end, read when it grew.
 async function watchSession($: EngineInterface, r: Agent, path: string): Promise<Agent> {
   const { size } = await $.fs.stat(path)
   if (size === r.sessionSize) return r
   const read = await readSession($, r, path, size)
   return { ...read.card, activity: read.activity ?? r.activity, sessionSize: size }
 }
+// What the run's own records in its session file say: those written while it ran. A Claude CLI run's model is the
+// one its answers name; an alias it was launched with (`opus`) is no other model, and a context suffix it was launched
+// with (`claude-opus-5-5[1m]`), which the answers leave out, stays.
 async function readSession($: EngineInterface, r: Agent, path: string, size: number) {
   const offset = Math.max(0, size - ROLLOUT)
   const text = await $.fs.read(path, { offset, length: size - offset })
-  const { model, effort, activity } = sessionTail(r.family, text)
-  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model ?? r.model }
+  const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
+  const named = model !== undefined && !r.model?.startsWith(`${model}[`) ? model : r.model
+  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: named }
   return { card, activity, text }
 }
 
@@ -332,7 +341,7 @@ async function sessionFile($: EngineInterface, family: Agent['family'], id: stri
   const root = `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${await home($)}/.claude`}/projects`
   for (const d of await $.fs.list(root).catch(() => [])) {
     const path = `${root}/${d.name}/${id}.jsonl`
-    if (d.kind === 'dir' && (await $.fs.exists(path))) return path
+    if (d.kind === 'dir' && (await $.fs.exists(path).catch(() => false))) return path
   }
   return undefined
 }
@@ -421,7 +430,7 @@ async function refresh($: EngineInterface, readPct?: number) {
         const w = seen.get(r.id)
         if (w?.from !== sameRun(r)) return r
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
-        const { asked: _, ...was } = r
+        const { asked: _, sessionPath: _linked, ...was } = r
         const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
