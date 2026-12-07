@@ -55,6 +55,9 @@ export type Agent = {
   // The session file its CLI writes, found by its session id, with that file's size when last read.
   sessionPath?: string
   sessionSize?: number
+  // One of several runs of its family that one call starts: they share the call's start and end, so no record in a
+  // session file can be tied to one of them, and none is read.
+  shared?: true
   resumable?: false
   lastAt?: number
   ttl?: '5m' | '1h'

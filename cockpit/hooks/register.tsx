@@ -170,6 +170,7 @@ const cards = (found: Found[], call: Call): Agent[] =>
       samples: [],
       ...(f.session ? { session: f.session } : {}),
       ...(f.resumable === false ? { resumable: false as const } : {}),
+      ...(found.filter(g => g.family === f.family).length > 1 ? { shared: true as const } : {}),
     }
   })
 
@@ -237,8 +238,9 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
 
 // A running run: a background Codex run's output file first, for the model, effort and session its header names and
-// its latest step, read again if a retry started it over; then, once its session is known, its own session file. A
-// Claude CLI run without a known session writes its answer only at the end, so its file says nothing while it runs.
+// its latest step, read again if a retry started it over; then, once its session is known, its own session file (not
+// for a run that shares its call with another of its family). A Claude CLI run without a known session writes its
+// answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.endedAt !== undefined) {
     const v = version(r)
@@ -246,7 +248,7 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
     return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, r, r.endedAt)
   }
   const card = r.family === 'codex' && r.outputPath !== undefined ? await watchOutput($, r, r.outputPath) : r
-  if (card.session === undefined || card.resumable === false) return card
+  if (card.session === undefined || card.resumable === false || card.shared) return card
   // A retry whose header names another session leaves the file of the session before. A session file that cannot be
   // found or read yet leaves what the output said; the next tick tries again.
   const { sessionPath: was, sessionSize: _, ...rest } = card
@@ -258,8 +260,8 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
   const { size } = await $.fs.stat(outputPath)
   if (size === r.outputSize) return r
-  // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
-  const head = (r.outputSize ?? 0) < HEAD || size < (r.outputSize ?? 0) ? codexHeader(await $.fs.read(outputPath, { length: HEAD })) : {}
+  // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over.
+  const head = codexHeader(await $.fs.read(outputPath, { length: HEAD }))
   const offset = Math.max(0, size - TAIL)
   const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
   return { ...withHeader(r, head), activity, outputSize: size }
@@ -294,15 +296,21 @@ const failed = new Map<string, number>()
 const FAILS = 3
 // When session.start ran in this module; until then no finished run is read.
 let loadedAt = Infinity
-// A finished run: a Codex run's header if no tick read it, then its session file: the model and effort it ran on and,
-// for a Codex run, its last model request while it ran.
+// A finished run: a Codex run's header if no tick read it or its output changed since (a retry may have started it
+// over), then its session file: the model and effort it ran on and, for a Codex run, its last model request while it ran.
 async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
-    if (r.session === undefined && r.outputPath !== undefined) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
-    if (done.session === undefined || done.resumable === false) return done
+    if (r.family === 'codex' && r.outputPath !== undefined) {
+      const size = r.session === undefined ? undefined : (await $.fs.stat(r.outputPath).catch(() => undefined))?.size
+      if (r.session === undefined || (size !== undefined && size !== r.outputSize)) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
+    }
+    if (done.session === undefined || done.resumable === false || done.shared) {
+      settled.add(v)
+      return done
+    }
     const path = done.sessionPath ?? (await sessionFile($, done.family, done.session))
     // Not there yet: a failed read, tried again as one is.
     if (path === undefined) throw new Error(`no session file for ${done.session}`)
@@ -433,8 +441,9 @@ async function refresh($: EngineInterface, readPct?: number) {
         const { asked: _, sessionPath: _linked, ...was } = r
         const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
-        // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
-        if (!w.isFinal) return heard
+        // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
+        // its finished read, bounded by that end.
+        if (!w.isFinal) return r
         // A finished card took its one read: neither it nor what it becomes is read again.
         const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))

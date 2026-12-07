@@ -1116,11 +1116,22 @@ test("a run whose session is known takes its details from its own records in its
   })
   on('fs.exists', (_, e) => ({ value: files[e.path.replace(/\\/g, '/')] !== undefined }))
   on('fs.stat', (_, e) => ({ value: { kind: 'file', size: files[e.path.replace(/\\/g, '/')]?.length ?? 0, mtimeMs: NOW, isLink: false, version: 1 } }))
-  on('fs.read', (_, e) => {
-    const text = files[e.path.replace(/\\/g, '/')] ?? ''
+  // A read of the file `held` names waits until the test lets it go; it says when it waits.
+  let held: string | undefined
+  let release = () => {}
+  let reached = () => {}
+  on('fs.read', async (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    if (path === held) {
+      reached()
+      await new Promise<void>(r => (release = r))
+    }
+    const text = files[path] ?? ''
     const from = e.offset ?? 0
     return { value: text.slice(from, from + (e.length ?? text.length)) }
   })
+  // The test runner has timers; the mod's types leave them out.
+  const wait = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
   const line = async (label: RegExp) => {
     const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
     const text = (await pane.findAll({ type: 'Text' })).map(t => t.text?.trimEnd() ?? '').find(t => label.test(t))
@@ -1130,8 +1141,10 @@ test("a run whose session is known takes its details from its own records in its
   const ticks = async (n: number) => {
     for (let i = 0; i < n; i++) await clock.advance(5_000)
   }
+  const notice = (id: string) =>
+    $.prompt.submit({ text: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
   const finish = async (id: string) => {
-    await $.prompt.submit({ text: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+    await notice(id)
     await ticks(2)
   }
   const resume = async (label: string, id: string) => {
@@ -1159,18 +1172,23 @@ test("a run whose session is known takes its details from its own records in its
   const second = '01a24b4d-dd22-7000-8000-0000000000e5'
   await $.tool.call({ tool: 'Bash', command: 'codex exec "fix the build" > D:/repo/retry.log 2>&1', description: 'Retry', run_in_background: true })
   const first = '01a24b4d-dd22-7000-8000-0000000000e4'
-  files['D:/repo/retry.log'] = `${header(first, 'gpt-6-luna')}user\nfix the build\nI can't do that.\n`
+  files['D:/repo/retry.log'] = `${header(first, 'gpt-6-luna')}user\nfix the build\n${"I can't do that. ".repeat(300)}\n`
   files[`${dayOf(first)}/rollout-e-${first}.jsonl`] = rollout(first, 'gpt-6-luna', 'attempt one', clock.now() + 1_000)
   await ticks(2)
   expect(await line(/running attempt one/)).toBeDefined()
-  // Its new session's file may appear only after the header names it.
-  files['D:/repo/retry.log'] = header(second, 'gpt-6-luna')
+  // Its next log is longer than the first, past the header's few kilobytes; its session's file may appear only after
+  // the header names it.
+  files['D:/repo/retry.log'] = `${header(second, 'gpt-6-luna')}${'working '.repeat(800)}\n`
   await ticks(2)
   files[`${dayOf(second)}/rollout-f-${second}.jsonl`] = rollout(second, 'gpt-6-luna', 'attempt two', clock.now())
   await ticks(2)
   expect(await line(/running attempt two/)).toBeDefined()
+  // A last attempt that starts it over again after the last tick: the finished read takes its header.
+  const third = '01a24b4d-dd22-7000-8000-0000000000e6'
+  files['D:/repo/retry.log'] = header(third, 'gpt-6-luna')
+  files[`${dayOf(third)}/rollout-g-${third}.jsonl`] = rollout(third, 'gpt-6-luna', 'attempt three', clock.now())
   await finish(`t${task}`)
-  expect(await resume('Open Codex Retry', second)).toBe(`codex exec resume ${second} -m gpt-6-luna -c model_reasoning_effort="low"`)
+  expect(await resume('Open Codex Retry', third)).toBe(`codex exec resume ${third} -m gpt-6-luna -c model_reasoning_effort="low"`)
 
   // A run whose log the map cannot follow names no session: a new file in its folder is not taken for its own.
   const unread = '01a24b4d-dd22-7000-8000-0000000000c3'
@@ -1199,6 +1217,35 @@ test("a run whose session is known takes its details from its own records in its
   await ticks(2)
   expect(await line(/Again/)).toMatch(/^Claude CLI · Opus 5\.5 · running/)
   await finish(`t${task}`)
+
+  // Two runs of one session that one call starts share its start and end: neither takes the other's answers from
+  // their transcript, and each keeps the model its line names.
+  const pair = '8b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e62'
+  await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${pair} --model sonnet "Draft" > draft.md && claude -p --resume ${pair} --model opus "Revise" > final.md`, description: 'Pair', run_in_background: true })
+  files[`C:/Users/me/.claude/projects/D--repo/${pair}.jsonl`] = [answer(pair, 'claude-sonnet-5-5', clock.now() + 1_000), answer(pair, 'claude-opus-5-5', clock.now() + 2_000)].join('\n')
+  await ticks(2)
+  expect(await line(/· draft$/)).toMatch(/^Claude CLI · sonnet · running/)
+  expect(await line(/· final$/)).toMatch(/^Claude CLI · opus · running/)
+  await finish(`t${task}`)
+
+  // A read that began while it ran and ended after a later resume answered: the finished card keeps its own model.
+  const late = '9b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e63'
+  const lateFile = `C:/Users/me/.claude/projects/D--repo/${late}.jsonl`
+  files[lateFile] = answer(late, 'claude-sonnet-5-5', clock.now() - 60_000)
+  await $.tool.call({ tool: 'Bash', command: `claude -p --resume ${late} --model claude-opus-5-5 "Check" > late.md`, description: 'Late', run_in_background: true })
+  await ticks(1)
+  const atGate = new Promise<void>(r => (reached = r))
+  held = lateFile
+  files[lateFile] += `\n${answer(late, 'claude-haiku-5-5', clock.now() + 60_000)}`
+  const tick = clock.advance(5_000)
+  await atGate
+  held = undefined
+  await notice(`t${task}`)
+  release()
+  await tick
+  await wait()
+  await ticks(2)
+  expect(await resume('Open Claude CLI Late', late)).toBe(`claude -p --resume ${late} --model claude-opus-5-5`)
 
   // A context suffix the launch named stays on the model the transcript names, which leaves it out.
   const wide = '6b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e60'
