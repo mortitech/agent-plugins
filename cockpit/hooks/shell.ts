@@ -4,9 +4,10 @@ export type Found = { family: 'codex' | 'claude'; model?: string; effort?: strin
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
 export type Shell = 'Bash' | 'PowerShell'
+type Dialect = Shell | 'Batch'
 // unsure: text whose words the reader cannot split as its shell does (a batch file, or one with a CR, which bash keeps
 // in a word), so it finds no call for help in it.
-type Ctx = { cwd: string; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Shell }
+type Ctx = { cwd: string | undefined; vars: Record<string, string>; args: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Dialect }
 
 // shortcut: a small reader of shell text, enough for scripts that call scripts that run codex or claude; eval,
 // functions and loops over files are not followed. Upgrade only if a real launcher goes unseen.
@@ -21,7 +22,7 @@ const isEscaped = (s: string, j: number) => {
 }
 
 // The text with what is inside quotes blanked out, so separators, pipes and redirects are found only outside quotes.
-export function bare(s: string, shell: Shell = 'Bash'): string {
+export function bare(s: string, shell: Dialect = 'Bash'): string {
   let out = ''
   let q: string | null = null
   for (let i = 0; i < s.length; i++) {
@@ -29,7 +30,7 @@ export function bare(s: string, shell: Shell = 'Bash'): string {
     if (q === null) {
       if ((c === '"' || c === "'") && (shell === 'PowerShell' || !isEscaped(s, i))) q = c
       out += c
-    } else if (c === q && !(shell === 'Bash' && q === '"' && isEscaped(s, i))) {
+    } else if (c === q && !(shell !== 'PowerShell' && q === '"' && isEscaped(s, i))) {
       q = null
       out += c
     } else out += '_'
@@ -40,7 +41,7 @@ export function bare(s: string, shell: Shell = 'Bash'): string {
 // Shell text without its comments and heredoc bodies: a heredoc is data fed to a program, not commands. Quotes are
 // followed across lines, so a quoted # or << is text; a heredoc ends at a line that is exactly its word (tabs before
 // it allowed for <<-).
-function code(text: string, shell: Shell = 'Bash'): string {
+function code(text: string, shell: Dialect = 'Bash'): string {
   const lines = text.split('\n')
   const kept: string[] = []
   let q: string | null = null
@@ -71,7 +72,7 @@ function code(text: string, shell: Shell = 'Bash'): string {
         else if (c === '(' && !isEscaped(line, k)) opened.push(/[$<>]/.test(prev))
         else if (c === ')' && !isEscaped(line, k) && !(opened.pop() ?? false)) groupEnd = k
         mask += c
-      } else if (c === q && !(shell === 'Bash' && q === '"' && isEscaped(line, k))) {
+      } else if (c === q && !(shell !== 'PowerShell' && q === '"' && isEscaped(line, k))) {
         q = null
         mask += c
       } else mask += '_'
@@ -94,13 +95,13 @@ const strip = (s: string) => s.replace(/^[ \t\n]+|[ \t\n]+$/g, '')
 
 // Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
 export const statements = (text: string) => split(code(text))
-function split(src: string, shell: Shell = 'Bash'): string[] {
+function split(src: string, shell: Dialect = 'Bash'): string[] {
   const m = bare(src, shell)
   const out: string[] = []
   let from = 0
   for (let i = 0; i < m.length; i++) {
     const c = m[i]
-    const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>'
+    const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>' && !(shell === 'Bash' && m[i - 1] === '|')
     if (c === '\n' || c === ';' || isAmp || (c === '|' && m[i + 1] === '|')) {
       out.push(src.slice(from, i))
       if (m[i + 1] === c && c !== '\n') i++
@@ -116,7 +117,7 @@ function split(src: string, shell: Shell = 'Bash'): string[] {
 // its body is read on its own. A ( after a word, as in Foo('x') or arr=(a b), stays.
 const MARK = '\u0001'
 const MARKED = /\u0001(\d+)\u0001/g
-function lift(src: string, shell: Shell): { text: string; bodies: { text: string; group: boolean }[] } {
+function lift(src: string, shell: Dialect): { text: string; bodies: { text: string; group: boolean }[] } {
   const m = bare(src, shell)
   const bodies: { text: string; group: boolean }[] = []
   let text = ''
@@ -143,45 +144,59 @@ function lift(src: string, shell: Shell): { text: string; bodies: { text: string
 }
 
 // A statement's pipeline stages: each runs a program of its own.
-const stages = (s: string, shell: Shell) => {
+type Pipe = '|' | '|&' | undefined
+const stages = (s: string, shell: Dialect) => {
   const m = bare(s, shell)
-  const out: string[] = []
+  const out: { part: string; pipe: Pipe }[] = []
   let from = 0
   for (let i = 0; i < m.length; i++) {
     if (m[i] !== '|') continue
-    out.push(s.slice(from, i))
+    const pipe = shell === 'Bash' && m[i + 1] === '&' ? '|&' : '|'
+    out.push({ part: strip(s.slice(from, i)), pipe })
+    if (pipe === '|&') i++
     from = i + 1
   }
-  out.push(s.slice(from))
-  return out.map(strip).filter(Boolean)
+  out.push({ part: strip(s.slice(from)), pipe: undefined })
+  return out.filter(s => s.part)
 }
 
 // A statement's words with quotes taken off (an escaped quote inside double quotes kept).
-export function words(s: string, shell: Shell = 'Bash'): string[] {
+export function words(s: string, shell: Dialect = 'Bash', vars?: Record<string, string>): string[] {
   const out: string[] = []
   let cur = ''
+  let segment = ''
   let q: string | null = null
   let isWord = false
+  // Expand a quoted or unquoted segment without splitting its substituted value.
+  const flush = () => {
+    cur += shell === 'PowerShell' && vars && q !== "'" ? psFill(segment, vars) : segment
+    segment = ''
+  }
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? ''
     if (q !== null) {
-      if (shell === 'Bash' && q === '"' && c === '\\' && s[i + 1] === '"') continue
-      if (c === q && !(shell === 'Bash' && q === '"' && s[i - 1] === '\\')) q = null
-      else cur += c
+      if (shell !== 'PowerShell' && q === '"' && c === '\\' && s[i + 1] === '"') continue
+      if (c === q && !(shell !== 'PowerShell' && q === '"' && s[i - 1] === '\\')) {
+        flush()
+        q = null
+      } else segment += c
       continue
     }
     if (c === '"' || c === "'") {
+      flush()
       q = c
       isWord = true
     } else if (/\s/.test(c)) {
+      flush()
       if (isWord) out.push(cur)
       cur = ''
       isWord = false
     } else {
-      cur += c
+      segment += c
       isWord = true
     }
   }
+  flush()
   if (isWord) out.push(cur)
   return out
 }
@@ -190,51 +205,51 @@ export function words(s: string, shell: Shell = 'Bash'): string[] {
 export function expand(s: string, vars: Record<string, string>, args: string[]): string {
   return s
     .replace(/"\$[@*]"|\$[@*]/g, () => args.map(a => (/\s/.test(a) ? `"${a}"` : a)).join(' '))
-    .replace(/\$\{(\w+)(?::?[-?=+]([^}]*))?\}|\$(\w+)/g, (_, braced?: string, fallback?: string, plainName?: string) => {
+    .replace(/\$\{(\w+)(?:(:?[-?=+])([^}]*))?\}|\$(\w+)/g, (raw, braced?: string, op?: string, fallback?: string, plainName?: string) => {
       const k = braced ?? plainName ?? ''
-      const v = /^\d+$/.test(k) ? args[Number(k) - 1] : vars[k]
-      return v ?? fallback ?? ''
+      const v = /^\d+$/.test(k) ? args[Number(k) - 1] : variable(vars, k)
+      const missing = v === undefined || (op?.startsWith(':') && v === '')
+      if (op?.endsWith('-')) return missing ? fallback ?? raw : v ?? raw
+      if (op?.endsWith('+')) return v === undefined || /[$\x60\u0001]/.test(v) ? raw : missing ? '' : fallback ?? raw
+      return missing ? raw : v ?? raw
     })
 }
 
 // A path as this computer reads it: Git Bash's /d/x is D:/x; a relative one is taken from the working folder.
-export function resolve(path: string, cwd: string): string {
+export function resolve(path: string, cwd: string): string
+export function resolve(path: string, cwd: string | undefined): string | undefined
+export function resolve(path: string, cwd: string | undefined): string | undefined {
   const p = path.replace(/\\/g, '/')
   const drive = /^\/([a-zA-Z])(\/.*)?$/.exec(p)
   if (drive) return `${(drive[1] ?? '').toUpperCase()}:${drive[2] ?? '/'}`
   if (/^[a-zA-Z]:\//.test(p) || p.startsWith('/')) return p
+  if (cwd === undefined) return undefined
   const parts = `${cwd.replace(/\\/g, '/').replace(/\/$/, '')}/${p}`.split('/')
   return parts.filter((x, i) => x !== '.' && !(x === '' && i > 0)).join('/')
 }
 
-const psVariable = /\$\{(\w+)\}|\$(\w+)/g
+const psVariable = /\$\{(\w+)\}|\$(\w+)(?![\w:])/g
 const variable = (vars: Record<string, string>, key: string) => Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : undefined
 const psFill = (s: string, vars: Record<string, string>) =>
   s.replace(psVariable, (v, braced, name) => variable(vars, (braced ?? name).toLowerCase()) ?? v)
-const psExpand = (s: string, vars: Record<string, string>) => {
-  return s.replace(/'[^']*'|"[^"]*"|[^'"]+/g, word => word.startsWith("'") ? word : psFill(word, vars))
-}
+
+// A location or script operand can still contain an expansion the reader does not know.
+const knownPath = (path: string | undefined, cwd: string | undefined) =>
+  path && !/[$%\u0001\x60\r\n*?]|^[-~(]|^[a-zA-Z]:(?![\\/])/.test(path) ? resolve(path, cwd) : undefined
 
 // An unknown expansion is not a file name.
 function target(s: string, ctx: Ctx): string | undefined {
   const literal = /^'[^']*'$/.test(s)
   const double = /^"[^"]*"$/.test(s)
   if (!literal && !double && /['"]/.test(s)) return undefined
-  let path = words(s, ctx.shell)[0] ?? ''
-  if (!literal) {
-    if (ctx.shell === 'PowerShell') {
-      if (/\$\w+:|\x60/.test(path)) return undefined
-      path = psFill(path, ctx.vars)
-    } else {
-      if ((!double && /\\/.test(s)) || /\\[$"\x60\\]/.test(s)) return undefined
-      path = path.replace(/\$\{(\w+)(?::-([^}]*))?(?::\?)?\}|\$(\w+)/g, (v, braced, fallback, name) => {
-        const k = braced ?? name
-        return (/^\d+$/.test(k) ? ctx.args[Number(k) - 1] : variable(ctx.vars, k)) || fallback || v
-      })
-    }
-    if (/[$\x60]/.test(path)) return undefined
+  let path = words(s, ctx.shell, ctx.vars)[0] ?? ''
+  if (!literal && ctx.shell !== 'PowerShell') {
+    if ((!double && /\\/.test(s)) || /\\[$"\x60\\]/.test(s)) return undefined
+    if (/\$[@*]/.test(path)) return undefined
+    path = expand(path, ctx.vars, ctx.args)
   }
-  if (!path || /[\u0001\r\n]/.test(path) || (!literal && !double && /[\s*?~[\]]/.test(path)) || path === '/dev/null' || /^\$null$/i.test(path)) return undefined
+  if (!literal && /[$\x60]/.test(path)) return undefined
+  if (!path || /[\u0001\r\n]/.test(path) || (!literal && !double && (/[*?~[\]]/.test(path) || (ctx.shell !== 'PowerShell' && /\s/.test(path)))) || path === '/dev/null' || /^\$null$/i.test(path)) return undefined
   return resolve(path, ctx.cwd)
 }
 
@@ -242,19 +257,28 @@ function target(s: string, ctx: Ctx): string | undefined {
 type Destination = string | 1 | 2 | undefined
 type Located = Omit<Found, 'output'> & { output?: Destination }
 type Streams = [Destination, Destination]
-function redirects(s: string, ctx: Ctx, piped: boolean): Streams {
-  const streams: Streams = [piped ? undefined : 1, 2]
+function redirects(s: string, ctx: Ctx, pipe: Pipe): Streams {
+  const streams: Streams = [pipe ? undefined : 1, 2]
+  let merge = false
   const mask = bare(s, ctx.shell)
-  for (const m of mask.matchAll(/(?:(?<![^\s;|&()])[0123456*]|&)?>>?(?:&[^\s;|<>]*|\s*[^\s;&|<>]*)/g)) {
+  const prefix = ctx.shell === 'PowerShell' ? /(?<!\S)[0123456*]?/ : /(?:(?<![^\s;|&()])[0123456*]|&)?/
+  const pattern = new RegExp(prefix.source + />>?(?:&[^\s;|<>]*|\s*[^\s;&|<>]*)/.source, 'g')
+  for (const m of mask.matchAll(pattern)) {
     const op = /^(.*?)>>?/.exec(m[0])
-    if (!op || mask[m.index - 1] === '<' || (ctx.shell === 'Bash' && isEscaped(s, m.index))) continue
+    if (!op || mask[m.index - 1] === '<' || (ctx.shell !== 'PowerShell' && isEscaped(s, m.index))) continue
     const rest = m[0].slice(op[0].length)
     const raw = s.slice(m.index + op[0].length, m.index + m[0].length).trim()
     const dest = rest.startsWith('&') ? rest === '&1' ? streams[0] : rest === '&2' ? streams[1] : undefined : target(raw, ctx)
-    if (op[1] === '&' || (ctx.shell === 'PowerShell' && op[1] === '*')) streams[0] = streams[1] = dest
-    else if (op[1] === '2') streams[1] = dest
-    else if (op[1] === '' || op[1] === '1') streams[0] = dest
+    if (op[1] === '&' || (ctx.shell === 'PowerShell' && op[1] === '*')) {
+      streams[0] = streams[1] = dest
+      merge = false
+    } else if (op[1] === '2') {
+      streams[1] = dest
+      merge = ctx.shell === 'PowerShell' && rest === '&1'
+    } else if (op[1] === '' || op[1] === '1') streams[0] = dest
   }
+  // PowerShell merges into the final success stream; Bash's pipe-and merges after explicit redirects.
+  if (merge || pipe === '|&') streams[1] = streams[0]
   return streams
 }
 const inherited = (output: Destination, streams?: Streams): Destination =>
@@ -321,7 +345,7 @@ const SURE = /^(?:[\w./:=+-]+|'[^'"$%`\\]+'|"[^'"$%`\\]+")$/
 // not sure. That word and the rest may reach the program otherwise than the reader reads them: a redirect, an escape,
 // an expansion or substitution (a shell's or a batch file's %), a glob, a splat, other whitespace, an empty argument
 // that Windows PowerShell drops, or quotes the shells join differently.
-const sure = (s: string, shell: Shell) => {
+const sure = (s: string, shell: Dialect) => {
   let n = 0
   for (const m of bare(s, shell).matchAll(/[^ \t\n]+/g)) {
     if (!SURE.test(s.slice(m.index, m.index + m[0].length))) break
@@ -423,6 +447,33 @@ function shellOf(w: string[]): ({ text: string; checks: boolean } | { at: number
 const PLAIN = /^[\w./:=+-]+$/
 const OPERAND = /^[\w./:=-][\w./:=+ -]*$/
 
+// Keep only literal assignments; an unrecognised write must not leave the old value in use.
+function psAssignment(part: string, vars: Record<string, string>): boolean {
+  const mutation = /^((?:\[[^\]]+\]\s*)*)(\+\+|--)?\$(?:\{([\w:]+)\}|([\w:]+))\s*(.*)$/s.exec(part)
+  if (!mutation) return false
+  const key = (mutation[3] ?? mutation[4] ?? '').toLowerCase()
+  const rest = mutation[5] ?? ''
+  const write = /[+\-*/%]?=|(?:\+\+|--)(?!\S)/
+  if (!mutation[2] && rest.search(write) !== 0 && !(/^(?:[.,]|\[)/.test(rest) && write.test(rest))) return false
+  const literal = !mutation[1] && !mutation[2] && /^=\s*(?:'([^']*)'|"([^"$\x60]*)")$/s.exec(rest)
+  if (rest.startsWith(',')) {
+    for (const k of Object.keys(vars)) delete vars[k]
+  } else if (key.includes(':')) {
+    // A scope names the same variable ($script:d is $d); a drive such as env: holds none the reader keeps.
+    const [scope = '', name = ''] = key.split(':', 2)
+    if (/^(?:global|local|script|private|using|variable)$/.test(scope)) delete vars[name]
+  } else if (literal) vars[key] = literal[1] ?? literal[2] ?? ''
+  else delete vars[key]
+  return true
+}
+
+function forgetVariable(w: string[], vars: Record<string, string>) {
+  const at = w.findIndex(v => v.toLowerCase() === '-name')
+  const name = at === -1 ? w[1] : w[at + 1]
+  if (name && /^\w+$/.test(name)) delete vars[name.toLowerCase()]
+  else for (const k of Object.keys(vars)) delete vars[k]
+}
+
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read, shell: Shell = 'Bash'): Promise<Found[]> {
   const found = await walk(command, { cwd, vars: {}, args: [], depth: 0, reads: { left: READS }, unsure: command.includes('\r'), shell }, read)
@@ -434,9 +485,8 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
   const found: Located[] = []
   const { text: outer, bodies } = lift(isCode ? text : code(text, ctx.shell), ctx.shell)
   for (const raw of split(outer, ctx.shell)) {
-    const pipeline = stages(raw, ctx.shell)
-    for (const [index, part] of pipeline.entries()) {
-      const streams = redirects(part, ctx, index < pipeline.length - 1)
+    for (const { part, pipe } of stages(raw, ctx.shell)) {
+      const streams = redirects(part, ctx, pipe)
       // The groups and substitutions in this stage run first, each in a subshell: a cd or variable in it stays there.
       for (const [, n] of part.matchAll(MARKED)) {
         const body = bodies[Number(n)]
@@ -464,18 +514,12 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
         }
         continue
       }
-      if (ctx.shell === 'PowerShell') {
-        const assignment = /^\$(\w+)\s*=\s*(.*)$/s.exec(part)
-        if (assignment) {
-          const key = (assignment[1] ?? '').toLowerCase()
-          const value = assignment[2] ?? ''
-          if (/^'[^']*'$|^"[^"$\x60]*"$/.test(value)) ctx.vars[key] = value.slice(1, -1)
-          else delete ctx.vars[key]
-          continue
-        }
+      if (ctx.shell === 'PowerShell' && psAssignment(part, ctx.vars)) continue
+      const w = ctx.shell === 'PowerShell' ? words(part, ctx.shell, ctx.vars) : words(expand(part, ctx.vars, ctx.args), ctx.shell)
+      if (ctx.shell === 'PowerShell' && /^(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|clv|rv)$/i.test(program(w[0]))) {
+        forgetVariable(w, ctx.vars)
+        continue
       }
-      const stage = ctx.shell === 'PowerShell' ? psExpand(part, ctx.vars) : expand(part, ctx.vars, ctx.args)
-      const w = words(stage, ctx.shell)
       // The words before the first unsure one are the same as written and expanded.
       const run = runOf(w, ctx.unsure ? 0 : sure(part, ctx.shell))
       if (run) {
@@ -492,8 +536,9 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
         Object.assign(ctx.vars, env)
         continue
       }
-      if (w[0] === 'cd' || w[0] === 'pushd' || w[0] === 'Set-Location') {
-        if (w[1] !== undefined) ctx.cwd = resolve(w[1], ctx.cwd)
+      if (w[0] === 'cd' || w[0] === 'pushd' || w[0] === 'Set-Location' || (ctx.shell === 'PowerShell' && /^(?:cd|pushd|Set-Location|sl|chdir)$/i.test(w[0] ?? ''))) {
+        const at = ctx.shell === 'PowerShell' && /^-(?:LiteralPath|Path)$/i.test(w[1] ?? '') ? 2 : 1
+        ctx.cwd = w.length === at + 1 && !/[\[\]]/.test(bare(part, ctx.shell)) ? knownPath(w[at], ctx.cwd) : undefined
         continue
       }
       // The script: the first word after the runners, or a shell's script operand.
@@ -503,14 +548,16 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       if (sh !== undefined) at = 'at' in sh ? sh.at : w.length
       const script = w[at]
       if (!isScript(script) || ctx.depth >= DEPTH || ctx.reads.left <= 0) continue
+      const path = knownPath(script, ctx.cwd)
+      if (path === undefined) continue
       ctx.reads.left -= 1
-      const body = await read(resolve(script ?? '', ctx.cwd))
+      const body = await read(path)
       // A program started as ./x is no shell text.
       if (body === undefined || body.includes('\0')) continue
       const end = w.findIndex((x, i) => i > at && /^(?:\d?>|&>|<)/.test(x))
       const args = w.slice(at + 1, end === -1 ? undefined : end)
       const unsure = body.includes('\r') || /\.(?:cmd|bat)$/i.test(script ?? '')
-      const shell = sh?.shell ?? (/\.ps1$/i.test(script ?? '') ? 'PowerShell' : 'Bash')
+      const shell = /\.(?:cmd|bat)$/i.test(script ?? '') ? 'Batch' : /\.ps1$/i.test(script ?? '') ? 'PowerShell' : sh?.shell ?? 'Bash'
       const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads, unsure, shell }, read)
       if (got.length !== 1) {
         found.push(...got.map(f => ({ ...f, output: inherited(f.output) })))

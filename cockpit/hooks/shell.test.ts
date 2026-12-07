@@ -325,3 +325,97 @@ test('PowerShell uses literal assignments and case-insensitive variables in log 
   expect(await run('codex exec ok > "$d\\h.log" 2>&1')).toEqual(codex())
   expect(await run("$d = 'sub'; $D = Get-Location; codex exec ok > \"$d\\h.log\" 2>&1")).toEqual(codex())
 })
+
+test('PowerShell scalar expansion keeps each argument intact', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read, 'PowerShell')
+  expect(await run("$p = 'describe -- please'; claude $p -p")).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: undefined }])
+  const codex = { family: 'codex', model: undefined, effort: undefined, output: undefined }
+  expect(await run("$p = 'summarize --model opus'; codex exec $p")).toEqual([codex])
+  expect(await run("$p = 'say \"hello\" --model opus'; codex exec \"$p\"")).toEqual([codex])
+  expect(await run("$p = 'test-model'; codex exec -m $p ok")).toEqual([{ ...codex, model: 'test-model' }])
+  expect(await run("$p = 'a space/header.log'; codex exec ok 2> $p")).toEqual([{ ...codex, output: 'D:/repo/a space/header.log' }])
+  expect(await run("$exe = 'codex'; & $exe --model test-model exec ok")).toEqual([{ ...codex, model: 'test-model' }])
+})
+
+test('PowerShell redirects start at a token boundary, unlike Bash', async () => {
+  const command = 'codex exec x>old.log 2>&1'
+  const codex = { family: 'codex', model: undefined, effort: undefined }
+  expect(await findRuns(command, 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns(command, 'D:/repo', read)).toEqual([{ ...codex, output: 'D:/repo/old.log' }])
+  expect(await findRuns('codex exec x2>old.log 2>new.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/new.log' }])
+  expect(await findRuns('codex exec x> 2>&1 > both.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
+})
+
+test('PowerShell merges errors into the final success stream', async () => {
+  const command = 'codex exec ok 2>&1 > both.log'
+  const codex = { family: 'codex', model: undefined, effort: undefined }
+  expect(await findRuns(command, 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
+  expect(await findRuns(command, 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('codex exec ok 2>&1 | tee current.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: undefined }])
+})
+
+test('Bash pipe-and merges stderr after the stage redirects', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  const codex = { family: 'codex', model: undefined, effort: undefined }
+  expect(await run('codex exec ok 2>> stale.log |& tee current.log')).toEqual([{ ...codex, output: undefined }])
+  expect(await run('codex exec ok > both.log 2> stale.log |& tee current.log')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
+  expect(await run('codex exec ok 2>> stale.log | tee current.log')).toEqual([{ ...codex, output: 'D:/repo/stale.log' }])
+})
+
+test('unsupported PowerShell assignments forget the previous literal', async () => {
+  const run = (command: string) => findRuns("$d='old'; " + command + '; codex exec ok 2>> "$d/header.log"', 'D:/repo', read, 'PowerShell')
+  const codex = { family: 'codex', model: undefined, effort: undefined, output: undefined }
+  for (const mutation of ["$D += '-new'", '$d = Get-Location', 'Set-Variable -Name d -Value new', '$d++', "[string]$d = 'new'"]) {
+    expect(await run(mutation)).toEqual([codex])
+  }
+})
+
+test('a PowerShell environment assignment keeps the other variables, a scoped one forgets its own', async () => {
+  const run = (command: string) => findRuns("$d='D:/logs'; " + command + '; codex exec ok 2>> "$d/header.log"', 'D:/repo', read, 'PowerShell')
+  const codex = { family: 'codex', model: undefined, effort: undefined }
+  expect(await run("$env:LIMIT = '128000'")).toEqual([{ ...codex, output: 'D:/logs/header.log' }])
+  expect(await run("${env:LIMIT}='1'")).toEqual([{ ...codex, output: 'D:/logs/header.log' }])
+  expect(await run("$script:d = 'E:/other'")).toEqual([{ ...codex, output: undefined }])
+  expect(await run("$global:x = 'E:/other'")).toEqual([{ ...codex, output: 'D:/logs/header.log' }])
+})
+
+test('an unresolved location change leaves relative files unknown until an absolute location is known', async () => {
+  const readPaths: string[] = []
+  const readScript = async (path: string) => {
+    readPaths.push(path)
+    return 'codex exec -m script-model ok'
+  }
+  const codex = { family: 'codex', model: undefined, effort: undefined }
+  expect(await findRuns('Set-Location $env:TEMP; codex exec ok 2> header.log; bash launch.sh; codex exec ok 2> D:/repo/absolute.log; cd D:/repo/sub; codex exec ok 2> header.log', 'D:/repo', readScript, 'PowerShell')).toEqual([
+    { ...codex, output: undefined },
+    { ...codex, output: 'D:/repo/absolute.log' },
+    { ...codex, output: 'D:/repo/sub/header.log' },
+  ])
+  expect(readPaths).toEqual([])
+  expect(await findRuns('Set-Location $env:TEMP; bash D:/repo/launch.sh', 'D:/repo', readScript, 'PowerShell')).toEqual([{ ...codex, model: 'script-model', name: undefined, output: undefined }])
+  expect(readPaths).toEqual(['D:/repo/launch.sh'])
+  expect(await findRuns('cd "$UNKNOWN"; codex exec ok 2> header.log', 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('cd "$(pwd)"; codex exec ok 2> header.log', 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('cd; codex exec ok 2> header.log', 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('cd [ab]; codex exec ok 2> header.log', 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
+})
+
+test('Bash parameter expansion is the same for flags and redirect targets', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  const card = { family: 'codex', model: 'kept', effort: undefined, output: 'D:/repo/kept.log' }
+  expect(await run('m=kept; log=kept.log; codex exec -m "${m-default}" ok > "${log-default.log}" 2>&1')).toEqual([card])
+  expect(await run('m=kept; log=kept.log; codex exec -m "${m:-default}" ok > "${log:-default.log}" 2>&1')).toEqual([card])
+  expect(await run('codex exec -m "$UNKNOWN" ok 2> "$UNKNOWN/header.log"')).toEqual([{ ...card, model: undefined, output: undefined }])
+  expect(await run('log=$UNKNOWN; codex exec -m kept ok 2> "${log:+default.log}"')).toEqual([{ ...card, output: undefined }])
+  expect(await run('log=""; codex exec -m kept ok > "${log:-default.log}" 2>&1')).toEqual([{ ...card, output: 'D:/repo/default.log' }])
+  expect(await run('log=""; codex exec -m kept ok > "${log-default.log}" 2>&1')).toEqual([{ ...card, output: undefined }])
+})
+
+test('Windows launcher bodies do not use Bash backslash continuation', async () => {
+  const body = 'cd C:\\work\\\ncodex exec -m test ok'
+  for (const extension of ['cmd', 'bat', 'ps1']) {
+    expect(await findRuns('.\\launch.' + extension, 'D:/repo', async () => body, 'PowerShell')).toEqual([
+      { family: 'codex', model: 'test', effort: undefined, name: undefined, output: undefined },
+    ])
+  }
+})
