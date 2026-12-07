@@ -274,13 +274,13 @@ async function watchSession($: EngineInterface, r: Agent, path: string): Promise
 }
 // What the run's own records in its session file say: those written while it ran. A Claude CLI run's model is the
 // one its answers name; an alias it was launched with (`opus`) is no other model, and a context suffix it was launched
-// with (`claude-opus-5-5[1m]`), which the answers leave out, stays.
+// with (`opus[1m]`), which the answers leave out, stays on the model they name.
 async function readSession($: EngineInterface, r: Agent, path: string, size: number) {
   const offset = Math.max(0, size - ROLLOUT)
   const text = await $.fs.read(path, { offset, length: size - offset })
   const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
-  const named = model !== undefined && !r.model?.startsWith(`${model}[`) ? model : r.model
-  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: named }
+  const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
+  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
   return { card, activity, text }
 }
 

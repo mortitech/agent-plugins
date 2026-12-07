@@ -1163,7 +1163,9 @@ test("a run whose session is known takes its details from its own records in its
   files[`${dayOf(first)}/rollout-e-${first}.jsonl`] = rollout(first, 'gpt-6-luna', 'attempt one', clock.now() + 1_000)
   await ticks(2)
   expect(await line(/running attempt one/)).toBeDefined()
+  // Its new session's file may appear only after the header names it.
   files['D:/repo/retry.log'] = header(second, 'gpt-6-luna')
+  await ticks(2)
   files[`${dayOf(second)}/rollout-f-${second}.jsonl`] = rollout(second, 'gpt-6-luna', 'attempt two', clock.now())
   await ticks(2)
   expect(await line(/running attempt two/)).toBeDefined()
@@ -1187,6 +1189,8 @@ test("a run whose session is known takes its details from its own records in its
   files[transcript] = answer(review, 'claude-sonnet-5-5', clock.now() + 1_000)
   await ticks(2)
   expect(await line(/Review/)).toMatch(/^Claude CLI · Sonnet 5\.5 · running/)
+  // A resume that answers in the same transcript after this run ended, before its end is read, is not this run.
+  files[transcript] += `\n${answer(review, 'claude-opus-5-5', clock.now() + 30_000)}`
   await finish(`t${task}`)
   expect(await resume('Open Claude CLI Review', review)).toBe(`claude -p --resume ${review} --model claude-sonnet-5-5`)
 
@@ -1196,9 +1200,9 @@ test("a run whose session is known takes its details from its own records in its
   expect(await line(/Again/)).toMatch(/^Claude CLI · Opus 5\.5 · running/)
   await finish(`t${task}`)
 
-  // A context suffix the launch named stays, though the transcript names the bare model.
+  // A context suffix the launch named stays on the model the transcript names, which leaves it out.
   const wide = '6b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e60'
-  await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${wide} --model 'claude-opus-5-5[1m]' "Read it all" > wide.md`, description: 'Wide', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${wide} --model 'opus[1m]' "Read it all" > wide.md`, description: 'Wide', run_in_background: true })
   files[`C:/Users/me/.claude/projects/D--repo/${wide}.jsonl`] = answer(wide, 'claude-opus-5-5', clock.now() + 1_000)
   await ticks(2)
   await finish(`t${task}`)
