@@ -1167,6 +1167,13 @@ test("a run whose session is known takes its details from its own records in its
   expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.1-sol low · running/)
   expect(await line(/running npm test/)).toBeDefined()
   expect(await line(/npm run lint/)).toBeUndefined()
+  // A later turn on another model, then more output: the header of the session it has is not applied again over it.
+  files[`${dayOf(ours)}/rollout-a-${ours}.jsonl`] += `\n${JSON.stringify({ timestamp: iso(clock.now()), type: 'turn_context', payload: { cwd: 'D:\\repo', model: 'gpt-6.2-sol', effort: 'low' } })}`
+  await ticks(1)
+  expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.2-sol/)
+  files['D:/repo/fix.log'] += 'more output\n'
+  await ticks(1)
+  expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.2-sol/)
 
   // A retry that starts its log over names another session: the card leaves the first attempt's file for its own.
   const second = '01a24b4d-dd22-7000-8000-0000000000e5'
@@ -1183,12 +1190,11 @@ test("a run whose session is known takes its details from its own records in its
   files[`${dayOf(second)}/rollout-f-${second}.jsonl`] = rollout(second, 'gpt-6-luna', 'attempt two', clock.now())
   await ticks(2)
   expect(await line(/running attempt two/)).toBeDefined()
-  // A last attempt that starts it over again after the last tick: the finished read takes its header.
-  const third = '01a24b4d-dd22-7000-8000-0000000000e6'
-  files['D:/repo/retry.log'] = header(third, 'gpt-6-luna')
-  files[`${dayOf(third)}/rollout-g-${third}.jsonl`] = rollout(third, 'gpt-6-luna', 'attempt three', clock.now())
-  await finish(`t${task}`)
-  expect(await resume('Open Codex Retry', third)).toBe(`codex exec resume ${third} -m gpt-6-luna -c model_reasoning_effort="low"`)
+  // Once it ended, a later call may write the same file: the finished card keeps the session a tick read.
+  await notice(`t${task}`)
+  files['D:/repo/retry.log'] = header('01a24b4d-dd22-7000-8000-0000000000e6', 'gpt-6-luna')
+  await ticks(2)
+  expect(await resume('Open Codex Retry', second)).toBe(`codex exec resume ${second} -m gpt-6-luna -c model_reasoning_effort="low"`)
 
   // A run whose log the map cannot follow names no session: a new file in its folder is not taken for its own.
   const unread = '01a24b4d-dd22-7000-8000-0000000000c3'

@@ -260,11 +260,14 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
   const { size } = await $.fs.stat(outputPath)
   if (size === r.outputSize) return r
-  // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over.
+  // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over
+  // with another session. The header of the session the card has is not applied again, so a model its session file
+  // named since stays.
   const head = codexHeader(await $.fs.read(outputPath, { length: HEAD }))
+  const card = head.session !== undefined && head.session === r.session ? r : withHeader(r, head)
   const offset = Math.max(0, size - TAIL)
   const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
-  return { ...withHeader(r, head), activity, outputSize: size }
+  return { ...card, activity, outputSize: size }
 }
 
 // A running run's session file: its model, effort and latest step from the file's end, read when it grew.
@@ -296,17 +299,15 @@ const failed = new Map<string, number>()
 const FAILS = 3
 // When session.start ran in this module; until then no finished run is read.
 let loadedAt = Infinity
-// A finished run: a Codex run's header if no tick read it or its output changed since (a retry may have started it
-// over), then its session file: the model and effort it ran on and, for a Codex run, its last model request while it ran.
+// A finished run: a Codex run's header if no tick read one, then its session file: the model and effort it ran on and,
+// for a Codex run, its last model request while it ran. A session a tick read is kept: once the run ended, a later call
+// may write the same output file.
 async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
-    if (r.family === 'codex' && r.outputPath !== undefined) {
-      const size = r.session === undefined ? undefined : (await $.fs.stat(r.outputPath).catch(() => undefined))?.size
-      if (r.session === undefined || (size !== undefined && size !== r.outputSize)) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
-    }
+    if (r.session === undefined && r.family === 'codex' && r.outputPath !== undefined) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
     if (done.session === undefined || done.resumable === false || done.shared) {
       settled.add(v)
       return done
