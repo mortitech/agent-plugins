@@ -279,14 +279,19 @@ async function watchSession($: EngineInterface, r: Agent, path: string): Promise
 }
 // What the run's own records in its session file say: those written while it ran. A Claude CLI run's model is the
 // one its answers name; an alias it was launched with (`opus`) is no other model, and a context suffix it was launched
-// with (`opus[1m]`), which the answers leave out, stays on the model they name.
+// with (`opus[1m]`), which the answers leave out, stays on the model they name. A finished run's read goes further
+// back while it finds no model, up to BACK bytes: a CLI can write a large record after the answer (a Claude CLI
+// attachment of over 100 KB).
 async function readSession($: EngineInterface, r: Agent, path: string, size: number) {
-  const offset = Math.max(0, size - ROLLOUT)
-  const text = await $.fs.read(path, { offset, length: size - offset })
-  const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
-  const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
-  const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
-  return { card, activity, text }
+  for (let length = ROLLOUT; ; length *= 4) {
+    const offset = Math.max(0, size - length)
+    const text = await $.fs.read(path, { offset, length: size - offset })
+    const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
+    if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK) continue
+    const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
+    const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
+    return { card, activity, text }
+  }
 }
 
 // A finished run is read once per version of its card: once the map took a read of it, or after FAILS reads
@@ -331,6 +336,8 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
 
 // How much of a session file's end is read for its model, effort, latest step and last token count.
 const ROLLOUT = 65_536
+// How far back a finished run's read goes for its model.
+const BACK = 4 * 1_048_576
 const home = async ($: EngineInterface) => (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
 const codexHome = async ($: EngineInterface) => (await $.env.get('CODEX_HOME')) ?? `${await home($)}/.codex`
 const dayDir = (root: string, d: Date) => `${root}/sessions/${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`

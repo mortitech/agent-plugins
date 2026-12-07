@@ -1075,6 +1075,7 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   expect(asked).toBe(4)
 })
 
+
 test("a run whose session is known takes its details from its own records in its own session file, found by that id alone; a run with none stays unknown", async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   on('command.register', () => ({ value: { command: 'cockpit' } }))
@@ -1276,6 +1277,16 @@ test("a run whose session is known takes its details from its own records in its
   await ticks(2)
   await finish(`t${task}`)
   expect(await resume('Open Claude CLI Wide', wide)).toBe(`claude -p --resume ${wide} --model claude-opus-5-5[1m]`)
+
+  // A run launched with no model whose CLI wrote a large record after its answer: its finished card reads back to the
+  // answer for its model.
+  const long = '7b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e61'
+  await $.tool.call({ tool: 'Bash', command: `claude -p --session-id ${long} "Summarize the log" > long.md`, description: 'Long', run_in_background: true })
+  const attachment = JSON.stringify({ type: 'attachment', timestamp: iso(clock.now() + 1_500), attachment: { content: 'x'.repeat(100_000) } })
+  files[`C:/Users/me/.claude/projects/D--repo/${long}.jsonl`] = `${answer(long, 'claude-opus-5-5', clock.now() + 1_000)}\n${attachment}`
+  await ticks(2)
+  await finish(`t${task}`)
+  expect(await resume('Open Claude CLI Long', long)).toBe(`claude -p --resume ${long} --model claude-opus-5-5`)
 
   // A foreground run that wrote its header to the call's own output: its session, then its file's last request.
   const quick = '01a24b4d-dd22-7000-8000-0000000000d4'

@@ -239,7 +239,10 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
     else if (p.type === 'reasoning') out.activity = 'thinking'
     else if (p.type === 'message' && p.role === 'assistant') out.activity = 'writing its answer'
     else if ((p.type === 'custom_tool_call' || p.type === 'function_call') && typeof (p.input ?? p.arguments) === 'string') {
-      const step = firstLine(String(p.input ?? p.arguments).replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '')) ?? ''
+      const input = String(p.input ?? p.arguments)
+      // The command an exec tool's code runs (`const r = await tools.exec_command({cmd:"ls", …})`) is the step.
+      const cmd = /\bcmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1]
+      const step = firstLine(cmd === undefined ? input.replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '') : unquoted(cmd)) ?? ''
       out.activity = p.name === 'apply_patch' ? 'editing files' : `running ${clip(step.replace(/^["'[]+/, '').trim(), 60)}`
     }
   }
@@ -247,6 +250,14 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+// A quoted string's text, its escapes read as JSON's; left as written when they are not.
+const unquoted = (s: string) => {
+  try {
+    return String(JSON.parse(`"${s}"`))
+  } catch {
+    return s
+  }
+}
 // What a Codex run is doing, from the end of its output: the last step it wrote (a command, a thought, a file edit).
 export function codexActivity(tail: string): string | undefined {
   const lines = tail.split(/\r?\n/).map(l => l.replace(/^\[[^\]]*\]\s*/, '').trim())
@@ -255,8 +266,9 @@ export function codexActivity(tail: string): string | undefined {
     const after = lines.slice(i + 1).find(l => l !== '') ?? ''
     if (line === 'exec' || line.startsWith('exec ')) {
       const cmd = (line === 'exec' ? after : line.slice(5)).replace(/\s+in\s+[^\s'"]+$/, '')
-      // The shell's quoted script, also when a long one wraps past this line.
-      const inner = /(?:-Command|-lc|-c)\s+(["'])(.*?)(?:\1\s*$|$)/.exec(cmd)?.[2] ?? cmd
+      // The shell's quoted script, also when a long one wraps past this line, or PowerShell's unquoted one.
+      const shell = /(?:-Command|-lc|-c)\s+(["'])(.*?)(?:\1\s*$|$)|-Command\s+(.+)/.exec(cmd)
+      const inner = shell?.[2] ?? shell?.[3] ?? cmd
       return `running ${clip(inner.trim(), 60)}`
     }
     if (line === 'thinking') return after ? `thinking · ${clip(after.replace(/\*\*/g, ''), 60)}` : 'thinking'

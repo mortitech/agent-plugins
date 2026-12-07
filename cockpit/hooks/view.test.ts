@@ -29,6 +29,7 @@ import {
   rootSvg,
   rowSvg,
   sessionStart,
+  sessionTail,
   shortModel,
   spark,
   timeline,
@@ -134,6 +135,17 @@ test("a Codex run's output names its model and effort and its latest step", asyn
   expect(codexActivity('codex\nDone.\ntokens used\n246,929\nDone.')).toBe('finishing')
   expect(codexActivity('codex\nDone: labels fixed.')).toBe('writing its answer')
   expect(codexActivity('just output')).toBe(undefined)
+})
+
+test("a Codex step names the command its exec tool ran, from the session file and from a PowerShell output log", async () => {
+  const at = Date.parse('2026-12-07T22:29:00Z')
+  const call = (input: string) => JSON.stringify({ timestamp: '2026-12-07T22:29:15Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input } })
+  const step = (input: string) => sessionTail('codex', call(input), at, Infinity).activity
+  expect(step('const r = await tools.exec_command({cmd:"wc -l scenario.md",shell:"powershell",workdir:"D:\\\\repo"});\ntext(r.output)')).toBe('running wc -l scenario.md')
+  expect(step('const r = await tools.exec_command({cmd:"Get-Content \\"a b.md\\"\\nGet-Date",shell:"powershell"})')).toBe('running Get-Content "a b.md"')
+  expect(step('{"cmd":"npm test","workdir":"/repo"}')).toBe('running npm test')
+  expect(step('npm run build')).toBe('running npm run build')
+  expect(codexActivity('exec\n"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command ls in D:\\repo\n')).toBe('running ls')
 })
 
 test("a background task's notice says which task ended, how, and its exit code", async () => {
