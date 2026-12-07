@@ -366,10 +366,14 @@ test('finished agents stay for the session, up to the ones that ended last; runn
   ]
   expect(keepFinished(many).map(a => a.id)).toEqual(many.filter(a => a.id !== 'old').map(a => a.id))
   // A map that spans days keeps its timeline to 8 ticks, each labelled with its own date.
-  const tl = timeline([agent('week', { status: 'completed', startedAt: NOW - 30 * 24 * 60 * MIN, endedAt: NOW - 29 * 24 * 60 * MIN })], NOW, 1200)
+  const week = agent('week', { status: 'completed', startedAt: NOW - 30 * 24 * 60 * MIN, endedAt: NOW - 29 * 24 * 60 * MIN })
+  const tl = timeline([week], NOW, 1200)
   expect(tl !== undefined && (tl.now - tl.t0) / tl.step <= 8).toBe(true)
   const labels = [...rootSvg('Opus 5.5', 1200, true, tl).source.matchAll(/y="38" text-anchor="middle">([^<]+)</g)].map(m => m[1])
   expect([labels.length >= 7, new Set(labels).size === labels.length, labels.every(l => l === 'now' || /^\d{1,2} [A-Z][a-z]{2}$/.test(l ?? ''))]).toEqual([true, true, true])
+  // Beside its bar, a guessed end's duration reads ~ as on its card.
+  const took = (a: typeof week) => rowSvg(mapRows([a], {}, false).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
+  expect([took(week), took({ ...week, guessed: true })]).toEqual(['24h 00m', '~24h 00m'])
 })
 
 test('the row groups running agents by family and model', async () => {

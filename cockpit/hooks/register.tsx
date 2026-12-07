@@ -229,7 +229,7 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, 
 // A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.family !== 'codex' || r.outputPath === undefined) return r
-  if (r.endedAt !== undefined) return r.settled || settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
+  if (r.endedAt !== undefined) return r.endedAt < loadedAt || settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
@@ -240,26 +240,22 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
 }
 
 // A finished Codex run is read once per version of its card: once the map took a read of it, or after FAILS reads
-// that failed. In flight it is not read again. The card keeps `settled` from then on, so a reload does not read it
-// again; these sets, kept in the module, cover the ticks before the card takes its read.
+// that failed. In flight it is not read again. A run that ended before the module loaded (a reload, or a newer
+// version) keeps what the map had of it: its output file may hold a later run's by now.
 const version = (r: Agent) => `${r.id}|${sameRun(r)}`
 const settled = new Set<string>()
 const settling = new Set<string>()
 const failed = new Map<string, number>()
 const FAILS = 3
-// An output file written later than this after its run ended is a later run's: nothing in it is this run's.
-const REUSED = MINUTE
+// When session.start ran in this module; until then no finished run is read.
+let loadedAt = Infinity
 // A finished Codex run: its header if no tick read it, then its session file's last model request while it ran.
 async function settle($: EngineInterface, r: Agent, outputPath: string, startedAt: number, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
-    if (r.session === undefined) {
-      // A card a version without `settled` stored, read before, whose file another run has since taken.
-      if ((await $.fs.stat(outputPath)).mtimeMs > endedAt + REUSED) return { ...r }
-      done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
-    }
+    if (r.session === undefined) done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
     if (done.session === undefined || done.resumable === false) return done
     return { ...done, ...(await lastRequest($, done.session, startedAt, endedAt)) }
   } catch (e) {
@@ -268,8 +264,7 @@ async function settle($: EngineInterface, r: Agent, outputPath: string, startedA
     failed.set(v, n)
     if (n < FAILS) throw e
     settled.add(v)
-    // A new card, so the map takes it and marks it settled.
-    return { ...done }
+    return done
   } finally {
     settling.delete(v)
   }
@@ -382,7 +377,7 @@ async function refresh($: EngineInterface, readPct?: number) {
         // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
         if (!w.isFinal) return heard
         // A finished card took its one read: neither it nor what it becomes is read again.
-        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}), settled: true as const }
+        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))
         return taken
       }),
@@ -453,6 +448,7 @@ export const register: Register = on => {
   // A reload stops `every` and runs session.start again, which starts the tick anew.
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
+    loadedAt = await $.clock.now()
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))

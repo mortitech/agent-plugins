@@ -451,25 +451,30 @@ test("after a reload a finished run's output file is not read again: a later run
   on('agent.list', () => ({ value: [] }))
   // The output path now holds a later run, whose header names its session.
   const reads: string[] = []
-  on('fs.stat', () => ({ value: { kind: 'file', size: 200, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 200, mtimeMs: now - 30_000, isLink: false, version: 1 } }))
   on('fs.read', (_, e) => {
     reads.push(e.path)
     return { value: 'model: gpt-6.2-astra\nreasoning effort: high\nsession id: 01a24b4d-dd22-7000-8000-000000000002\n--------\n' }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  // What the map held before the reload, which the session's state keeps: run A, finished two hours ago and read
-  // then, its header naming no session; and run Z, which a version that kept no `settled` stored the same way. The
-  // reload starts the module over; both files were written after their runs ended (`mtimeMs` is now).
-  const ended = { family: 'codex' as const, type: 'Codex', status: 'completed', startedAt: now - 3 * 60 * MIN, endedAt: now - 2 * 60 * MIN, samples: [] }
+  // What the map held before the reload, which the session's state keeps: run A, finished two hours ago, and run Z,
+  // finished a minute ago, its file rewritten 30 seconds later; neither header named a session. The reload starts the
+  // module over, as a newer version's first load does.
+  const run = { family: 'codex' as const, type: 'Codex', model: 'gpt-6.2-astra', effort: 'high', status: 'completed', samples: [] }
   const held = [
-    { ...ended, id: 'a', label: 'Run A', outputPath: 'C:/t/run.log', settled: true as const },
-    { ...ended, id: 'z', label: 'Run Z', outputPath: 'C:/t/old.log' },
+    { ...run, id: 'a', label: 'Run A', outputPath: 'C:/t/run.log', startedAt: now - 3 * 60 * MIN, endedAt: now - 2 * 60 * MIN },
+    { ...run, id: 'z', label: 'Run Z', outputPath: 'C:/t/old.log', startedAt: now - 10 * MIN, endedAt: now - MIN },
   ]
   on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: held, version: 1 } } : next(e)))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   for (let i = 0; i < 4; i++) await clock.advance(5_000)
   expect(reads).toEqual([])
+  // Run Z keeps what it had: no session, so no way to resume the later run in its name.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: String((await pane.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Codex Run Z')?.key) })
+  expect([(await pane.find({ type: 'Text', text: /Run Z/ })) !== undefined, await pane.find({ type: 'Text', text: /exec resume/ })]).toEqual([true, undefined])
+  await pane.unmount()
 })
 
 test('a Claude CLI run started from a shell is on the map until its background task ends', async ($, on) => {

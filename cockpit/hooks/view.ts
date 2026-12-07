@@ -560,7 +560,7 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
     // Drawn at the minute, an agent may have started or ended since: it is held at now.
     const bx0 = at(tl, Math.min(a.startedAt, tl.now))
     const bx1 = Math.max(bx0 + 3, at(tl, Math.min(a.endedAt ?? tl.now, tl.now)))
-    const took = since((a.endedAt ?? now) - a.startedAt)
+    const took = `${ended && a.guessed ? '~' : ''}${since((a.endedAt ?? now) - a.startedAt)}`
     const fill = !ended ? hue : a.status === 'failed' ? HUE.failed : HUE.ended
     bar =
       grid(tl, 0, height) +
