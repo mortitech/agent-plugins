@@ -218,6 +218,13 @@ test('a call for help or the version, and a shell that only checks syntax, start
   // A batch file's words and a CR are read by rules the reader does not follow: no call for help is found there.
   expect(await families('quoted.cmd')).toEqual(['codex', 'codex'])
   expect(await families('bash crlf.sh')).toEqual(['codex'])
+  // A shell's -c text comes out of the outer shell's quoting, which the reader does not decode as each shell does.
+  expect(await families("powershell -NoProfile -Command 'claude -p ''explain --help'''")).toEqual(['claude'])
+  expect(await families("bash -c 'codex exec --help'")).toEqual(['codex'])
+  // zsh runs the script after all when a later option turns execution back on.
+  expect(await families('zsh -n -o exec launch.sh')).toEqual(['codex'])
+  expect(await families('zsh -no exec launch.sh')).toEqual(['codex'])
+  expect(await families('zsh -o exec -n launch.sh')).toEqual([])
   expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
   // An option the reader does not know, or one that takes several values, may take the next word as its value.
   expect(await families('claude -p --system-prompt-file --help review')).toEqual(['claude'])

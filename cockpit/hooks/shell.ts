@@ -348,7 +348,9 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
     if (group.includes('c')) hasC = true
     if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '' }
     // A group's option value, as -cO's: -c's text comes after it.
-    if ((isPwsh ? VALUED.pwsh : VALUED.sh).test(a)) k++
+    const value = (isPwsh ? VALUED.pwsh : VALUED.sh).test(a) ? (w[++k] ?? '') : ''
+    // zsh turns execution back on for a later -o exec (or --exec): any option naming exec after -n undoes it.
+    if (/exec/i.test(a + value)) noExec = false
   }
   if (noExec) return hasC ? { text: '' } : { at: w.length }
   return hasC ? { text: w[k] ?? '' } : { at: k }
@@ -367,10 +369,11 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
     for (const part of stages(raw)) {
       // The groups and substitutions in this stage run first, each in a subshell: a cd or variable in it stays there.
       for (const [, n] of part.matchAll(MARKED)) found.push(...(await walk(bodies[Number(n)] ?? '', { ...ctx, vars: { ...ctx.vars } }, read, true)))
-      // A shell's -c text is read before this level's variables touch it.
+      // A shell's -c text is read before this level's variables touch it. Its words come out of this level's quoting,
+      // which the reader does not decode as every shell does (PowerShell's ''), so no call for help is found in it.
       const inner = shellOf(words(part))
       if (inner !== undefined && 'text' in inner) {
-        found.push(...(await walk(inner.text, ctx, read)))
+        found.push(...(await walk(inner.text, { ...ctx, unsure: true }, read)))
         continue
       }
       const stage = expand(part, ctx.vars, ctx.args)
