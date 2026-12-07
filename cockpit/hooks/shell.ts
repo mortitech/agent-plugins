@@ -242,20 +242,30 @@ const VALUED_BY = {
   codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
-// A program's words as it parses them, options anywhere among the others: each valued option skips its value and
-// each redirect its target. Whether a help or version flag is among its options, and its other words (subcommands,
+// A program's words as it parses them (its redirects already gone), options anywhere among the others: each valued
+// option skips its value. Whether a help or version flag is among its options, and its other words (subcommands,
 // prompts) in order.
 function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; others: string[] } {
   const others: string[] = []
   for (let k = 0; k < args.length; k++) {
     const a = args[k] ?? ''
-    if (/^(?:\d*|&)?(?:>>?|<<<|<)$/.test(a)) k++
-    else if (/^(?:\d*|&)?(?:>>?|<<<|<)./.test(a)) continue
-    else if (help.test(a)) return { help: true, others }
-    else if (a.startsWith('-') && a !== '-') k += valued.test(a) ? 1 : 0
+    if (help.test(a)) return { help: true, others }
+    if (a.startsWith('-') && a !== '-') k += valued.test(a) ? 1 : 0
     else others.push(a)
   }
   return { help: false, others }
+}
+
+// A stage without its redirects (`> out`, `explain>out`, `2>&1`, `< in`), found outside quotes as the shell finds
+// them: the words the program itself is given.
+const unredirected = (s: string) => {
+  let kept = ''
+  let at = 0
+  for (const m of bare(s).matchAll(/(?:(?<=^|[\s;|&()])\d+|&)?(?:>>?|<<<|<<-?|<)(?:&\d*-?|\s*(?:"[^"]*"|'[^']*'|[^\s&|;<>]+))/g)) {
+    kept += `${s.slice(at, m.index)} `
+    at = m.index + m[0].length
+  }
+  return kept + s.slice(at)
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -263,8 +273,8 @@ function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; o
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
 // `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run: a
 // help or version flag among the program's options (`codex … exec`'s, `claude`'s), the `help` subcommand around
-// `exec`, or a help word as the companion's subcommand. A flag that is another option's value or a redirect's target
-// asks for nothing.
+// `exec`, or a help word as the companion's subcommand. A flag that is another option's value, or a redirect's target
+// (`walk` passes the words without their redirects), asks for nothing.
 export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
@@ -353,7 +363,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       }
       const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
-      const run = runOf(w)
+      const run = runOf(words(unredirected(stage)))
       if (run) {
         found.push({ ...run, output: out(stage, ctx.cwd) })
         continue
