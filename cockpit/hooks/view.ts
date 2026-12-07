@@ -204,7 +204,60 @@ export function codexLastRequest(tail: string, from: number, until: number): { l
   return {}
 }
 
+// A model's name as a session file gives it: a plain id, as the header's.
+const MODEL = /^[\w.:-]+$/
+
+// What a run's session file says of it, from its end: the model and effort of its latest turn and its latest step.
+// A Codex file names them in `turn_context` records and logs each step; a Claude transcript names the model on each
+// answer. Only records written between `from` and `until` (the run's start and end, or now) are its own: an earlier
+// run and a later resume write in the same file. The first line of a tail may start mid-record.
+export function sessionTail(family: 'codex' | 'claude', tail: string, from: number, until: number): { model?: string; effort?: string; activity?: string } {
+  const out: { model?: string; effort?: string; activity?: string } = {}
+  const lines = tail.split('\n')
+  for (let i = lines.length - 1; i >= 0 && (out.model === undefined || (family === 'codex' && out.activity === undefined)); i--) {
+    let e: { timestamp?: unknown; type?: string; payload?: Record<string, unknown>; message?: { model?: unknown; role?: unknown } }
+    try {
+      e = JSON.parse(lines[i] ?? '')
+    } catch {
+      continue
+    }
+    const at = Date.parse(String(e?.timestamp))
+    if (!(at >= from && at <= until)) continue
+    if (family === 'claude') {
+      const model = e.type === 'assistant' ? e.message?.model : undefined
+      if (typeof model === 'string' && MODEL.test(model)) out.model ??= model
+      continue
+    }
+    const p = e.payload ?? {}
+    if (e.type === 'turn_context' && out.model === undefined) {
+      if (typeof p.model === 'string' && MODEL.test(p.model)) out.model = p.model
+      if (typeof p.effort === 'string' && /^\w+$/.test(p.effort)) out.effort = p.effort
+    }
+    if (out.activity !== undefined) continue
+    if (e.type === 'event_msg' && p.type === 'task_complete') out.activity = 'finishing'
+    else if (e.type !== 'response_item') continue
+    else if (p.type === 'reasoning') out.activity = 'thinking'
+    else if (p.type === 'message' && p.role === 'assistant') out.activity = 'writing its answer'
+    else if ((p.type === 'custom_tool_call' || p.type === 'function_call') && typeof (p.input ?? p.arguments) === 'string') {
+      const input = String(p.input ?? p.arguments)
+      // The command an exec tool's code runs (`const r = await tools.exec_command({cmd:"ls", …})`) is the step.
+      const cmd = /\bcmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1]
+      const step = firstLine(cmd === undefined ? input.replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '') : unquoted(cmd)) ?? ''
+      out.activity = p.name === 'apply_patch' ? 'editing files' : `running ${clip(step.replace(/^["'[]+/, '').trim(), 60)}`
+    }
+  }
+  return out
+}
+
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+// A quoted string's text, its escapes read as JSON's; left as written when they are not.
+const unquoted = (s: string) => {
+  try {
+    return String(JSON.parse(`"${s}"`))
+  } catch {
+    return s
+  }
+}
 // What a Codex run is doing, from the end of its output: the last step it wrote (a command, a thought, a file edit).
 export function codexActivity(tail: string): string | undefined {
   const lines = tail.split(/\r?\n/).map(l => l.replace(/^\[[^\]]*\]\s*/, '').trim())
@@ -213,8 +266,9 @@ export function codexActivity(tail: string): string | undefined {
     const after = lines.slice(i + 1).find(l => l !== '') ?? ''
     if (line === 'exec' || line.startsWith('exec ')) {
       const cmd = (line === 'exec' ? after : line.slice(5)).replace(/\s+in\s+[^\s'"]+$/, '')
-      // The shell's quoted script, also when a long one wraps past this line.
-      const inner = /(?:-Command|-lc|-c)\s+(["'])(.*?)(?:\1\s*$|$)/.exec(cmd)?.[2] ?? cmd
+      // The shell's quoted script, also when a long one wraps past this line, or PowerShell's unquoted one.
+      const shell = /(?:-Command|-lc|-c)\s+(["'])(.*?)(?:\1\s*$|$)|-Command\s+(.+)/.exec(cmd)
+      const inner = shell?.[2] ?? shell?.[3] ?? cmd
       return `running ${clip(inner.trim(), 60)}`
     }
     if (line === 'thinking') return after ? `thinking · ${clip(after.replace(/\*\*/g, ''), 60)}` : 'thinking'

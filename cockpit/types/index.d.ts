@@ -52,6 +52,12 @@ export type Agent = {
   // What resumes a run (its session id) and whether its launch kept none; when its last model request began, the
   // cache tier that request wrote and its context; the model a Codex launch asked for where its header names another.
   session?: string
+  // The session file its CLI writes, found by its session id, with that file's size when last read.
+  sessionPath?: string
+  sessionSize?: number
+  // One of several runs of its family that one call starts: they share the call's start and end, so no record in a
+  // session file can be tied to one of them, and none is read.
+  shared?: true
   resumable?: false
   lastAt?: number
   ttl?: '5m' | '1h'
