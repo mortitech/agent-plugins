@@ -1189,8 +1189,8 @@ test("a run whose session is known takes its details from its own records in its
   files[transcript] = answer(review, 'claude-sonnet-5-5', clock.now() + 1_000)
   await ticks(2)
   expect(await line(/Review/)).toMatch(/^Claude CLI · Sonnet 5\.5 · running/)
-  // A resume that answers in the same transcript after this run ended, before its end is read, is not this run.
-  files[transcript] += `\n${answer(review, 'claude-opus-5-5', clock.now() + 30_000)}`
+  // An answer in the same transcript written after this run ended, and before the next run started, is neither's.
+  files[transcript] += `\n${answer(review, 'claude-haiku-5-5', clock.now() + 1_000)}`
   await finish(`t${task}`)
   expect(await resume('Open Claude CLI Review', review)).toBe(`claude -p --resume ${review} --model claude-sonnet-5-5`)
 
