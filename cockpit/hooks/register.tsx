@@ -4,7 +4,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, sessionBody } from './rows'
 import { findRuns, stem } from './shell'
-import type { Found } from './shell'
+import type { Found, Shell } from './shell'
 import {
   agentParts,
   bar,
@@ -75,7 +75,7 @@ const TAIL = 32_768
 // How much of a script a command runs is read to find the Codex runs inside it.
 const SCRIPT = 65_536
 let tick: Timer | undefined
-// The session's working folder, where a command's relative script paths start (session.start sets it, a reload too).
+// The session's starting folder, used if the shell's folder cannot be read.
 let cwd = ''
 // The runs one tool call started: one keeps the call's id, several add :1, :2 …
 const ofCall = (id: string) => (r: { id: string }) => r.id === id || r.id.startsWith(`${id}:`)
@@ -83,6 +83,8 @@ const ofCall = (id: string) => (r: { id: string }) => r.id === id || r.id.starts
 // next half minute, and once more when a foreground call returns (`reread`). Kept in the module: a reload drops them.
 type Watch = Call & {
   command: string
+  cwd: string
+  tool: Shell
   // Each script the call runs and what it last held (undefined: not there yet). A script a later call runs is frozen
   // at what it held when that call started: what the later call writes there is its own.
   texts: Map<string, string | undefined>
@@ -119,7 +121,7 @@ const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit',
 async function recheck($: EngineInterface, w: Watch) {
   w.isReading = true
   try {
-    const found = await findRuns(w.command, cwd, async path => {
+    const found = await findRuns(w.command, w.cwd, async path => {
       if (!w.frozen.has(path)) {
         const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
         // A later call may have frozen it while this read was in flight: what it read then is that call's.
@@ -128,7 +130,7 @@ async function recheck($: EngineInterface, w: Watch) {
         if (text !== undefined || !w.texts.has(path)) w.texts.set(path, text)
       }
       return w.texts.get(path)
-    })
+    }, w.tool)
     if (JSON.stringify(found) === JSON.stringify(w.found)) return
     w.found = found
     const ofThis = ofCall(w.id)
@@ -173,14 +175,15 @@ const cards = (found: Found[], call: Call): Agent[] =>
 // A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
 // watched, as it may write them itself.
 type Start = { call: Call; watch?: Watch }
-async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string }): Promise<Start | undefined> {
+async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string; tool: Shell }): Promise<Start | undefined> {
+  const folder = await $.session.cwd().catch(() => cwd)
   const texts = new Map<string, string | undefined>()
-  const found = await findRuns(e.command, cwd, async path => {
+  const found = await findRuns(e.command, folder, async path => {
     const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
     // A program started as ./x, which findRuns skips, is not watched.
     if (!text?.includes('\0')) texts.set(path, text)
     return text
-  }).catch((): Found[] => [])
+  }, e.tool).catch((): Found[] => [])
   for (const w of watches)
     for (const [path, text] of texts)
       if (w.texts.has(path) && !w.frozen.has(path)) {
@@ -191,7 +194,7 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
   if (found.length > 0) await update($, runs, list => [...list, ...cards(found, call)])
   if (texts.size === 0) return { call }
-  const watch: Watch = { ...call, command: e.command, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
+  const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
   return { call, watch }
 }

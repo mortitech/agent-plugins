@@ -562,7 +562,7 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   // The test runner has timers; the mod's types leave them out.
   const wait = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix" > D:/s/fix.log', description: 'Fix', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" "fix" > D:/s/fix.log 2>&1', description: 'Fix', run_in_background: true })
   await clock.advance(5_000)
 
   // Running: the model its header names, in the warning tone, with the one it was asked for.
@@ -785,7 +785,7 @@ test('a watched call follows a launcher named by a variable or started by anothe
   // A launcher that starts another, each written after the call returned: each run joins on the tick after its write.
   runs = { task: 'n1' }
   await $.tool.call({ tool: 'Bash', command: 'bash /d/s/outer.sh', description: 'Nested', run_in_background: true })
-  files.set('D:/s/outer.sh', 'cd /d/s\ncodex exec -m gpt-6-luna "draft" > draft.log\nbash inner.sh\n')
+  files.set('D:/s/outer.sh', 'cd /d/s\ncodex exec -m gpt-6-luna "draft" > draft.log 2>&1\nbash inner.sh\n')
   await clock.advance(5_000)
   expect(await lines(/Nested|draft|check/)).toEqual(['Codex · gpt-6-luna · running · <1m · Nested'])
   files.set('D:/s/inner.sh', 'claude -p --model claude-opus-5-5 "check" > check.md\n')
@@ -873,7 +873,7 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
   // reads them a last time.
   files.set('D:/s/re.sh', claude('claude-haiku-5-5', 're'))
   runs = { task: 'a1', write: ['D:/s/re.sh', claude('claude-opus-5-5', 're')] }
-  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-luna "direct" > direct.log; bash /d/s/re.sh', description: 'Both', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-luna "direct" > direct.log 2>&1; bash /d/s/re.sh', description: 'Both', run_in_background: true })
   await notify('a1', 'failed', 1)
   const both = await lines(/· direct|· re/)
   expect(both.length).toBe(2)
@@ -935,7 +935,7 @@ test('a task that ends before a tick or as the half minute runs out keeps its la
   expect(await lines(/Held|Takeover/)).toEqual(['Claude CLI · Opus 5.5 · running · <1m · Held', 'Claude CLI · Haiku 5.5 · running · <1m · Takeover'])
 
   // An output read in flight while its card is replaced by another run leaves the new card alone.
-  files.set('D:/s/swap.sh', 'codex exec -m gpt-6-luna "go" > /d/s/old.log\n')
+  files.set('D:/s/swap.sh', 'codex exec -m gpt-6-luna "go" > /d/s/old.log 2>&1\n')
   files.set('D:/s/old.log', OUTPUT)
   runs = { task: 'a5' }
   await $.tool.call({ tool: 'Bash', command: 'bash /d/s/swap.sh', description: 'Swap', run_in_background: true })
@@ -978,7 +978,7 @@ test("a tick that reads a run's output while its call returns keeps the task the
   const settle = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
 
-  const call = $.tool.call({ tool: 'Bash', command: 'codex exec "fix" > fix.log', description: 'Race', run_in_background: true })
+  const call = $.tool.call({ tool: 'Bash', command: 'codex exec "fix" > fix.log 2>&1', description: 'Race', run_in_background: true })
   await settle()
   isHeld = true
   const tick = clock.advance(5_000)
@@ -994,4 +994,83 @@ test("a tick that reads a run's output while its call returns keeps the task the
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /Race/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6\.2-sol high · done <1m ago .*Race · exit 0$/)
   await pane.unmount()
+})
+
+test('each call keeps its shell folder when reading its log or rereading its launcher', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let folder: string | undefined = 'D:/repo/sub'
+  let asked = 0
+  on('session.cwd', () => {
+    asked++
+    return folder === undefined ? { deny: 'no folder' } : { value: folder }
+  })
+  let calls = 0
+  on('tool.run', () => {
+    expect(asked).toBe(++calls)
+    return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'task-' + calls, backgroundOutputPath: 'D:/tasks/output-' + calls } }
+  })
+  const session = '01a24b4d-dd22-7000-8000-000000000001'
+  const log = 'D:/repo/sub/header.log'
+  const script = 'D:/repo/sub/launch.sh'
+  const files = new Map([
+    [log, 'model: test-model\nreasoning effort: high\nsession id: ' + session + '\n--------\n'],
+    [script, 'codex exec -m first-model ok 2> first.log'],
+    ['D:/repo/other/launch.sh', 'codex exec -m other-model ok 2> other.log'],
+  ])
+  const reads: string[] = []
+  on('fs.read', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    reads.push(path)
+    const value = files.get(path)
+    return value === undefined ? { deny: 'no file' } : { value }
+  })
+  // The files the plugin looks for show which folder each call's paths were read in.
+  const stats: string[] = []
+  on('fs.stat', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    stats.push(path)
+    return path === log ? { value: { kind: 'file', size: files.get(log)?.length ?? 0, mtimeMs: NOW, isLink: false, version: 1 } } : { deny: 'no file' }
+  })
+  const card = async (label: string) => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = (await pane.findAll({ type: 'Text', text: new RegExp(label) })).filter(t => t.props.wrap === 'truncate-end').map(t => t.text?.trimEnd())
+    await pane.unmount()
+    expect(found.length).toBe(1)
+    return found[0] ?? ''
+  }
+  const settle = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // A relative log and a relative launcher are read in the shell's folder, not the one the session started in.
+  await $.tool.call({ tool: 'PowerShell', command: '$d = "."; codex exec ok > "$D\\header.log" 2>&1', description: 'Relative log', run_in_background: true })
+  await $.tool.call({ tool: 'PowerShell', command: "$f = 'launch.sh'; bash \"$F\"", description: 'Relative script', run_in_background: true })
+  expect(await card('Relative script')).toMatch(/^Codex · first-model · running/)
+
+  // The shell moves on; the earlier calls keep their folder when their launcher is read again.
+  folder = 'D:/repo/other'
+  await $.tool.call({ tool: 'Bash', command: 'codex exec ok 2> next.log', description: 'Next folder', run_in_background: true })
+  files.set(script, 'codex exec -m second-model ok 2> second.log')
+  await clock.advance(5_000)
+  await settle()
+  expect(await card('Relative log')).toMatch(/^Codex · test-model high · running/)
+  expect(await card('Relative script')).toMatch(/^Codex · second-model · running/)
+  expect(reads.filter(path => path.endsWith('launch.sh'))).toEqual([script, script])
+  expect(stats).toContain(log)
+  expect(stats).toContain('D:/repo/other/next.log')
+  expect(stats).toContain('D:/repo/sub/second.log')
+  expect(stats.filter(path => /^D:\/repo\/(?:header|next|second)\.log$|^D:\/repo\/other\/second\.log$/.test(path))).toEqual([])
+  expect(asked).toBe(3)
+
+  // When the engine gives no folder, the session's own is the fallback.
+  folder = undefined
+  await $.tool.call({ tool: 'Bash', command: 'codex exec ok 2> fallback.log', description: 'Fallback', run_in_background: true })
+  await clock.advance(5_000)
+  await settle()
+  expect(stats).toContain('D:/repo/fallback.log')
+  expect(asked).toBe(4)
 })
