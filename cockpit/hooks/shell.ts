@@ -256,16 +256,25 @@ function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; o
   return { help: false, others }
 }
 
-// A stage without its redirects (`> out`, `explain>out`, `2>&1`, `< in`), found outside quotes as the shell finds
-// them: the words the program itself is given.
+// One redirect where it starts: an fd number or * only at a word's start, the operator, and its whole target word
+// (quoted and bare parts together, escapes kept) or an &N.
+const REDIRECT = /(?:(?<=^|[\s;|&()])(?:\d+|\*)|&)?(?:>>?|<<<|<<-?|<)(?:&\d*-?|\s*(?:"[^"]*"|'[^']*'|\\.|[^\s&|;<>"'\\])+)/y
+// A stage without its redirects (`> out`, `explain>out`, `2>&1`, `< in`), as the shell finds them: outside quotes and
+// not escaped (`explain\>` is a word). The words the program itself is given; read before expansion, as an operator
+// in a variable's value or an argument is text.
 const unredirected = (s: string) => {
+  const m = bare(s)
   let kept = ''
-  let at = 0
-  for (const m of bare(s).matchAll(/(?:(?<=^|[\s;|&()])\d+|&)?(?:>>?|<<<|<<-?|<)(?:&\d*-?|\s*(?:"[^"]*"|'[^']*'|[^\s&|;<>]+))/g)) {
-    kept += `${s.slice(at, m.index)} `
-    at = m.index + m[0].length
+  for (let i = 0; i < s.length; i++) {
+    REDIRECT.lastIndex = i
+    const r = /[<>&*\d]/.test(m[i] ?? '') && !isEscaped(s, i) ? REDIRECT.exec(m) : null
+    if (r === null) kept += s[i]
+    else {
+      kept += ' '
+      i += r[0].length - 1
+    }
   }
-  return kept + s.slice(at)
+  return kept
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -363,7 +372,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       }
       const stage = expand(part, ctx.vars, ctx.args)
       const w = words(stage)
-      const run = runOf(words(unredirected(stage)))
+      const run = runOf(words(expand(unredirected(part), ctx.vars, ctx.args)))
       if (run) {
         found.push({ ...run, output: out(stage, ctx.cwd) })
         continue

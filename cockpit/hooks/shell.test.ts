@@ -173,7 +173,11 @@ test('groups, branches, shells inside a pipeline and their own options are read 
 })
 
 test('a call for help or the version, and a shell that only checks syntax, start no run', async () => {
-  const launch: Record<string, string> = { 'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n', 'D:/repo/review scripts/launch.sh': 'codex exec go\n' }
+  const launch: Record<string, string> = {
+    'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n',
+    'D:/repo/review scripts/launch.sh': 'codex exec go\n',
+    'D:/repo/forward.sh': 'claude "$@"\n',
+  }
   const families = async (command: string) => (await findRuns(command, 'D:/repo', async path => launch[path])).map(f => f.family)
   expect(await families('codex exec --help | head -2')).toEqual([])
   expect(await families('codex exec -h')).toEqual([])
@@ -194,8 +198,9 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('claude < brief.md -p --help')).toEqual([])
   expect(await families('codex < brief.md exec --help')).toEqual([])
   expect(await families('codex exec resume --help')).toEqual([])
-  // Help as a prompt's word, an option's value or a redirect's target, a -n after the script, and shell options that
-  // only contain an n or a c still start their runs.
+  expect(await families('codex exec explain\\> --help')).toEqual([])
+  // Help as a prompt's word, an option's value or a redirect's whole target, a -n after the script, and shell options
+  // that only contain an n or a c still start their runs; an escaped > or one in a forwarded argument is text.
   expect(await families('codex -C help exec review')).toEqual(['codex'])
   expect(await families("bash -norc './review scripts/launch.sh'")).toEqual(['codex'])
   expect(await families("zsh -onoclobber './review scripts/launch.sh'")).toEqual(['codex'])
@@ -205,6 +210,9 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('codex exec explain> --help')).toEqual(['codex'])
   expect(await families('codex exec "explain > --help"')).toEqual(['codex'])
   expect(await families("claude 'Review this' -p --append-system-prompt >out --help")).toEqual(['claude'])
+  expect(await families("codex exec >'agent-'--help explain")).toEqual(['codex'])
+  expect(await families('claude explain\\> -p')).toEqual(['claude'])
+  expect(await families("./forward.sh 'List<T>' -p")).toEqual(['claude'])
   expect(await families('claude -p --append-system-prompt --help "Explain that option"')).toEqual(['claude'])
   expect(await families('node codex-companion.mjs task explain --help')).toEqual(['codex'])
   expect(await families('bash launch.sh -n')).toEqual(['codex'])
