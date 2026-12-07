@@ -1196,6 +1196,17 @@ test("a run whose session is known takes its details from its own records in its
   await ticks(2)
   expect(await resume('Open Codex Retry', second)).toBe(`codex exec resume ${second} -m gpt-6-luna -c model_reasoning_effort="low"`)
 
+  // A retry that resumes the same session on another model, with no session file the map can find: its new header's
+  // model.
+  const kept = '01a24b4d-dd22-7000-8000-0000000000f7'
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "check the build" > D:/repo/again.log 2>&1', description: 'Fallback', run_in_background: true })
+  files['D:/repo/again.log'] = header(kept, 'gpt-6-luna')
+  await ticks(1)
+  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6-luna low/)
+  files['D:/repo/again.log'] = `${header(kept, 'gpt-6.1-sol')}working\n`
+  await ticks(1)
+  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6\.1-sol low/)
+
   // A run whose log the map cannot follow names no session: a new file in its folder is not taken for its own.
   const unread = '01a24b4d-dd22-7000-8000-0000000000c3'
   await $.tool.call({ tool: 'Bash', command: 'codex exec "first" > "$(pwd)/first.log" 2>&1', description: 'First', run_in_background: true })

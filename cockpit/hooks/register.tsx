@@ -261,10 +261,10 @@ async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Pr
   const { size } = await $.fs.stat(outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over
-  // with another session. The header of the session the card has is not applied again, so a model its session file
-  // named since stays.
+  // with another session. The header of the session the card has is not applied again once that session's file is
+  // linked, so a model the file named since stays; the file logs a resume on another model as a turn of its own.
   const head = codexHeader(await $.fs.read(outputPath, { length: HEAD }))
-  const card = head.session !== undefined && head.session === r.session ? r : withHeader(r, head)
+  const card = head.session !== undefined && head.session === r.session && r.sessionPath !== undefined ? r : withHeader(r, head)
   const offset = Math.max(0, size - TAIL)
   const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
   return { ...card, activity, outputSize: size }
