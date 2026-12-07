@@ -232,6 +232,9 @@ test('a call for help or the version, and a shell that only checks syntax, start
   // Only a name as written counts: a variable's value may differ when the shell runs.
   expect(await families("opt=pipefail; bash -c 'opt=noexec'; bash -o \"$opt\" launch.sh")).toEqual(['codex'])
   expect(await families("zsh -n -o \"$opt\" -c 'codex exec go'")).toEqual(['codex'])
+  // Nor does a word that could still be an option end them, as a variable.
+  expect(await families('opt=--exec; zsh -n "$opt" launch.sh')).toEqual(['codex'])
+  expect(await families('bash --rcfile cfg -n launch.sh')).toEqual(['codex'])
   // The -c text is still read with this level's folder and variables, as before.
   const nested: Record<string, string> = { ...launch, 'D:/repo/sub/nested.sh': 'codex exec go\n' }
   expect((await findRuns("dir=sub; bash -c 'cd sub; dir=.'; bash \"$dir/nested.sh\"", 'D:/repo', async path => nested[path])).map(f => f.family)).toEqual(['codex'])

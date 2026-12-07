@@ -326,7 +326,8 @@ const VALUED = {
 // such as -lc, takes that operand; PowerShell's -Command the next word), or where its script operand is. Words after
 // the script are the script's arguments, not the shell's options. A shell with -n or -o noexec in force after its
 // options only checks the syntax (checks): it runs nothing. That is read from words as written, and only when each of
-// the shell's options and their values is plain text, so no expansion can change them.
+// the shell's options and their values, and the operand that ends them, is plain text, so no expansion, glob, escape
+// or +word (an option too) can change them.
 function shellOf(w: string[]): { text: string; checks: boolean } | { at: number; checks: boolean } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
@@ -342,7 +343,10 @@ function shellOf(w: string[]): { text: string; checks: boolean } | { at: number;
       k++
       break
     }
-    if (!a.startsWith('-') || a === '-') break
+    if (!a.startsWith('-') || a === '-') {
+      if (!OPERAND.test(a)) isPlain = false
+      break
+    }
     // A group of short options: its letters before any o, whose option name may be attached (zsh -onounset); bash's
     // whole option names (-noprofile, -norc) are no group.
     const group = !isPwsh && !SH_LONG.test(a) && /^-[a-zA-Z]+$/.test(a) ? (a.slice(1).split(/[oO]/)[0] ?? '') : ''
@@ -364,6 +368,7 @@ function shellOf(w: string[]): { text: string; checks: boolean } | { at: number;
   return { ...(hasC ? { text: w[k] ?? '' } : { at: k }), checks: noExec && isPlain }
 }
 const PLAIN = /^[\w./:=+-]+$/
+const OPERAND = /^[\w./:=-][\w./:=+ -]*$/
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read): Promise<Found[]> {
@@ -380,9 +385,10 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       for (const [, n] of part.matchAll(MARKED)) found.push(...(await walk(bodies[Number(n)] ?? '', { ...ctx, vars: { ...ctx.vars } }, read, true)))
       // A shell's -c text is read before this level's variables touch it. Its words come out of this level's quoting,
       // which the reader does not decode as every shell does (PowerShell's ''), so no call for help is found in it.
-      // A shell that only checks the syntax runs nothing, unless the reader is unsure of this text.
+      // A shell that only checks the syntax runs nothing, unless the reader is unsure of this text or of where its words
+      // end (other whitespace than space, tab and newline, which bash keeps in a word).
       const inner = shellOf(words(part))
-      if (inner?.checks && !ctx.unsure) continue
+      if (inner?.checks && !ctx.unsure && !/[^\S \t\n]/.test(part)) continue
       if (inner !== undefined && 'text' in inner) {
         const was = ctx.unsure
         ctx.unsure = true
