@@ -177,6 +177,7 @@ test('a call for help or the version, and a shell that only checks syntax, start
     'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n',
     'D:/repo/review scripts/launch.sh': 'codex exec go\n',
     'D:/repo/forward.sh': 'claude "$@"\n',
+    'D:/repo/stop.cmd': 'set STOP=--\r\ncodex exec %STOP% --help\r\n',
   }
   const families = async (command: string) => (await findRuns(command, 'D:/repo', async path => launch[path])).map(f => f.family)
   expect(await families('codex exec --help | head -2')).toEqual([])
@@ -209,8 +210,13 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families("$opts = , '--'; codex exec @opts --help")).toEqual(['codex'])
   expect(await families("codex exec 'he''lp'")).toEqual(['codex'])
   expect(await families('codex exec explain --help')).toEqual(['codex'])
-  // An option the reader does not know may take the next word as its value.
+  expect(await families('codex exec help ')).toEqual(['codex'])
+  expect(await families('codex exec explain\r--help')).toEqual(['codex'])
+  expect(await families('stop.cmd')).toEqual(['codex'])
+  expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
+  // An option the reader does not know, or one that takes several values, may take the next word as its value.
   expect(await families('claude -p --system-prompt-file --help review')).toEqual(['claude'])
+  expect(await families('codex exec -i a.png help')).toEqual(['codex'])
   expect(await families("pwsh -Command 'codex exec *> all.log help'")).toEqual(['codex'])
   expect(await families("pwsh -Command 'claude -p --append-system-prompt *>out.log --help go'")).toEqual(['claude'])
   expect(await families('claude -p --append-system-prompt \\${name > --help explain}')).toEqual(['claude'])

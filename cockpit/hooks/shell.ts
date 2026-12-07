@@ -80,6 +80,9 @@ function code(text: string): string {
   return kept.join('\n')
 }
 
+// A statement or stage without the spaces, tabs and newlines around it; other whitespace is part of a word.
+const strip = (s: string) => s.replace(/^[ \t\n]+|[ \t\n]+$/g, '')
+
 // Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
 export const statements = (text: string) => split(code(text))
 function split(src: string): string[] {
@@ -96,7 +99,7 @@ function split(src: string): string[] {
     }
   }
   out.push(src.slice(from))
-  return out.map(s => s.trim()).filter(Boolean)
+  return out.map(strip).filter(Boolean)
 }
 
 // What runs in a subshell, outside quotes: a ( … ) group where a command starts, and the substitutions $( … ), <( … )
@@ -141,7 +144,7 @@ const stages = (s: string) => {
     from = i + 1
   }
   out.push(s.slice(from))
-  return out.map(x => x.trim()).filter(Boolean)
+  return out.map(strip).filter(Boolean)
 }
 
 // A statement's words with quotes taken off (an escaped quote inside double quotes kept).
@@ -237,9 +240,9 @@ const plain = (v?: string) => {
 }
 
 // The options of `codex` (its own and `exec`'s) and `claude` that take a value, from their --help. One missing here
-// ends the help check where it stands (`parse`).
+// ends the help check where it stands (`parse`): Codex's -i is left out, as its values may swallow a `help` word.
 const VALUED_BY = {
-  codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
+  codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
 // A program's words as it parses them, options anywhere among the others: each valued option skips its value, and
@@ -257,15 +260,16 @@ function parse(args: string[], valued: RegExp, help: RegExp, flags = /^$/): { he
   return { help: false, others }
 }
 
-// A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = , + % -), or one
-// quoted string with no quote, $, backtick or backslash in it.
-const SURE = /^(?:[\w./:=,+%-]+|'[^'"$`\\]*'|"[^'"$`\\]*")$/
-// How many of a stage's words, as written, come before its first word that is not sure. That word and the rest may
-// reach the program otherwise than the reader reads them: a redirect, an escape, an expansion or substitution, a glob,
-// a splat, other whitespace, or quotes the shells join differently.
+// A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = , + -), or one
+// quoted string, not empty, with no quote, $, backtick or backslash in it.
+const SURE = /^(?:[\w./:=,+-]+|'[^'"$`\\]+'|"[^'"$`\\]+")$/
+// How many of a stage's words, as written and split at spaces, tabs and newlines, come before its first word that is
+// not sure. That word and the rest may reach the program otherwise than the reader reads them: a redirect, an escape,
+// an expansion or substitution (a shell's or a batch file's %), a glob, a splat, other whitespace, an empty argument
+// that Windows PowerShell drops, or quotes the shells join differently.
 const sure = (s: string) => {
   let n = 0
-  for (const m of bare(s).matchAll(/[^ \t\r\n]+/g)) {
+  for (const m of bare(s).matchAll(/[^ \t\n]+/g)) {
     if (!SURE.test(s.slice(m.index, m.index + m[0].length))) break
     n++
   }
