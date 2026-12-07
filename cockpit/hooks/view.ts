@@ -358,8 +358,8 @@ const spans = (parts: Part[], px: number, glyph: number) => {
 }
 // Past this many finished agents the map folds the older ones into a count, until the person shows them.
 export const FOLD_AFTER = 3
-// Finished agents stay on the map for the session: the ones that ended last, up to this many, so a session that runs
-// for days stays light. Running agents always stay.
+// Finished agents stay on the map for the session: the ones that ended last, up to this many in each list (subagents,
+// shell-started runs), so a session that runs for days stays light. Running agents always stay.
 export const KEEP_FINISHED = 500
 export function keepFinished(list: Agent[]): Agent[] {
   const ended = list.filter(isEnded)
@@ -416,8 +416,10 @@ export function mapSummary(agents: Agent[]): { text: string; tone?: 'success' | 
 // The timeline beside the tree: one time axis for every drawn row, from the first start (at least 5 minutes back)
 // to now; x0 and x1 are where it starts and ends in each row's drawing.
 export type Timeline = { t0: number; now: number; x0: number; x1: number; step: number }
-// The timeline's tick spacing: the first step that keeps it to 8 ticks or fewer.
-const tickStep = (span: number) => [1, 2, 5, 10, 15, 30, 60, 120, 240, 480].map(m => m * MINUTE).find(s => span / s <= 8) ?? 960 * MINUTE
+// The timeline's tick spacing: the first step that keeps it to 8 ticks or fewer; past that, whole 16-hour steps, as a
+// session's finished agents can span days.
+const tickStep = (span: number) =>
+  [1, 2, 5, 10, 15, 30, 60, 120, 240, 480].map(m => m * MINUTE).find(s => span / s <= 8) ?? Math.ceil(span / (8 * 960 * MINUTE)) * 960 * MINUTE
 export function timeline(agents: Agent[], now: number, width: number): Timeline | undefined {
   if (width < TIMELINE_FROM || agents.length === 0) return undefined
   const t0 = Math.min(now - 5 * MINUTE, ...agents.map(a => a.startedAt))

@@ -229,7 +229,7 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, 
 // A Claude CLI run writes its answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (r.family !== 'codex' || r.outputPath === undefined) return r
-  if (r.endedAt !== undefined) return settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
+  if (r.endedAt !== undefined) return r.settled || settled.has(version(r)) || settling.has(version(r)) ? r : settle($, r, r.outputPath, r.startedAt, r.endedAt)
   const { size } = await $.fs.stat(r.outputPath)
   if (size === r.outputSize) return r
   // The header is in the first few hundred bytes; read it until the file has grown past it, again if a retry started it over.
@@ -261,7 +261,8 @@ async function settle($: EngineInterface, r: Agent, outputPath: string, startedA
     failed.set(v, n)
     if (n < FAILS) throw e
     settled.add(v)
-    return done
+    // A new card, so the map takes it and marks it settled.
+    return { ...done }
   } finally {
     settling.delete(v)
   }
@@ -322,7 +323,9 @@ async function refresh($: EngineInterface, readPct?: number) {
       label: firstLine(a.label),
       status: a.status,
       startedAt: a.startTime,
-      endedAt: ENDED.has(a.status) ? (before?.endedAt ?? now) : undefined,
+      // First seen already ended (between two ticks, or let go by the map while the engine still lists it): its last
+      // request's start, else its own, so it keeps one time and an old agent never comes back as the newest.
+      endedAt: ENDED.has(a.status) ? (before?.endedAt ?? (before ? now : (a.lastRequest?.at ?? a.startTime))) : undefined,
       samples: a.tokenSamples,
       ...(a.lastRequest ? { lastAt: a.lastRequest.at } : {}),
       ...(a.lastRequest?.cacheTtl ? { ttl: a.lastRequest.cacheTtl } : {}),
@@ -369,7 +372,7 @@ async function refresh($: EngineInterface, readPct?: number) {
         // A read begun while it ran, ended meanwhile: its header only; the next tick gives it its finished read.
         if (!w.isFinal) return heard
         // A finished card took its one read: neither it nor what it becomes is read again.
-        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
+        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}), settled: true as const }
         settled.add(version(r)).add(version(taken))
         return taken
       }),

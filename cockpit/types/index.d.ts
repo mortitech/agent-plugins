@@ -48,6 +48,9 @@ export type Agent = {
   exitCode?: number
   // Its end was guessed at a turn's close, which no longer listed its task; the task's own notice replaces it.
   guessed?: true
+  // A finished run whose files the map has read: never read again, not even after a reload, when its output file
+  // may hold a later run's.
+  settled?: true
   // What resumes a run (its session id) and whether its launch kept none; when its last model request began, the
   // cache tier that request wrote and its context; the model a Codex launch asked for where its header names another.
   session?: string

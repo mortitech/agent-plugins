@@ -1,3 +1,4 @@
+import type { AgentInfo } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 const MIN = 60_000
@@ -401,6 +402,68 @@ test('the desktop draws the switch and the figures live: a press flips the switc
   await pane.resize({ columns: 60, rows: 12, in: 'gauges' })
   expect(near((await pane.find({ key: 'fill:context', in: 'gauges' }))?.props.width, 45)).toBe(true)
   await pane.unmount()
+})
+
+test('a subagent the map let go keeps its time while the engine still lists it, so it never comes back as the newest', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  // The engine still lists 501 finished subagents; each last asked the model i + 1 minutes ago.
+  on('agent.list', () => ({
+    value: Array.from({ length: 501 }, (_, i): AgentInfo => ({
+      id: `s${i}`,
+      description: `Task ${i}`,
+      type: 'Explore',
+      status: 'completed',
+      kind: 'local_agent',
+      taskStatus: 'completed',
+      label: `task ${i}`,
+      startTime: now - (i + 30) * MIN,
+      cwd: '/',
+      model: 'claude-sonnet-5-5',
+      tokenCount: 0,
+      tokenSamples: [],
+      hasRow: true,
+      lastRequest: { at: now - (i + 1) * MIN, model: 'claude-sonnet-5-5' },
+    })),
+  }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 500 finished ✓')
+  // The three that ended last, by their last requests, tick after tick; the one let go is the oldest, not the newest.
+  const ago = (await pane.findAll({ type: 'Text', text: /^Explore ·/ })).map(t => t.text.match(/done (\S+) ago/)?.[1])
+  expect(ago.sort()).toEqual(['1m', '2m', '3m'])
+  await pane.unmount()
+})
+
+test("after a reload a finished run's output file is not read again: a later run may have written it", async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  // The output path now holds a later run, whose header names its session.
+  const reads: string[] = []
+  on('fs.stat', () => ({ value: { kind: 'file', size: 200, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    return { value: 'model: gpt-6.2-astra\nreasoning effort: high\nsession id: 01a24b4d-dd22-7000-8000-000000000002\n--------\n' }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  // What the map held before the reload, which the session's state keeps: run A, finished two hours ago and read
+  // then, its header naming no session. The reload starts the module over.
+  const held = { id: 'a', family: 'codex' as const, type: 'Codex', label: 'Run A', status: 'completed', startedAt: now - 3 * 60 * MIN, endedAt: now - 2 * 60 * MIN, samples: [], outputPath: 'C:/t/run.log', settled: true as const }
+  on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: [held], version: 1 } } : next(e)))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 4; i++) await clock.advance(5_000)
+  expect(reads).toEqual([])
 })
 
 test('a Claude CLI run started from a shell is on the map until its background task ends', async ($, on) => {

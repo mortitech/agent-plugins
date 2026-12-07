@@ -356,14 +356,18 @@ test('finished agents stay for the session, up to the ones that ended last; runn
   // Ended hours ago, they stay: nothing on the map ages out.
   const day = [agent('run'), ...[1, 2, 3].map(i => agent(`d${i}`, { status: 'completed', endedAt: NOW - i * 60 * MIN }))]
   expect(keepFinished(day)).toBe(day)
-  // Past KEEP_FINISHED, the ones that ended first go; the running one and the order stay.
+  // Past KEEP_FINISHED, the one that ended first goes, wherever it is in the list; the rest keep their order.
+  const done = (i: number) => agent(`f${i}`, { status: 'completed', endedAt: NOW - ((i * 7) % KEEP_FINISHED) * MIN - MIN })
   const many = [
-    agent('old', { status: 'failed', endedAt: NOW - 1000 * MIN }),
-    ...Array.from({ length: KEEP_FINISHED }, (_, i) => agent(`f${i}`, { status: 'completed', endedAt: NOW - i * MIN })),
+    ...Array.from({ length: 250 }, (_, i) => done(i)),
     agent('live'),
+    agent('old', { status: 'failed', endedAt: NOW - 1000 * MIN }),
+    ...Array.from({ length: KEEP_FINISHED - 250 }, (_, i) => done(250 + i)),
   ]
-  const kept = keepFinished(many)
-  expect([kept.length, kept.some(a => a.id === 'old'), kept[0]?.id, kept.at(-1)?.id]).toEqual([KEEP_FINISHED + 1, false, 'f0', 'live'])
+  expect(keepFinished(many).map(a => a.id)).toEqual(many.filter(a => a.id !== 'old').map(a => a.id))
+  // A map that spans days keeps its timeline to 8 ticks.
+  const tl = timeline([agent('week', { status: 'completed', startedAt: NOW - 30 * 24 * 60 * MIN, endedAt: NOW - 29 * 24 * 60 * MIN })], NOW, 1200)
+  expect(tl !== undefined && (tl.now - tl.t0) / tl.step <= 8).toBe(true)
 })
 
 test('the row groups running agents by family and model', async () => {
