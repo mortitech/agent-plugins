@@ -173,7 +173,7 @@ test('groups, branches, shells inside a pipeline and their own options are read 
 })
 
 test('a call for help or the version, and a shell that only checks syntax, start no run', async () => {
-  const launch: Record<string, string> = { 'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n' }
+  const launch: Record<string, string> = { 'D:/repo/launch.sh': 'codex exec -m gpt-6.2-sol real\n', 'D:/repo/review scripts/launch.sh': 'codex exec go\n' }
   const families = async (command: string) => (await findRuns(command, 'D:/repo', async path => launch[path])).map(f => f.family)
   expect(await families('codex exec --help | head -2')).toEqual([])
   expect(await families('codex exec -h')).toEqual([])
@@ -187,8 +187,14 @@ test('a call for help or the version, and a shell that only checks syntax, start
   expect(await families('claude -p -v')).toEqual([])
   expect(await families('node codex-companion.mjs --help')).toEqual([])
   expect(await families('bash -xn launch.sh')).toEqual([])
+  // Help after other options and their values.
+  expect(await families('codex exec -m gpt-6.2-sol --help')).toEqual([])
+  expect(await families('claude -p --model opus --help')).toEqual([])
   // Help as a prompt's word, an option's value or a redirect's target, a -n after the script, and shell options that
-  // only contain an n still start their runs.
+  // only contain an n or a c still start their runs.
+  expect(await families('codex -C help exec review')).toEqual(['codex'])
+  expect(await families("bash -norc './review scripts/launch.sh'")).toEqual(['codex'])
+  expect(await families("zsh -onoclobber './review scripts/launch.sh'")).toEqual(['codex'])
   expect(await families('codex exec "print --help for me"')).toEqual(['codex'])
   expect(await families('codex exec explain > --help')).toEqual(['codex'])
   expect(await families('claude -p --append-system-prompt --help "Explain that option"')).toEqual(['claude'])
