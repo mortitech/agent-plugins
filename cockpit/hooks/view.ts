@@ -204,49 +204,8 @@ export function codexLastRequest(tail: string, from: number, until: number): { l
   return {}
 }
 
-// A folder as a session file writes it and as the shell gives it, compared alike: forward slashes, the drive letter
-// lower case, no slash at the end.
-export const sameFolder = (a: string, b: string) => {
-  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d: string) => `${d.toLowerCase()}:`).replace(/\/+$/, '')
-  return norm(a) === norm(b)
-}
-
 // A model's name as a session file gives it: a plain id, as the header's.
 const MODEL = /^[\w.:-]+$/
-
-// A JSON string field of a record, from its text: the first `"key":"…"`, unescaped. The head of a session file may
-// end mid-record, so its first fields are read without parsing the whole line.
-const field = (text: string, key: string) => {
-  const m = new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`).exec(text)
-  if (m === null) return undefined
-  try {
-    return JSON.parse(`"${m[1]}"`) as string
-  } catch {
-    return undefined
-  }
-}
-
-// The first record of a Codex session file: its id, when it started and the folder it ran in, for a session that
-// `codex exec` started.
-export function codexSessionMeta(head: string): { id: string; startedAt: number; cwd: string } | undefined {
-  const first = head.split('\n')[0] ?? ''
-  if (!first.includes('"type":"session_meta"') || field(first, 'originator') !== 'codex_exec') return undefined
-  const id = field(first, 'id')
-  const cwd = field(first, 'cwd')
-  const startedAt = Date.parse(field(first, 'timestamp') ?? '')
-  return id !== undefined && UUID.test(id) && cwd !== undefined && !Number.isNaN(startedAt) ? { id, startedAt, cwd } : undefined
-}
-
-// The first record of a Claude transcript that names its session: its id, when it was written and the folder.
-export function claudeSessionMeta(head: string): { id: string; startedAt: number; cwd: string } | undefined {
-  for (const line of head.split('\n')) {
-    const id = field(line, 'sessionId')
-    const at = Date.parse(field(line, 'timestamp') ?? '')
-    const cwd = field(line, 'cwd')
-    if (id !== undefined && cwd !== undefined && !Number.isNaN(at)) return UUID.test(id) ? { id, startedAt: at, cwd } : undefined
-  }
-  return undefined
-}
 
 // What a run's session file says of it, from its end: the model and effort of its latest turn and its latest step.
 // A Codex file names them in `turn_context` records and logs each step; a Claude transcript names the model on each

@@ -52,9 +52,7 @@ export type Agent = {
   // What resumes a run (its session id) and whether its launch kept none; when its last model request began, the
   // cache tier that request wrote and its context; the model a Codex launch asked for where its header names another.
   session?: string
-  // A Codex or Claude CLI run: the folder it started in, where the shell's command says so for sure, and the session
-  // file its CLI writes, once matched to it, with that file's size when last read.
-  cwd?: string
+  // The session file its CLI writes, found by its session id, with that file's size when last read.
   sessionPath?: string
   sessionSize?: number
   resumable?: false
