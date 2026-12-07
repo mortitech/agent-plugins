@@ -55,8 +55,10 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
       },
     }
   })
+  // The engine lists the subagent until the test lets it go.
+  let isListed = true
   on('agent.list', () => ({
-    value: [
+    value: !isListed ? [] : [
       {
         id: 'a1',
         description: 'Find hooks',
@@ -152,6 +154,16 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol high · failed <1m ago · took 2m · warm until ~\d\d:\d\d · Fix map labels · exit 1$/)
   await after.unmount()
   expect(opened).toEqual(['cockpit', 'cockpit'])
+
+  // Finished agents stay for the session: hours later the map still holds the run and the subagent the engine no
+  // longer lists.
+  isListed = false
+  for (let i = 0; i < 4; i++) await clock.advance(30 * MIN)
+  const later = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await later.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 2 finished · 1 failed')
+  expect((await later.find({ type: 'Text', text: /Explore/ }))?.text).toMatch(/^Explore · Sonnet 5\.5 · done 1h 59m ago/)
+  expect((await later.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol high · failed 2h 00m ago/)
+  await later.unmount()
 })
 
 test('the drawings stay the same through the redraws of one minute, so the desktop does not load them again', async ($, on) => {

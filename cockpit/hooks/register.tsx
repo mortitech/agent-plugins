@@ -22,6 +22,7 @@ import {
   hitsRow,
   isEnded,
   KEEP_ALIVE,
+  keepFinished,
   keepWarmNote,
   keptCache,
   LIFETIME,
@@ -65,8 +66,6 @@ const SWITCH = 'keepWarm'
 
 const PANE = 'cockpit'
 const TICK = 5_000
-// Finished agents stay on the map this long.
-const KEEP = 60 * MINUTE
 const ENDED = new Set(['completed', 'failed', 'killed'])
 const COLOR = { claude: 'claude', codex: 'suggestion' } as const
 // How much of a Codex run's output file is read: its header once, then its end on each tick it grew.
@@ -330,11 +329,11 @@ async function refresh($: EngineInterface, readPct?: number) {
       ...(a.tokenCount > 0 ? { contextTokens: a.tokenCount } : {}),
     }
   })
-  // An agent gone from the engine's list stays as finished until KEEP has passed.
+  // An agent gone from the engine's list stays as finished.
   const gone = prev
     .filter(p => !listed.some(a => a.id === p.id))
     .map(p => ({ ...p, endedAt: p.endedAt ?? now, status: ENDED.has(p.status) ? p.status : 'completed' }))
-  const next = [...fresh, ...gone].filter(a => a.endedAt === undefined || now - a.endedAt < KEEP)
+  const next = keepFinished([...fresh, ...gone])
   if (JSON.stringify(next) !== last.agents) {
     last.agents = JSON.stringify(next)
     await update($, agents, () => next)
@@ -359,8 +358,8 @@ async function refresh($: EngineInterface, readPct?: number) {
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
   await update($, runs, list => {
-    const kept = list
-      .map(r => {
+    const kept = keepFinished(
+      list.map(r => {
         const w = seen.get(r.id)
         if (w?.from !== sameRun(r)) return r
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
@@ -373,8 +372,8 @@ async function refresh($: EngineInterface, readPct?: number) {
         const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))
         return taken
-      })
-      .filter(r => r.endedAt === undefined || now - r.endedAt < KEEP)
+      }),
+    )
     return seen.size === 0 && kept.length === list.length ? list : kept
   })
 

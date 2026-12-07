@@ -358,6 +358,15 @@ const spans = (parts: Part[], px: number, glyph: number) => {
 }
 // Past this many finished agents the map folds the older ones into a count, until the person shows them.
 export const FOLD_AFTER = 3
+// Finished agents stay on the map for the session: the ones that ended last, up to this many, so a session that runs
+// for days stays light. Running agents always stay.
+export const KEEP_FINISHED = 500
+export function keepFinished(list: Agent[]): Agent[] {
+  const ended = list.filter(isEnded)
+  if (ended.length <= KEEP_FINISHED) return list
+  const kept = new Set(ended.sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0)).slice(0, KEEP_FINISHED))
+  return list.filter(a => !isEnded(a) || kept.has(a))
+}
 // Cells left of each drawn row for its open/close button.
 export const GUTTER = 4
 // A pane's width in CSS pixels from its columns (a desktop column is about 8 px), within what a drawing can use.

@@ -13,6 +13,8 @@ import {
   contextRow,
   glyphs,
   groups,
+  KEEP_FINISHED,
+  keepFinished,
   keepWarmNote,
   keptCache,
   limitRow,
@@ -348,6 +350,20 @@ test('the map opens what runs and closes what finished, folds the older finished
   expect([run.match(/height="12"/g)?.length, run.match(/class="tick"/g)?.length, run.includes('width="496"')]).toEqual([1, 6, true])
 
   expect([viewWidth(70), viewWidth(300), viewWidth(10)]).toEqual([560, 2000, 340])
+})
+
+test('finished agents stay for the session, up to the ones that ended last; running ones always stay', async () => {
+  // Ended hours ago, they stay: nothing on the map ages out.
+  const day = [agent('run'), ...[1, 2, 3].map(i => agent(`d${i}`, { status: 'completed', endedAt: NOW - i * 60 * MIN }))]
+  expect(keepFinished(day)).toBe(day)
+  // Past KEEP_FINISHED, the ones that ended first go; the running one and the order stay.
+  const many = [
+    agent('old', { status: 'failed', endedAt: NOW - 1000 * MIN }),
+    ...Array.from({ length: KEEP_FINISHED }, (_, i) => agent(`f${i}`, { status: 'completed', endedAt: NOW - i * MIN })),
+    agent('live'),
+  ]
+  const kept = keepFinished(many)
+  expect([kept.length, kept.some(a => a.id === 'old'), kept[0]?.id, kept.at(-1)?.id]).toEqual([KEEP_FINISHED + 1, false, 'f0', 'live'])
 })
 
 test('the row groups running agents by family and model', async () => {
