@@ -365,9 +365,11 @@ test('finished agents stay for the session, up to the ones that ended last; runn
     ...Array.from({ length: KEEP_FINISHED - 250 }, (_, i) => done(250 + i)),
   ]
   expect(keepFinished(many).map(a => a.id)).toEqual(many.filter(a => a.id !== 'old').map(a => a.id))
-  // A map that spans days keeps its timeline to 8 ticks.
+  // A map that spans days keeps its timeline to 8 ticks, each labelled with its own date.
   const tl = timeline([agent('week', { status: 'completed', startedAt: NOW - 30 * 24 * 60 * MIN, endedAt: NOW - 29 * 24 * 60 * MIN })], NOW, 1200)
   expect(tl !== undefined && (tl.now - tl.t0) / tl.step <= 8).toBe(true)
+  const labels = [...rootSvg('Opus 5.5', 1200, true, tl).source.matchAll(/y="38" text-anchor="middle">([^<]+)</g)].map(m => m[1])
+  expect([labels.length >= 7, new Set(labels).size === labels.length, labels.every(l => l === 'now' || /^\d{1,2} [A-Z][a-z]{2}$/.test(l ?? ''))]).toEqual([true, true, true])
 })
 
 test('the row groups running agents by family and model', async () => {

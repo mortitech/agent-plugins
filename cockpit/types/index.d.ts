@@ -46,7 +46,8 @@ export type Agent = {
   outputSize?: number
   activity?: string
   exitCode?: number
-  // Its end was guessed at a turn's close, which no longer listed its task; the task's own notice replaces it.
+  // Its end is a guess, shown with ~: a run's from a turn's close, which no longer listed its task (the task's own
+  // notice replaces it); a subagent's from its last request, when the map first saw it already ended.
   guessed?: true
   // A finished run whose files the map has read: never read again, not even after a reload, when its output file
   // may hold a later run's.

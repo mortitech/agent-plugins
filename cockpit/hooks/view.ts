@@ -260,7 +260,9 @@ export function agentState(a: Agent, now: number, withTook = true): string {
   if (!isEnded(a)) return `${a.status === 'pending' ? 'starting' : a.status} · ${since(now - a.startedAt)}`
   const end = a.endedAt ?? now
   const word = a.status === 'failed' ? 'failed' : a.status === 'killed' ? 'stopped' : 'done'
-  return `${word} ${since(now - end)} ago${withTook ? ` · took ${since(end - a.startedAt)}` : ''}`
+  // A guessed end reads ~.
+  const t = a.guessed ? '~' : ''
+  return `${word} ${t}${since(now - end)} ago${withTook ? ` · took ${t}${since(end - a.startedAt)}` : ''}`
 }
 
 // What an agent works on, and for a finished Codex run its exit code.
@@ -416,10 +418,13 @@ export function mapSummary(agents: Agent[]): { text: string; tone?: 'success' | 
 // The timeline beside the tree: one time axis for every drawn row, from the first start (at least 5 minutes back)
 // to now; x0 and x1 are where it starts and ends in each row's drawing.
 export type Timeline = { t0: number; now: number; x0: number; x1: number; step: number }
-// The timeline's tick spacing: the first step that keeps it to 8 ticks or fewer; past that, whole 16-hour steps, as a
-// session's finished agents can span days.
+// The timeline's tick spacing: the first step that keeps it to 8 ticks or fewer; past that, whole days, labelled by
+// date, as a session's finished agents can span days.
+const DAY = 24 * 60 * MINUTE
 const tickStep = (span: number) =>
-  [1, 2, 5, 10, 15, 30, 60, 120, 240, 480].map(m => m * MINUTE).find(s => span / s <= 8) ?? Math.ceil(span / (8 * 960 * MINUTE)) * 960 * MINUTE
+  [1, 2, 5, 10, 15, 30, 60, 120, 240, 480].map(m => m * MINUTE).find(s => span / s <= 8) ?? Math.ceil(span / (8 * DAY)) * DAY
+const tickLabel = (tl: Timeline, t: number) =>
+  tl.step >= DAY ? new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : clockTime(t)
 export function timeline(agents: Agent[], now: number, width: number): Timeline | undefined {
   if (width < TIMELINE_FROM || agents.length === 0) return undefined
   const t0 = Math.min(now - 5 * MINUTE, ...agents.map(a => a.startedAt))
@@ -479,7 +484,7 @@ export function rootSvg(session: string, width: number, hasRows: boolean, tl?: T
     ? `<text class="t" x="${tl.x0}" y="22">Timeline</text>` +
       ticks(tl)
         .filter(t => tl.x1 - at(tl, t) > 40)
-        .map(t => `<text class="s" x="${at(tl, t)}" y="38" text-anchor="middle">${clockTime(t)}</text>`)
+        .map(t => `<text class="s" x="${at(tl, t)}" y="38" text-anchor="middle">${tickLabel(tl, t)}</text>`)
         .join('') +
       `<text class="s" x="${tl.x1}" y="38" text-anchor="middle">now</text>${grid(tl, 44, height)}`
     : ''

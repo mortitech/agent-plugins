@@ -240,19 +240,26 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
 }
 
 // A finished Codex run is read once per version of its card: once the map took a read of it, or after FAILS reads
-// that failed. In flight it is not read again. Kept in the module: a reload reads each again.
+// that failed. In flight it is not read again. The card keeps `settled` from then on, so a reload does not read it
+// again; these sets, kept in the module, cover the ticks before the card takes its read.
 const version = (r: Agent) => `${r.id}|${sameRun(r)}`
 const settled = new Set<string>()
 const settling = new Set<string>()
 const failed = new Map<string, number>()
 const FAILS = 3
+// An output file written later than this after its run ended is a later run's: nothing in it is this run's.
+const REUSED = MINUTE
 // A finished Codex run: its header if no tick read it, then its session file's last model request while it ran.
 async function settle($: EngineInterface, r: Agent, outputPath: string, startedAt: number, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
-    if (r.session === undefined) done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
+    if (r.session === undefined) {
+      // A card a version without `settled` stored, read before, whose file another run has since taken.
+      if ((await $.fs.stat(outputPath)).mtimeMs > endedAt + REUSED) return { ...r }
+      done = withHeader(r, codexHeader(await $.fs.read(outputPath, { length: HEAD })))
+    }
     if (done.session === undefined || done.resumable === false) return done
     return { ...done, ...(await lastRequest($, done.session, startedAt, endedAt)) }
   } catch (e) {
@@ -313,6 +320,8 @@ async function refresh($: EngineInterface, readPct?: number) {
   const prev: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'agents' })).value ?? []
   const fresh: Agent[] = listed.map(a => {
     const before = prev.find(p => p.id === a.id)
+    // Its end is a guess when the map first sees it already ended.
+    const guessed = before ? before.guessed : ENDED.has(a.status)
     return {
       id: a.id,
       parentId: a.parentId,
@@ -326,6 +335,7 @@ async function refresh($: EngineInterface, readPct?: number) {
       // First seen already ended (between two ticks, or let go by the map while the engine still lists it): its last
       // request's start, else its own, so it keeps one time and an old agent never comes back as the newest.
       endedAt: ENDED.has(a.status) ? (before?.endedAt ?? (before ? now : (a.lastRequest?.at ?? a.startTime))) : undefined,
+      ...(guessed ? { guessed: true as const } : {}),
       samples: a.tokenSamples,
       ...(a.lastRequest ? { lastAt: a.lastRequest.at } : {}),
       ...(a.lastRequest?.cacheTtl ? { ttl: a.lastRequest.cacheTtl } : {}),

@@ -436,8 +436,9 @@ test('a subagent the map let go keeps its time while the engine still lists it, 
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 500 finished ✓')
   // The three that ended last, by their last requests, tick after tick; the one let go is the oldest, not the newest.
-  const ago = (await pane.findAll({ type: 'Text', text: /^Explore ·/ })).map(t => t.text.match(/done (\S+) ago/)?.[1])
-  expect(ago.sort()).toEqual(['1m', '2m', '3m'])
+  // First seen already ended, their times are guesses and read ~.
+  const ago = (await pane.findAll({ type: 'Text', text: /^Explore ·/ })).map(t => t.text.match(/done (\S+) ago · took (\S+)/)?.slice(1).join(' '))
+  expect(ago.sort()).toEqual(['~1m ~29m', '~2m ~29m', '~3m ~29m'])
   await pane.unmount()
 })
 
@@ -457,9 +458,14 @@ test("after a reload a finished run's output file is not read again: a later run
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   // What the map held before the reload, which the session's state keeps: run A, finished two hours ago and read
-  // then, its header naming no session. The reload starts the module over.
-  const held = { id: 'a', family: 'codex' as const, type: 'Codex', label: 'Run A', status: 'completed', startedAt: now - 3 * 60 * MIN, endedAt: now - 2 * 60 * MIN, samples: [], outputPath: 'C:/t/run.log', settled: true as const }
-  on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: [held], version: 1 } } : next(e)))
+  // then, its header naming no session; and run Z, which a version that kept no `settled` stored the same way. The
+  // reload starts the module over; both files were written after their runs ended (`mtimeMs` is now).
+  const ended = { family: 'codex' as const, type: 'Codex', status: 'completed', startedAt: now - 3 * 60 * MIN, endedAt: now - 2 * 60 * MIN, samples: [] }
+  const held = [
+    { ...ended, id: 'a', label: 'Run A', outputPath: 'C:/t/run.log', settled: true as const },
+    { ...ended, id: 'z', label: 'Run Z', outputPath: 'C:/t/old.log' },
+  ]
+  on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: held, version: 1 } } : next(e)))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   for (let i = 0; i < 4; i++) await clock.advance(5_000)
@@ -720,7 +726,7 @@ test("a rewritten launcher's card turns into its new run, a call shows each run 
   runs = { task: 'b7' }
   await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6.2-astra "review" > guess.log', description: 'Guessed end', run_in_background: true })
   await $.classic.Stop({ stop_hook_active: false, background_tasks: [], session_crons: [] })
-  expect(await line(/Guessed end/)).toMatch(/· done <1m ago .*Guessed end$/)
+  expect(await line(/Guessed end/)).toMatch(/· done ~<1m ago · took ~<1m .*Guessed end$/)
   await notify('b7', 'failed', 2)
   expect(await line(/Guessed end/)).toMatch(/· failed <1m ago .*Guessed end · exit 2$/)
 })
