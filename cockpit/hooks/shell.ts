@@ -242,17 +242,20 @@ const VALUED_BY = {
   codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
-// A program's options from `from` on, each valued one with its value: where they end (the first other word) and
-// whether a help or version flag is among them.
-function options(args: string[], from: number, valued: RegExp, help: RegExp): { help: boolean; at: number } {
-  let k = from
-  for (; k < args.length; k++) {
+// A program's words as it parses them, options anywhere among the others: each valued option skips its value and
+// each redirect its target. Whether a help or version flag is among its options, and its other words (subcommands,
+// prompts) in order.
+function parse(args: string[], valued: RegExp, help: RegExp): { help: boolean; others: string[] } {
+  const others: string[] = []
+  for (let k = 0; k < args.length; k++) {
     const a = args[k] ?? ''
-    if (help.test(a)) return { help: true, at: k }
-    if (!a.startsWith('-') || a === '-') break
-    if (valued.test(a)) k++
+    if (/^(?:\d*|&)?(?:>>?|<<<|<)$/.test(a)) k++
+    else if (/^(?:\d*|&)?(?:>>?|<<<|<)./.test(a)) continue
+    else if (help.test(a)) return { help: true, others }
+    else if (a.startsWith('-') && a !== '-') k += valued.test(a) ? 1 : 0
+    else others.push(a)
   }
-  return { help: false, at: k }
+  return { help: false, others }
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -260,8 +263,8 @@ function options(args: string[], from: number, valued: RegExp, help: RegExp): { 
 // Claude CLI run's session id is the one it is given; a launch that keeps no session (`--ephemeral`,
 // `--no-session-persistence`) cannot be resumed. A call for help or the version only prints, so it starts no run: a
 // help or version flag among the program's options (`codex … exec`'s, `claude`'s), the `help` subcommand around
-// `exec`, or a help word as the companion's subcommand. A flag that is another option's value, or comes after the
-// first other word (a prompt, a redirect), asks for nothing.
+// `exec`, or a help word as the companion's subcommand. A flag that is another option's value or a redirect's target
+// asks for nothing.
 export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
@@ -270,9 +273,8 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
   const args = w.slice(i + 1, end === -1 ? undefined : end)
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
   if (name === 'codex' && args.includes('exec')) {
-    const top = options(args, 0, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
-    const sub = args[top.at] === 'exec' ? options(args, top.at + 1, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/) : undefined
-    if (top.help || args[top.at] === 'help' || sub?.help || (sub !== undefined && args[sub.at] === 'help')) return null
+    const { help, others } = parse(args, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
+    if (help || others[0] === 'help' || (others[0] === 'exec' && others[1] === 'help')) return null
     return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
   }
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) {
@@ -280,7 +282,7 @@ export function runOf(w: string[]): Omit<Found, 'name' | 'output'> | null {
     return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
   }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
-    if (options(args, 0, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/).help) return null
+    if (parse(args, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/).help) return null
     // The id it is given, else the one it resumes; a forked resume runs under an id of its own. Only a session id
     // (a UUID) counts: --resume also takes a search term.
     const id = option(args, '--session-id') ?? (args.includes('--fork-session') ? undefined : option(args, '--resume', '-r'))
@@ -321,10 +323,10 @@ function shellOf(w: string[]): { text: string } | { at: number } | undefined {
     // whole option names (-noprofile, -norc) are no group.
     const group = !isPwsh && !SH_LONG.test(a) && /^-[a-zA-Z]+$/.test(a) ? (a.slice(1).split(/[oO]/)[0] ?? '') : ''
     if (group.includes('n')) noExec = true
-    if (isPwsh ? /^-(?:c|command)$/i.test(a) : group.includes('c')) {
-      if (isPwsh) return { text: w[k + 1] ?? '' }
-      hasC = true
-    } else if ((isPwsh ? VALUED.pwsh : VALUED.sh).test(a)) k++
+    if (group.includes('c')) hasC = true
+    if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '' }
+    // A group's option value, as -cO's: -c's text comes after it.
+    if ((isPwsh ? VALUED.pwsh : VALUED.sh).test(a)) k++
   }
   if (noExec) return hasC ? { text: '' } : { at: w.length }
   return hasC ? { text: w[k] ?? '' } : { at: k }
