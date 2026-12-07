@@ -1074,6 +1074,7 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   expect(stats).toContain('D:/repo/fallback.log')
   expect(asked).toBe(4)
 })
+
 test("a run whose session is known takes its details from its own records in its own session file, found by that id alone; a run with none stays unknown", async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   on('command.register', () => ({ value: { command: 'cockpit' } }))
@@ -1192,7 +1193,9 @@ test("a run whose session is known takes its details from its own records in its
   expect(await line(/running attempt two/)).toBeDefined()
   // Once it ended, a later call may write the same file: the finished card keeps the session a tick read.
   await notice(`t${task}`)
-  files['D:/repo/retry.log'] = header('01a24b4d-dd22-7000-8000-0000000000e6', 'gpt-6-luna')
+  const later = '01a24b4d-dd22-7000-8000-0000000000e6'
+  files['D:/repo/retry.log'] = header(later, 'gpt-6-luna')
+  files[`${dayOf(later)}/rollout-g-${later}.jsonl`] = rollout(later, 'gpt-6.2-sol', 'another call', clock.now())
   await ticks(2)
   expect(await resume('Open Codex Retry', second)).toBe(`codex exec resume ${second} -m gpt-6-luna -c model_reasoning_effort="low"`)
 
