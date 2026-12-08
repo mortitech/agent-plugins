@@ -904,7 +904,7 @@ test('Antigravity print aliases, effort and conversation options are read as opt
 })
 
 test('Antigravity help, subcommands, interactive prompts and flag-like option values start no run', async () => {
-  for (const command of ['agy -h', 'agy --help', 'agy --version', 'agy help', 'agy models', 'agy conversations list', 'agy usage', 'agy models -p x', 'agy -i "x"', 'agy --prompt-interactive "x"', 'agy -i x -p y', 'agy -p x --help']) {
+  for (const command of ['agy -h', 'agy --help', 'agy --version', 'agy help', 'agy models', 'agy conversations list', 'agy usage', 'agy models -p x', 'agy -i "x"', 'agy --prompt-interactive "x"', 'agy -i x -p y', 'agy -p x --help', '~/.gemini/bin/agy.exe --help 2>&1 | grep model', 'timeout 60 ~/.gemini/bin/agy.exe --version', '~/bin/codex exec --help']) {
     expect(await findRuns(command, 'D:/repo', read)).toEqual([])
   }
   expect((await findRuns('agy --settings --help -p x --project --model --model gemini-4-neon', 'D:/repo', read))[0]?.model).toBe('gemini-4-neon')

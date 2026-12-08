@@ -666,7 +666,8 @@ function parse(args: string[], valued: RegExp, help: RegExp, flags = /^$/): { he
 
 // A word the reader is sure the program gets as written: plain (ASCII letters, digits and _ . / : = + -), or one
 // quoted string, not empty, with no quote, $, %, backtick or backslash in it. (A comma may make a PowerShell array.)
-const SURE = /^(?:[\w./:=+-]+|'[^'"$%`\\]+'|"[^'"$%`\\]+")$/
+// A leading ~ may become a home folder, but the word stays one word and no flag, so the words after it stay sure.
+const SURE = /^(?:~?[\w./:=+-]+|'[^'"$%`\\]+'|"[^'"$%`\\]+")$/
 // How many of a stage's words, as written and split at spaces, tabs and newlines, come before its first word that is
 // not sure. That word and the rest may reach the program otherwise than the reader reads them: a redirect, an escape,
 // an expansion or substitution (a shell's or a batch file's %), a glob, a splat, other whitespace, an empty argument
