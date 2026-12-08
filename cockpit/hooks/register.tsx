@@ -224,12 +224,16 @@ function protectLogOutputs(list: Agent[]): Agent[] {
   const logs = list.filter(r => r.logPath !== undefined)
   const overlaps = (r: Agent, o: Agent) => r.id !== o.id && (ofCall(r.id.replace(/:\d+$/, ''))(o) || (r.endedAt === undefined && o.endedAt === undefined))
   return list.map(r => {
-    const named = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.outputPath))
+    // Another run's card marked as sharing an Antigravity log keeps that protection after the log's run ends.
+    const named = (r.logPath === undefined && r.logShared === true) || logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.outputPath))
     const captured = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.callOutputPath))
     const logShared = r.logPath !== undefined && list.some(o => overlaps(r, o) && sameOutput(o.callOutputPath, r.logPath))
     if (!named && !captured && !logShared) return r
-    const own = captured || (named && !r.toCall) ? { outputShared: true as const } : named ? { outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : {}
-    return { ...r, ...own, ...(logShared ? { logShared: true as const } : {}) }
+    const shares = captured || (named && !r.toCall)
+    const own = shares ? { outputShared: true as const } : named ? { outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : {}
+    // A step read before the protection may hold the log's text.
+    const fresh = (shares && !r.outputShared) || (!shares && named && !r.outputFileShared) ? { activity: undefined } : {}
+    return { ...r, ...own, ...fresh, ...(logShared ? { logShared: true as const } : {}) }
   })
 }
 const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>

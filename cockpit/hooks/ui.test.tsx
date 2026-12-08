@@ -2095,15 +2095,18 @@ test('cards restored at start keep only fingerprints and never read an Antigravi
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 100, mtimeMs: now, isLink: false, version: 1 } }))
   on('fs.read', (_, e) => {
-    if (e.as !== 'bytes' && e.path.endsWith('private.log')) textReads.push(e.path)
+    if (e.as !== 'bytes' && /(?:private|done)\.log$/.test(e.path)) textReads.push(e.path)
     return fileRead(e, '')
   })
   // What an earlier version kept: decoded text marks, and a running Codex run appending to a running Antigravity log.
   const running = { type: 'Codex', status: 'running', samples: [], startedAt: now - MIN }
   let held = [
-    { ...running, family: 'codex', id: 'c', label: 'Codex', outputPath: 'D:/repo/private.log', outputFrom: 10, outputMark: 'email=person@example.com', outputHeadMark: '' },
+    { ...running, family: 'codex', id: 'c', label: 'Codex', outputPath: 'D:/repo/private.log', outputFrom: 10, outputMark: 'email=person@example.com', outputHeadMark: '', activity: 'email=person@example.com' },
     { ...running, family: 'codex', id: 'd', label: 'Other', outputPath: 'D:/repo/other.log', outputFrom: 0 },
     { ...running, family: 'antigravity', type: 'Antigravity', id: 'g', label: 'Review', logPath: 'D:/repo/private.log' },
+    // A collision recorded while both ran, whose Antigravity run has ended since.
+    { ...running, family: 'codex', id: 'e', label: 'Later', outputPath: 'D:/repo/done.log', logShared: true, activity: 'person@example.com' },
+    { ...running, family: 'antigravity', type: 'Antigravity', id: 'h', label: 'Done', logPath: 'D:/repo/done.log', logShared: true, status: 'completed', endedAt: now - MIN / 2 },
   ] as unknown as Agent[]
   on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: held, version: 1 } } : next(e)))
   on('state.set', (_, e, next) => {
@@ -2112,8 +2115,8 @@ test('cards restored at start keep only fingerprints and never read an Antigravi
   })
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
   await clock.advance(5_000)
-  const [c, d] = held
-  expect(c?.outputShared).toBe(true)
+  const [c, d, , e] = held
+  expect([c?.outputShared, e?.outputShared, c?.activity, e?.activity]).toEqual([true, true, undefined, undefined])
   expect([c?.outputMark, c?.outputHeadMark].every(m => /^sha256:[0-9a-f]{64}$/.test(m ?? ''))).toBe(true)
   // A card that had no mark gets none.
   expect([d?.outputMark, d?.outputHeadMark]).toEqual([undefined, undefined])
