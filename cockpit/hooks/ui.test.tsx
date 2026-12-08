@@ -2109,6 +2109,8 @@ for (const kept of ['with the Antigravity cards', 'alone'] as const) test(`cards
     { ...running, family: 'codex', id: 'c', label: 'Codex', outputPath: 'D:/repo/private.log', outputFrom: 10, outputMark: 'email=person@example.com', outputHeadMark: '', activity: 'email=person@example.com' },
     { ...running, family: 'codex', id: 'd', label: 'Other', outputPath: 'D:/repo/other.log', outputFrom: 0 },
     { ...running, family: 'antigravity', type: 'Antigravity', id: 'g', label: 'Review', logPath: 'D:/repo/private.log' },
+    // Its reader already off, with no record of which run it shared the file with.
+    { ...running, family: 'codex', id: 'k', label: 'Kept', outputPath: 'D:/repo/private.log', outputShared: true, activity: 'person@example.com' },
     ...shared,
     { ...running, family: 'antigravity', type: 'Antigravity', id: 'h', label: 'Done', logPath: 'D:/repo/done.log', logShared: true, status: 'completed', endedAt: now - MIN / 2 },
   ]) as unknown as Agent[]

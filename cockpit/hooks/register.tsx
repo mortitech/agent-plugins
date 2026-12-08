@@ -805,11 +805,11 @@ export const register: Register = on => {
     for (const r of prior) for (const mark of [r.outputMark, r.outputHeadMark])
       if (mark !== undefined && !/^sha256:[0-9a-f]{64}$/.test(mark) && !oldMarks.has(mark)) oldMarks.set(mark, await fingerprint(new TextEncoder().encode(mark)))
     const mark = (m?: string) => (m === undefined ? m : oldMarks.get(m) ?? m)
-    // Cards saved by an earlier version keep no log text and never read an Antigravity run's log as their output; a card
-    // that shared such a log drops the step it kept.
-    const sharedLog = (r: Agent) => r.logShared === true && r.logPath === undefined
-    if (oldMarks.size || prior.some(r => r.logPath !== undefined || sharedLog(r)))
-      await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark), ...(sharedLog(r) ? { activity: undefined } : {}) }))))
+    // Cards saved by an earlier version keep no log text and never read an Antigravity run's log as their output. A card
+    // whose output reader is off drops the step it kept: it may hold another run's log, and nothing would refresh it.
+    const readerOff = (r: Agent) => r.logPath === undefined && (r.logShared || r.outputShared || r.outputFileShared) === true
+    if (oldMarks.size || prior.some(r => r.logPath !== undefined || readerOff(r)))
+      await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) }))).map(r => (readerOff(r) ? { ...r, activity: undefined } : r)))
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))
