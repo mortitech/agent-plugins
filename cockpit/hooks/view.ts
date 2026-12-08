@@ -173,8 +173,31 @@ export function codexHeader(head: string): { model?: string; effort?: string; se
 // end, when a Codex banner line says Codex started and an empty log or any other text that the Claude CLI ran.
 export function sharedLogFamily(head: string, isOver: boolean): Agent['family'] | undefined {
   if (codexHeader(head).session !== undefined || /^\{"type":"thread\.started"/m.test(head)) return 'codex'
+  if (/^[IWEF]\d{4} [\d:.]+\s+\d+\s+(?:resolver|printmode|model_config_manager)\.go:\d+\]/m.test(head)) return 'antigravity'
   if (!isOver) return undefined
   return /^(?:OpenAI Codex v[\w.+-]+|Reading prompt from stdin\.\.\.)[^\S\n]*$/m.test(head) ? 'codex' : 'claude'
+}
+
+// Only these fields may leave an Antigravity log; never carry the log's text into a card.
+export function antigravityLog(text: string): { model?: string; effort?: string; session?: string; activity: string } {
+  let model: string | undefined, effort: string | undefined, session: string | undefined
+  let requests = 0
+  for (const line of text.split('\n')) {
+    const record = /^[IWEF]\d{4} [\d:.]+\s+\d+\s+(\w+\.go:\d+)\]\s*(.*)$/.exec(line)
+    const message = record?.[2]
+    if (!message) continue
+    // A new CLI invocation can replace an earlier conversation in a reused log.
+    if (/^Print mode: starting\b/.test(message)) { model = effort = session = undefined; requests = 0 }
+    const label = /^Propagating selected model override to backend: label="([\w.-]+(?: [\w.-]+)*)(?: \((Low|Medium|High|XHigh|Max)\))?"/i.exec(message)
+    if (label) {
+      model = label[1]?.toLowerCase().replace(/ /g, '-')
+      effort = label[2]?.toLowerCase()
+    }
+    const id = /^Print mode: conversation=([\da-f-]+), sending message/i.exec(message)?.[1]
+    if (id && UUID.test(id)) { session = id; requests = 0 }
+    else if (session && message.includes('streamGenerateContent')) requests++
+  }
+  return { model, effort, session, activity: session ? `${requests} model request${requests === 1 ? '' : 's'}` : 'starting' }
 }
 
 // A Codex run with what its header says. The model its launch asked for is kept as asked while the header names
@@ -341,7 +364,7 @@ export const agentDetail = (a: Agent) =>
 // An agent's model and effort, and the model its launch asked for where another answered.
 export const agentModel = (a: Agent) => [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' · ')
 // Who runs an agent, first on its card: a subagent of this session, a Claude CLI run or a Codex run.
-export const familyName = (a: Agent) => (a.family === 'codex' ? 'Codex' : a.type === 'Claude CLI' ? 'Claude CLI' : 'Claude')
+export const familyName = (a: Agent) => (a.family === 'codex' ? 'Codex' : a.family === 'antigravity' ? 'Antigravity' : a.type === 'Claude CLI' ? 'Claude CLI' : 'Claude')
 // A subagent's type (Explore, general-purpose), drawn dim after its model; CLI runs have none.
 export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude CLI' ? a.type : '')
 
@@ -351,7 +374,7 @@ export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude
 // figure counts all its output on top of its last input, so it is at most that (≤).
 export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
 export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): Warmth | undefined {
-  if (!isEnded(a)) return undefined
+  if (!isEnded(a) || a.family === 'antigravity') return undefined
   if (a.resumable === false) return { text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' }
   const from = a.lastAt ?? a.endedAt
   if (from === undefined) return undefined
@@ -377,8 +400,10 @@ const PLAIN = /^[\w.:[\]-]+$/
 export function resumeHint(a: Agent): string | undefined {
   if (!isEnded(a) || a.resumable === false) return undefined
   const isCodex = a.family === 'codex'
-  if (!isCodex && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
+  if (a.family === 'claude' && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
   if (a.session === undefined || !UUID.test(a.session) || ![a.model, a.effort].every(v => v === undefined || PLAIN.test(v))) return undefined
+  // Antigravity's model names carry the effort (gemini-4-neon-xhigh), and -p takes the next prompt, so it comes last.
+  if (a.family === 'antigravity') return ['agy --resume', a.session, a.model ? `--model ${a.effort ? `${a.model}-${a.effort}` : a.model}` : a.effort && `--effort ${a.effort}`, '-p'].filter(Boolean).join(' ')
   return isCodex
     ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
     : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
@@ -386,7 +411,7 @@ export function resumeHint(a: Agent): string | undefined {
 
 // One agent's line on the map in parts: family, model and effort (the warning tone where the launch asked for another),
 // a subagent's kind, state and time, for a finished one how long its cache stays warm, then task and activity.
-export type Part = { text: string; tone?: 'warning' | 'success' | 'claude' | 'codex'; dim?: true }
+export type Part = { text: string; tone?: 'warning' | 'success' | Agent['family']; dim?: true }
 export function agentParts(a: Agent, now: number, ttl?: CacheFigures['ttl']): Part[] {
   const w = warmth(a, now, ttl)
   const parts: Part[] = [
@@ -423,7 +448,7 @@ export function treeRows(agents: Agent[]): Row[] {
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
-const HUE = { claude: '#D85A30', codex: '#378ADD', ended: '#888780', done: '#639922', failed: '#E24B4A' }
+const HUE = { claude: '#D85A30', codex: '#378ADD', antigravity: '#7F77DD', ended: '#888780', done: '#639922', failed: '#E24B4A' }
 // Rough glyph widths of the 13 px and 12 px text, to clip lines before they run past their card.
 const GLYPH = { t: 7.4, s: 6.8 }
 const fit = (s: string, px: number, glyph: number) => clip(s, Math.max(4, Math.floor(px / glyph)))
@@ -558,7 +583,7 @@ const STYLE =
   'text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}.t{fill:#2C2C2A;font-size:13px;font-weight:500}.s{fill:#5F5E5A;font-size:12px;font-weight:400}' +
   '.card{fill:none;stroke:#D3D1C7}.card.ended{stroke-opacity:.55}.root{stroke:#B4B2A9}.rail{fill:none;stroke:#B4B2A9}' +
   `.ok{fill:none;stroke:${HUE.done};stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.no{fill:none;stroke:${HUE.ended};stroke-width:1.6;stroke-linecap:round}.no.failed{stroke:${HUE.failed}}` +
-  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}.success{fill:#3B6D11}.warning{fill:#BA7517}.claude{fill:#993C1D}.codex{fill:#185FA5}.dim{fill-opacity:.6}' +
+  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}.success{fill:#3B6D11}.warning{fill:#BA7517}.claude{fill:#993C1D}.codex{fill:#185FA5}.antigravity{fill:#534AB7}.dim{fill-opacity:.6}' +
   `.ring{transform-box:fill-box;transform-origin:center;opacity:0;animation:ring 1.6s linear infinite}${RING}` +
   `.kick{transform-box:fill-box;transform-origin:center;animation:kick 1.6s linear infinite}${KICK}` +
   // motion: dash-flow. The link to a running agent streams toward it at a constant speed, two dash periods a
@@ -649,7 +674,9 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
     ? [0, 1].map(i => `<circle class="ring" cx="${x + 14}" cy="${my}" r="16" fill="none" stroke="${hue}" stroke-width="1.2" vector-effect="non-scaling-stroke" style="animation-delay:${(0.1 + i * 0.14).toFixed(2)}s"/>`).join('') +
       (a.family === 'codex'
         ? `<rect class="kick" x="${x + 10}" y="${my - 4}" width="8" height="8" fill="${hue}"/>`
-        : `<circle class="kick" cx="${x + 14}" cy="${my}" r="4.5" fill="${hue}"/>`)
+        : a.family === 'antigravity'
+          ? `<path class="kick" d="M${x + 14} ${my - 5} l5 5 -5 5 -5 -5 Z" fill="${hue}"/>`
+          : `<circle class="kick" cx="${x + 14}" cy="${my}" r="4.5" fill="${hue}"/>`)
     : a.status === 'completed'
       ? `<path class="ok" d="M${x + 9.5} ${my} l3 3 l5.5 -6"/>`
       : `<path class="no${a.status === 'failed' ? ' failed' : ''}" d="M${x + 10.5} ${my - 3.5} l7 7 m0 -7 l-7 7"/>`
@@ -688,7 +715,8 @@ export function groups(agents: Agent[]): Group[] {
   }
   return out
 }
-export const glyphs = (g: Group) => (g.family === 'codex' ? '■' : '●').repeat(Math.min(g.count, 4)) + (g.count > 4 ? `+${g.count - 4}` : '')
+export const familyGlyph = (family: Agent['family']) => family === 'codex' ? '■' : family === 'antigravity' ? '◆' : '●'
+export const glyphs = (g: Group) => familyGlyph(g.family).repeat(Math.min(g.count, 4)) + (g.count > 4 ? `+${g.count - 4}` : '')
 
 // A plan usage window as a figure: its name, its share used, and when it resets.
 export function limitRow(l: Limit, now: number): GaugeRow {

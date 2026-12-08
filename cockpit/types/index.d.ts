@@ -31,7 +31,7 @@ export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil
 export type Agent = {
   id: string
   parentId?: string
-  family: 'claude' | 'codex'
+  family: 'claude' | 'codex' | 'antigravity'
   type: string
   model?: string
   effort?: string
@@ -42,6 +42,11 @@ export type Agent = {
   samples: number[]
   // A background Codex run: its task, its output file, what it is doing now, how it ended.
   taskId?: string
+  // An Antigravity run reads only its named log and keeps no raw log text.
+  logPath?: string
+  logSize?: number
+  logMtime?: number
+  logShared?: true
   outputPath?: string
   // A tee also writes to the task's own output; keep its named file for writer comparisons.
   callOutputPath?: string

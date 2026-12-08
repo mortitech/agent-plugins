@@ -3,6 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import type { Agent } from '../types'
 import {
   agentLine,
+  antigravityLog,
   agentParts,
   cacheRow,
   cacheView,
@@ -521,4 +522,32 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 400 })).toBe(true)
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 3_000, cache_creation_input_tokens: 297_000 })).toBe(false)
   expect(pingHeld({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })).toBe(false)
+})
+
+
+test('Antigravity log details are allowlisted, count only requests after the conversation and identify shared logs', () => {
+  const prefix = 'I1208 19:11:43.686350       1 '
+  const start = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="gemini-4-neon-xhigh", conversationID="")\n' + prefix + 'server_oauth.go:221] applyAuthResult: email=person@example.com\n' + prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"\n'
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const req = prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent\n'
+  expect(antigravityLog(start + req)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session: undefined, activity: 'starting' })
+  const log = start + req + prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + req + req + prefix + 'auth.go:2] authenticated successfully as person@example.com'
+  expect(antigravityLog(log)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session, activity: '2 model requests' })
+  expect(antigravityLog(log + '\n' + start)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session: undefined, activity: 'starting' })
+  expect(sharedLogFamily(log, false)).toBe('antigravity')
+  expect(sharedLogFamily(log, true)).toBe('antigravity')
+})
+
+test('Antigravity cards and groups use a purple diamond and have no cache tier or warm time', () => {
+  const a = agent('agy', { family: 'antigravity', type: 'Antigravity', model: 'gemini-4-neon', effort: 'xhigh', label: 'Review' })
+  expect(agentParts(a, NOW).slice(0, 2)).toEqual([{ text: 'Antigravity', tone: 'antigravity' }, { text: 'gemini-4-neon \u00b7 xhigh' }])
+  expect(glyphs(groups([a])[0]!)).toBe('\u25c6')
+  const row = mapRows([a], {}, 0, NOW).shown[0]!
+  const source = rowSvg(row, NOW, 1200, timeline([a], NOW, 1200)).source
+  expect(source).toContain('.antigravity{fill:#534AB7}')
+  expect(source).toMatch(/<path class="kick"[^>]*fill="#7F77DD"/)
+  expect(source).toMatch(/height="12" rx="3" fill="#7F77DD"/)
+  const done = { ...a, status: 'completed', endedAt: NOW }
+  expect(warmth(done, NOW)).toBe(undefined)
+  expect(agentLine(done, NOW)).not.toContain('warm until')
 })

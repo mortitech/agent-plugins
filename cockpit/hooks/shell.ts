@@ -1,5 +1,5 @@
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
-export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true }
+export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true }
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
@@ -640,6 +640,7 @@ const plain = (v?: string) => {
 // ends the help check where it stands (`parse`): Codex's -i is left out, as its values may swallow a `help` word.
 const VALUED_BY = {
   codex: /^(?:-c|--config|--enable|--disable|--remote|--remote-auth-token-env|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|--color|-o|--output-last-message)$/,
+  antigravity: /^(?:--add-dir|--agent|--conversation|--resume|-r|--effort|--input-format|--json-schema|--log-file|--mode|--model|--output-format|--print-timeout|--project|--settings|-p|--print|--prompt|-i|--prompt-interactive)$/,
   claude: /^(?:--add-dir|--agents?|--allowedTools|--allowed-tools|--append-system-prompt|--autocompact|--betas|--debug-file|--disallowedTools|--disallowed-tools|--effort|--environment|--fallback-model|--file|--input-format|--json-schema|--max-budget-usd|--max-turns|--mcp-config|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|-r|--resume|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-snapshot|--tools)$/,
 }
 // A program's words as it parses them, options anywhere among the others: each valued option skips its value, and
@@ -759,13 +760,13 @@ function unwrap(raw: string[], ctx: Ctx): { raw: string[]; cwd: Ctx['cwd']; env:
 // `exec`, or a help word as the companion's subcommand. Only the first `plain` words are read for it (`walk` passes
 // the count it is sure of): a run is never hidden by a word that may not reach the program as a flag, and a flag that
 // is another option's value asks for nothing.
-export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'output'> | null {
+export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'output'> | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || program(w[i]) === 'bunx')) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
-  const asked = args.slice(0, Math.max(0, plain - i - 1))
+  const asked = args.slice(0, Math.max(0, certain - i - 1))
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
   if (name === 'codex' && args.includes('exec')) {
     const { help, others } = parse(asked, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
@@ -775,6 +776,27 @@ export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'outp
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) {
     if (/^(?:-h|--help|help)$/.test(asked[1] ?? '')) return null
     return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
+  }
+  if (name === 'agy') {
+    let print = false
+    let model: string | undefined, effort: string | undefined, session: string | undefined, log: string | undefined
+    for (let k = 0; k < args.length; k++) {
+      const arg = args[k] ?? ''
+      const [flag = '', ...inline] = arg.split('=')
+      if (/^(?:-h|--help|-v|-V|--version)$/.test(flag)) return null
+      if (!flag.startsWith('-')) return null // subcommands, not print mode
+      if (!VALUED_BY.antigravity.test(flag)) continue
+      const value = inline.length ? inline.join('=') : args[++k]
+      if (/^(?:-p|--print|--prompt)$/.test(flag)) print = true
+      else if (/^(?:-i|--prompt-interactive)$/.test(flag)) return null
+      else if (flag === '--model') model = plain(value)
+      else if (flag === '--effort') effort = plain(value)
+      else if (/^(?:--conversation|--resume|-r)$/.test(flag)) session = value && UUID.test(value) ? value : undefined
+      else if (flag === '--log-file') log = value
+    }
+    if (!print) return null
+    const suffix = /-(low|medium|high|xhigh|max)$/.exec(model ?? '')
+    return { family: 'antigravity', model: suffix ? model?.slice(0, -suffix[0].length) : model, effort: effort ?? suffix?.[1], ...(session ? { session } : {}), ...(log ? { log } : {}) }
   }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
     if (parse(asked, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/, /^(?:-p|--print)$/).help) return null
@@ -960,7 +982,10 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
       const run = runOf(w, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)))
       if (run) {
         // Codex writes its header to stderr; Claude writes its answer to stdout.
-        found.push({ ...run, output: streams[run.family === 'codex' ? 1 : 0] })
+        const { log, ...details } = run
+        const logArg = log === undefined ? undefined : argv.find((a, k) => (a.value === log && argv[k - 1]?.value === '--log-file') || a.value === `--log-file=${log}`)
+        const logPath = logArg && log !== undefined ? knownPath({ raw: logArg.raw.replace(/^--log-file=/, ''), value: log }, stageCtx, true) : undefined
+        found.push({ ...details, ...(logPath ? { log: logPath } : {}), output: streams[run.family === 'codex' ? 1 : 0] })
         continue
       }
       if (ctx.shell === 'Bash' && w[0] === 'unset') {

@@ -7,6 +7,8 @@ import { findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
 import {
   agentParts,
+  antigravityLog,
+  familyGlyph,
   cacheRow,
   cacheView,
   clockTime,
@@ -71,7 +73,7 @@ const TICK = 5_000
 // How far a file's time may sit before a call's start and still be its write: the two clocks round differently.
 const SKEW = 1_000
 const ENDED = new Set(['completed', 'failed', 'killed'])
-const COLOR = { claude: 'claude', codex: 'suggestion' } as const
+const COLOR = { claude: 'claude', codex: 'suggestion', antigravity: 'merged' } as const
 // How much of a Codex run's output file is read on each tick it changed: its header, and its end.
 const HEAD = 4096
 // A command's output can run to tens of kilobytes between two steps.
@@ -194,9 +196,14 @@ async function appendStart($: EngineInterface, path: string, size: number, from:
 // Overlapping writers of one file cannot safely read that file again.
 function addCards(list: Agent[], next: Agent[]): Agent[] {
   const shared = new Set<string>()
+  const logShared = new Set<string>()
   for (const r of next) {
     if (r.endedAt !== undefined) continue
     for (const other of list) {
+      if (other.endedAt === undefined && (sameOutput(r.logPath, other.logPath) || sameOutput(r.logPath, other.outputPath) || sameOutput(r.outputPath, other.logPath))) {
+        logShared.add(r.id)
+        logShared.add(other.id)
+      }
       if (other.endedAt === undefined && sameOutput(r.outputPath, other.outputPath)) {
         shared.add(r.id)
         shared.add(other.id)
@@ -206,14 +213,15 @@ function addCards(list: Agent[], next: Agent[]): Agent[] {
   // A tee can still read its separate call output; suppress its shared named file while that output is not available.
   return [...list, ...next].map(r => shared.has(r.id)
     ? r.toCall ? { ...r, outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : { ...r, outputShared: true as const }
-    : r)
+    : r).map(r => logShared.has(r.id) ? { ...r, logShared: true as const } : r)
 }
 const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
   Promise.all(found.map(async (f, i) => {
-    const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
+    const type = f.family === 'codex' ? 'Codex' : f.family === 'antigravity' ? 'Antigravity' : 'Claude CLI'
     const id = found.length === 1 ? call.id : `${call.id}:${i + 1}`
     const was = previous.find(r => r.id === id && sameOutput(r.outputPath, f.output))
-    const outputFrom = f.append && f.output !== undefined
+    const wasLog = previous.find(r => r.id === id && sameOutput(r.logPath, f.log))
+    const outputFrom = f.append && f.output !== undefined && !found.some(g => sameOutput(g.log, f.output))
       ? was?.outputFrom ?? (await $.fs.stat(f.output).then(s => s.size, () => 0))
       : undefined
     const [outputMark, outputHeadMark] = outputFrom !== undefined && outputFrom > 0 && f.output !== undefined
@@ -230,6 +238,9 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
       effort: f.effort,
       label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
+      ...(f.log ? { logPath: f.log } : {}),
+      ...(wasLog?.logShared || (f.log && found.some(g => g !== f && (sameOutput(f.log, g.log) || (sameOutput(f.log, g.output) && !(f.conditional && g.conditional))))) ? { logShared: true as const } : {}),
+      ...(f.family === 'antigravity' && f.log ? { activity: 'starting' } : {}),
       ...(outputFrom !== undefined ? { outputFrom } : {}),
       ...(outputMark !== undefined ? { outputMark } : {}),
       ...(outputHeadMark !== undefined ? { outputHeadMark } : {}),
@@ -241,7 +252,7 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
       samples: [],
       ...(f.session ? { session: f.session } : {}),
       ...(f.resumable === false ? { resumable: false as const } : {}),
-      ...(f.conditional && f.output !== undefined ? { conditional: true as const } : {}),
+      ...(f.conditional && (f.output !== undefined || f.log !== undefined) ? { conditional: true as const } : {}),
       ...(found.filter(g => g.family === f.family).length > 1 ? { shared: true as const } : {}),
     }
   }))
@@ -330,7 +341,7 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
 
 // A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
 // without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
@@ -345,29 +356,30 @@ async function confirm($: EngineInterface) {
   const startOf = async (r: Agent, path: string, size: number) => {
     const previous = checked.get(r.id)
     if (previous !== undefined) return previous.offset
-    const from = r.outputFrom ?? 0
+    const from = sameOutput(r.outputPath, path) ? r.outputFrom ?? 0 : 0
     const offset = await appendStart($, path, size, from, r)
     checked.set(r.id, { same: sameRun(r), from, offset })
     return offset
   }
+  const branchPath = (r: Agent) => r.logPath ?? r.outputPath
   for (const r of list.filter(r => r.conditional)) {
-    const path = r.outputPath ?? ''
+    const path = branchPath(r) ?? ''
     const file = outputKey(path)
     if (!times.has(file)) times.set(file, $.fs.stat(path).catch(() => undefined))
     const stat = await times.get(file)
     const at = stat?.mtimeMs
     const written = at !== undefined && at >= r.startedAt - SKEW && (r.endedAt === undefined || at <= r.endedAt + SKEW)
     const call = ofCall(r.id.replace(/:\d+$/, ''))
-    const writers = list.filter(o => sameOutput(o.outputPath, path) && call(o))
+    const writers = list.filter(o => sameOutput(branchPath(o), path) && call(o))
     // An appended fallback cannot be classified by the preceding, unconditional writer's header.
-    const outsideAppend = r.outputFrom !== undefined && writers.some(o => !o.conditional && o.family !== r.family)
+    const outsideAppend = sameOutput(r.outputPath, path) && r.outputFrom !== undefined && writers.some(o => !o.conditional && o.family !== r.family)
     if (!written || stat === undefined || outsideAppend || !writers.some(o => o.family !== r.family)) {
       if (written || r.endedAt !== undefined) decided.set(r.id, { same: sameRun(r), ran: written })
       continue
     }
     // A truncate arm cannot claim an old header if an append arm's original marks are still present. Both arms
     // classify the bytes written during this call; distinct observed append offsets must agree to classify a truncate arm.
-    const sources = r.outputFrom !== undefined ? [r] : writers.filter(o => o.outputFrom === 0 || o.outputMark !== undefined || o.outputHeadMark !== undefined)
+    const sources = sameOutput(r.outputPath, path) && r.outputFrom !== undefined ? [r] : writers.filter(o => sameOutput(o.outputPath, path) && (o.outputFrom === 0 || o.outputMark !== undefined || o.outputHeadMark !== undefined))
     const offsets = new Set(await Promise.all(sources.map(o => startOf(o, path, stat.size))))
     if (offsets.size > 1) continue
     const offset = offsets.values().next().value ?? 0
@@ -377,7 +389,7 @@ async function confirm($: EngineInterface) {
     const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined)
     // The other family's text from a run outside the branches says nothing of this one, which may still run after it
     // (a fallback): it waits for the call's end, when the log holds the last writer's text.
-    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && sameOutput(o.outputPath, path) && call(o))
+    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && sameOutput(branchPath(o), path) && call(o))
     if (family !== undefined && (family === r.family || !isOutside)) decided.set(r.id, { same: sameRun(r), ran: family === r.family })
   }
   if (decided.size === 0 && ![...checked.values()].some(c => c.offset !== c.from)) return
@@ -401,6 +413,11 @@ async function confirm($: EngineInterface) {
 // answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   const output = readPath(r)
+  if (r.family === 'antigravity') {
+    if (!r.logPath || r.logShared) return r
+    if (r.endedAt !== undefined && (r.endedAt < loadedAt || settled.has(version(r)))) return r
+    return watchAntigravity($, r, r.logPath)
+  }
   if (r.endedAt !== undefined) {
     const v = version(r)
     const readable = r.session !== undefined || (r.family === 'codex' && !r.outputShared && output !== undefined)
@@ -415,6 +432,13 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   if (path === undefined) return was === undefined ? card : rest
   const linked = path === was ? card : { ...rest, sessionPath: path }
   return watchSession($, linked, path).catch(() => linked)
+}
+async function watchAntigravity($: EngineInterface, r: Agent, path: string): Promise<Agent> {
+  const { size, mtimeMs } = await $.fs.stat(path)
+  if (mtimeMs < r.startedAt - SKEW || mtimeMs > (r.endedAt ?? Infinity) + SKEW) return r
+  if (size === r.logSize && mtimeMs === r.logMtime) return r
+  const { model, effort, session, activity } = antigravityLog(await $.fs.read(path, { offset: 0, length: size }))
+  return { ...r, model: r.model ?? model, effort: r.effort ?? effort, session: session ?? r.session, activity, logSize: size, logMtime: mtimeMs }
 }
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
   const { path, size, mtimeMs } = await outputStat($, r, outputPath)
@@ -450,7 +474,7 @@ async function readSession($: EngineInterface, r: Agent, path: string, size: num
   for (let length = ROLLOUT; ; length *= 4) {
     const offset = Math.max(0, size - length)
     const text = await $.fs.read(path, { offset, length: size - offset })
-    const { model, effort, activity, isPastStart } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
+    const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, r.endedAt ?? Infinity)
     if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
     const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
@@ -521,7 +545,7 @@ const dayDir = (root: string, d: Date) => `${root}/sessions/${d.getFullYear()}/$
 // the folder of the local day it started, which its id (a UUIDv7) carries: a resumed session goes on in the file it
 // started. The Claude CLI writes <config>/projects/<the folder it ran in>/<id>.jsonl.
 async function sessionFile($: EngineInterface, family: Agent['family'], id: string): Promise<string | undefined> {
-  if (!UUID.test(id)) return undefined
+  if (!UUID.test(id) || family === 'antigravity') return undefined
   if (family === 'codex') {
     const started = sessionStart(id)
     if (started === undefined) return undefined
@@ -624,12 +648,12 @@ async function refresh($: EngineInterface, readPct?: number) {
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
         const { asked: _, sessionPath: _linked, ...was } = r
         const heard = { ...was, model, effort, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
-        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
+        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, logSize: w.read.logSize, logMtime: w.read.logMtime, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
         // its finished read, bounded by that end.
         if (!w.isFinal) return r
         // A finished card took its one read: neither it nor what it becomes is read again.
-        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
+        const taken = { ...heard, ...(r.family === 'antigravity' ? { activity: w.read.activity, logSize: w.read.logSize, logMtime: w.read.logMtime } : {}), ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))
         return taken
       }),
@@ -943,13 +967,13 @@ export const register: Register = on => {
                     {toggle(r)}
                     <Text dimColor>{r.prefix}</Text>
                     <Text color={isDone ? (a.status === 'completed' ? 'success' : a.status === 'failed' ? 'error' : 'inactive') : COLOR[a.family]}>
-                      {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
+                      {isDone ? (a.status === 'completed' ? '✓' : '✕') : familyGlyph(a.family)}{' '}
                     </Text>
                     <Text wrap="truncate-end">
                       {/* The separators stay plain; only each part takes its tone. */}
                       {agentParts(a, now, g?.cache?.ttl).flatMap((p, i) => [
                         ...(i > 0 ? [<Text dimColor={isDone}> · </Text>] : []),
-                        <Text color={p.tone === 'claude' || p.tone === 'codex' ? COLOR[p.tone] : p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
+                        <Text color={p.tone === 'claude' || p.tone === 'codex' || p.tone === 'antigravity' ? COLOR[p.tone] : p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
                           {p.text}
                         </Text>,
                       ])}

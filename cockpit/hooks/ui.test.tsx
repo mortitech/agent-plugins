@@ -1918,3 +1918,107 @@ test('a desktop gauge without Client uses strong red while the terminal uses its
     await pane.unmount()
   }
 })
+
+
+test('Antigravity uses its own log for model, conversation and progress without displaying private lines', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const prefix = 'I1208 19:11:43.686350       1 '
+  let log = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="gemini-4-neon-xhigh", conversationID="")\n' + prefix + 'server_oauth.go:221] applyAuthResult: email=person@example.com\n' + prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"\n'
+  let mtime = NOW
+  const reads: string[] = []
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') {
+      expect(JSON.stringify(e.value)).not.toContain('person@example.com')
+      expect(JSON.stringify(e.value)).not.toContain('https://example.com')
+    }
+    return next(e)
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'agy1', backgroundOutputPath: 'C:/t/agy.output' } }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: log.length, mtimeMs: mtime, isLink: false, version: 1 } }))
+  on('fs.read', (_, e) => {
+    const path = e.path.replace(/\\/g, '/')
+    reads.push(path)
+    return { value: path === 'D:/repo/agy.log' ? log : prefix + 'printmode.go:20] Print mode: conversation=00000000-0000-0000-0000-000000000000, sending message' }
+  })
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'agy -p "Review" --log-file agy.log > answer.json', description: 'Review', run_in_background: true })
+  await clock.advance(5_000)
+  expect(reads).toEqual(['D:/repo/agy.log'])
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await first.find({ type: 'Text', text: /^Antigravity/ }))?.text).toMatch(/gemini-4-neon.*xhigh.*starting/)
+  await first.unmount()
+  mtime = clock.now()
+  log += prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + (prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent\n').repeat(2)
+  await clock.advance(5_000)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /\u25c6 gemini-4-neon/ }))?.props.color).toBe('merged')
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /^Antigravity$/ }))?.props.color).toBe('merged')
+  expect((await pane.find({ type: 'Text', text: /^Antigravity.*running/ }))?.text).toMatch(/Review.*2 model requests/)
+  expect(await pane.find({ type: 'Text', text: /person@example.com|https:\/\/example.com/ })).toBe(undefined)
+  await pane.unmount()
+  const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const svg = String((await desktop.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Antigravity'))?.props.source)
+  expect(svg).toContain('2 model requests')
+  expect(svg).not.toContain('person@example.com')
+  expect(svg).not.toContain('https://example.com')
+  await desktop.unmount()
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>agy1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await clock.advance(5_000)
+  const done = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await done.find({ type: 'Text', text: /^Antigravity.*done/ }))?.text).toMatch(/Review.*exit 0/)
+  expect(await done.find({ type: 'Text', text: /warm until/ })).toBe(undefined)
+  await done.press({ key: String((await done.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Antigravity Review')?.key) })
+  expect((await done.find({ type: 'Text', text: /agy --resume/ }))?.text.trim()).toBe('agy --resume ' + session + ' --model gemini-4-neon-xhigh -p')
+  await done.unmount()
+  expect(reads).toEqual(['D:/repo/agy.log', 'D:/repo/agy.log'])
+})
+
+
+test('Antigravity branch evidence comes from its own log even when another CLI writes the same file', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const prefix = 'I1208 19:11:43.686350       1 '
+  const log = prefix + 'resolver.go:85] email=person@example.com\n' + prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n'
+  let written = false
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'agy2', backgroundOutputPath: 'C:/t/agy.output' } }))
+  on('fs.stat', (_, e) => {
+    if (!written || !e.path.endsWith('shared.log')) throw new Error('not found')
+    return { value: { kind: 'file', size: log.length, mtimeMs: NOW + 5_000, isLink: false, version: 1 } }
+  })
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('shared.log') ? log : '' }))
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'if true; then agy -p Review --model gemini-4-neon-high --log-file shared.log > answer.md; else codex exec Review 2> shared.log; fi', description: 'Review', run_in_background: true })
+  await clock.advance(5_000)
+  const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await before.find({ type: 'Text', text: /^Antigravity/ })).toBe(undefined)
+  await before.unmount()
+  written = true
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /^Antigravity.*running/ }))?.text).toMatch(/gemini-4-neon.*high.*0 model requests/)
+  expect(await pane.find({ type: 'Text', text: /^Codex/ })).toBe(undefined)
+  await pane.unmount()
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>agy2</task-id>\n<status>failed</status>\n<summary>(exit code 1)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await clock.advance(5_000)
+  const done = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await done.find({ type: 'Text', text: /\u2715/ }))?.props.color).toBe('error')
+  expect((await done.find({ type: 'Text', text: /^Antigravity.*failed/ }))?.text).toMatch(/exit 1/)
+  await done.unmount()
+})

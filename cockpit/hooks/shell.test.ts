@@ -875,3 +875,37 @@ test('PowerShell tee skips common parameter aliases and leaves the path after in
     }
   }
 })
+
+
+test('Antigravity print runs use stdout and their named log, through the same shell reader', async () => {
+  const bash = '~/.gemini/bin/agy.exe -p "$(cat brief.md)" --model gemini-4-neon-xhigh --mode plan --sandbox --settings s.json --add-dir "D:/x" --output-format text --log-file a.log > out.md 2> err.txt'
+  const expected = { family: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', log: 'D:/repo/a.log', output: 'D:/repo/out.md' }
+  expect(await findRuns(bash, 'D:/repo', read)).toEqual([expected])
+  expect(await findRuns('& "$env:USERPROFILE\\.gemini\\bin\\agy.exe" --prompt "review" --model gemini-4-neon-xhigh --log-file a.log > out.md', 'D:/repo', read, 'PowerShell')).toEqual([expected])
+  expect(await findRuns('bash launch.sh', 'D:/repo', async path => path.endsWith('launch.sh') ? 'if true; then timeout 60 env X=1 agy --print "review" --model gemini-4-neon-xhigh --log-file a.log > out.md & fi' : undefined)).toEqual([{ ...expected, conditional: true }])
+})
+
+test('Antigravity print aliases, effort and conversation options are read as options, not values', async () => {
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  for (const flag of ['-r', '--resume', '--conversation']) {
+    expect(await findRuns(`agy ${flag} ${session} --model gemini-4-neon --effort high -p "review"`, 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', session, output: undefined }])
+  }
+  for (const flag of ['-c', '--continue']) {
+    expect(await findRuns(`agy ${flag} --print=x --model=gemini-4-neon-preview --log-file="a b.log"`, 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon-preview', effort: undefined, log: 'D:/repo/a b.log', output: undefined }])
+  }
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    expect((await findRuns(`agy --prompt "x" --model gemini-4-neon-${effort}`, 'D:/repo', read))[0]?.effort).toBe(effort)
+  }
+  expect((await findRuns('agy -p x --model gemini-4-neon-low --effort high', 'D:/repo', read))[0]?.effort).toBe('high')
+  for (const format of ['json', 'stream-json']) {
+    const [run] = await findRuns(`agy -p x --output-format ${format} --log-file out.log > answer.json 2> errors.log`, 'D:/repo', read)
+    expect([run?.output, run?.log]).toEqual(['D:/repo/answer.json', 'D:/repo/out.log'])
+  }
+})
+
+test('Antigravity help, subcommands, interactive prompts and flag-like option values start no run', async () => {
+  for (const command of ['agy -h', 'agy --help', 'agy --version', 'agy help', 'agy models', 'agy conversations list', 'agy usage', 'agy models -p x', 'agy -i "x"', 'agy --prompt-interactive "x"', 'agy -i x -p y', 'agy --settings -p', 'agy --agent --print', 'agy -p x --help']) {
+    expect(await findRuns(command, 'D:/repo', read)).toEqual([])
+  }
+  expect((await findRuns('agy --settings --help -p x --project --model --model gemini-4-neon', 'D:/repo', read))[0]?.model).toBe('gemini-4-neon')
+})
