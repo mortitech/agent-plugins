@@ -228,7 +228,8 @@ function protectLogOutputs(list: Agent[]): Agent[] {
     const captured = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.callOutputPath))
     const logShared = r.logPath !== undefined && list.some(o => overlaps(r, o) && sameOutput(o.callOutputPath, r.logPath))
     if (!named && !captured && !logShared) return r
-    return { ...r, ...(captured || (named && !r.toCall) ? { outputShared: true as const } : named ? { outputFileShared: true as const } : {}), ...(logShared ? { logShared: true as const } : {}) }
+    const own = captured || (named && !r.toCall) ? { outputShared: true as const } : named ? { outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : {}
+    return { ...r, ...own, ...(logShared ? { logShared: true as const } : {}) }
   })
 }
 const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
@@ -467,7 +468,8 @@ async function watchAntigravity($: EngineInterface, r: Agent, path: string): Pro
     let cursor = logCursors.get(key)
     if (!cursor || size !== cursor.size || mtimeMs !== cursor.mtime || (r.endedAt !== undefined && cursor.offset < size)) {
       const head = await readBytes($, path, 0, Math.min(512, size))
-      if (cursor && (size < cursor.size || await fingerprint(head.subarray(0, Math.min(512, cursor.size))) !== cursor.head)) cursor = undefined
+      // A log that shrank, was rewritten at its size, or changed its first bytes is read again from the start.
+      if (cursor && (size < cursor.size || (size === cursor.size && mtimeMs !== cursor.mtime) || await fingerprint(head.subarray(0, Math.min(512, cursor.size))) !== cursor.head)) cursor = undefined
       const from = cursor?.offset ?? 0
       const added: Uint8Array[] = []
       let length = 0
@@ -488,7 +490,7 @@ async function watchAntigravity($: EngineInterface, r: Agent, path: string): Pro
     }
     const { model, effort } = antigravityModel(r.launchModel, r.launchEffort)
     const parsed = cursor.parsed
-    const next = { model: model ?? parsed.model, effort: effort ?? parsed.effort, session: parsed.started ? parsed.session : parsed.session ?? r.launchSession, resolvedModel: r.launchModel === undefined ? parsed.resolvedModel : undefined, activity: parsed.activity }
+    const next = { model: model ?? parsed.model, effort: effort ?? parsed.effort, session: parsed.session ?? r.launchSession, resolvedModel: r.launchModel === undefined ? parsed.resolvedModel : undefined, activity: parsed.activity }
     return (Object.keys(next) as (keyof typeof next)[]).every(k => r[k] === next[k]) ? r : { ...r, ...next }
   } finally {
     readingLogs.delete(key)
@@ -798,7 +800,10 @@ export const register: Register = on => {
     const oldMarks = new Map<string, string>()
     for (const r of prior) for (const mark of [r.outputMark, r.outputHeadMark])
       if (mark !== undefined && !/^sha256:[0-9a-f]{64}$/.test(mark) && !oldMarks.has(mark)) oldMarks.set(mark, await fingerprint(new TextEncoder().encode(mark)))
-    if (oldMarks.size) await update($, runs, list => list.map(r => ({ ...r, outputMark: oldMarks.get(r.outputMark ?? '') ?? r.outputMark, outputHeadMark: oldMarks.get(r.outputHeadMark ?? '') ?? r.outputHeadMark })))
+    const mark = (m?: string) => (m === undefined ? m : oldMarks.get(m) ?? m)
+    // Cards saved by an earlier version keep no log text and never read an Antigravity run's log as their output.
+    if (oldMarks.size || prior.some(r => r.logPath !== undefined))
+      await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) }))))
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))

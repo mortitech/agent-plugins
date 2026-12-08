@@ -2083,6 +2083,44 @@ for (const order of ['same call', 'Antigravity first', 'Codex first'] as const) 
   })
 }
 
+test('cards restored at start keep only fingerprints and never read an Antigravity log as their output', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const now = clock.now()
+  const textReads: string[] = []
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 100, mtimeMs: now, isLink: false, version: 1 } }))
+  on('fs.read', (_, e) => {
+    if (e.as !== 'bytes' && e.path.endsWith('private.log')) textReads.push(e.path)
+    return fileRead(e, '')
+  })
+  // What an earlier version kept: decoded text marks, and a running Codex run appending to a running Antigravity log.
+  const running = { type: 'Codex', status: 'running', samples: [], startedAt: now - MIN }
+  let held = [
+    { ...running, family: 'codex', id: 'c', label: 'Codex', outputPath: 'D:/repo/private.log', outputFrom: 10, outputMark: 'email=person@example.com', outputHeadMark: '' },
+    { ...running, family: 'codex', id: 'd', label: 'Other', outputPath: 'D:/repo/other.log', outputFrom: 0 },
+    { ...running, family: 'antigravity', type: 'Antigravity', id: 'g', label: 'Review', logPath: 'D:/repo/private.log' },
+  ] as unknown as Agent[]
+  on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: held, version: 1 } } : next(e)))
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') held = e.value as Agent[]
+    return next(e)
+  })
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(5_000)
+  const [c, d] = held
+  expect(c?.outputShared).toBe(true)
+  expect([c?.outputMark, c?.outputHeadMark].every(m => /^sha256:[0-9a-f]{64}$/.test(m ?? ''))).toBe(true)
+  // A card that had no mark gets none.
+  expect([d?.outputMark, d?.outputHeadMark]).toEqual([undefined, undefined])
+  expect(JSON.stringify(held)).not.toContain('person@example.com')
+  expect(textReads).toEqual([])
+})
+
 test('Antigravity log cursors read increments, skip irrelevant writes and clear persisted derived fields on reset and rewrite', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   // The fingerprints are hashed off the clock; let each tick's reads finish.
@@ -2150,6 +2188,14 @@ test('Antigravity log cursors read increments, skip irrelevant writes and clear 
   await step()
   expect(reads.at(-1)?.offset).toBe(0)
   expect([card().model, card().effort, card().session]).toEqual(['different', 'max', other])
+  // A rewrite at the same size that keeps the first bytes is read again too.
+  const third = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e61'
+  const kept = larger.slice(0, larger.length - noise.length * 3)
+  log = kept + send(third) + 'x'.repeat(larger.length - kept.length - send(third).length - 2) + '\r\n'
+  expect(log.length).toBe(larger.length)
+  mtime = clock.now()
+  await step()
+  expect(card().session).toBe(third)
   expect(JSON.stringify(held)).not.toContain('person@example.com')
   await $.prompt.submit({ text: '<task-notification>\n<task-id>cursor</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
   const before = stats
