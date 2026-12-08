@@ -9,6 +9,7 @@ import {
   clockTime,
   codexActivity,
   codexHeader,
+  sharedLogFamily,
   codexLastRequest,
   contextRow,
   glyphs,
@@ -125,6 +126,20 @@ test('the toast is due once, within 5 minutes of a 1-hour expiry, never for 5 mi
   expect(toastDue({ ...warm, ttl: '5m', expiresAt: NOW + 3 * MIN }, NOW)).toBe(false)
 })
 
+test('a log a Codex branch and a Claude CLI branch both write says which ran', async () => {
+  const head = 'OpenAI Codex v0.174.0\n--------\nmodel: gpt-6-luna\nsession id: 01a24b4d-dd22-7000-8000-0000000000e1\n--------\nuser\nhi\n'
+  // Codex's header, or a --json run's thread event, decides at once, after warnings too.
+  const json = 'npm warn exec installing @openai/codex\n{"type":"thread.started","thread_id":"01a2"}\n'
+  expect([sharedLogFamily(head, false), sharedLogFamily(`WARNING: proxy\n${head}`, false), sharedLogFamily(json, false)]).toEqual(['codex', 'codex', 'codex'])
+  // Anything else waits while the call runs: an answer, nothing yet, part of a banner, a warning before it.
+  const waiting = ['ok\n', '', 'OpenAI Cod', 'OpenAI Codex v0.174.0\n--------\n', 'Reading prompt from stdin...\n', 'npm warn exec installing\n', '{"type":"thr']
+  expect(waiting.map(text => sharedLogFamily(text, false))).toEqual(waiting.map(() => undefined))
+  // At the call's end a Codex banner line means Codex started; an empty log, an answer that only names Codex or the
+  // Claude CLI's own JSON mean the Claude CLI ran.
+  const ended = ['OpenAI Codex v0.174.0\n', 'WARNING: proxy\nOpenAI Codex v0.174.0\n--------\n', '', 'ok\n', 'OpenAI Codex supports both modes.\n', '{"type":"result","result":"ok"}\n']
+  expect(ended.map(text => sharedLogFamily(text, true))).toEqual(['codex', 'codex', 'claude', 'claude', 'claude', 'claude'])
+})
+
 test("a Codex run's output names its model and effort and its latest step", async () => {
   expect(codexHeader(CODEX_OUTPUT)).toEqual({ model: 'gpt-6.2-sol', effort: 'high' })
   expect(codexActivity(CODEX_OUTPUT)).toBe('running npm test')
@@ -145,6 +160,10 @@ test("a Codex step names the command its exec tool ran, from the session file an
   expect(step('const r = await tools.exec_command({cmd:"Get-Content \\"a b.md\\"\\nGet-Date",shell:"powershell"})')).toBe('running Get-Content "a b.md"')
   expect(step('{"cmd":"npm test","workdir":"/repo"}')).toBe('running npm test')
   expect(step('npm run build')).toBe('running npm run build')
+  // A decoded command keeps its leading quote or bracket; only the raw fallback loses one.
+  expect(step('const r = await tools.exec_command({cmd:"[System.IO.File]::Exists(\\"a\\")"})')).toBe('running [System.IO.File]::Exists("a")')
+  expect(step('const r = await tools.exec_command({cmd:"[ -f x ] && echo y"})')).toBe('running [ -f x ] && echo y')
+  expect(step('["npm test"]')).toBe('running npm test"]')
   expect(codexActivity('exec\n"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command ls in D:\\repo\n')).toBe('running ls')
 })
 
@@ -181,41 +200,50 @@ test('the map nests agents under their parents, puts orphans under the session, 
   ])
   expect(rows.map(r => `${r.prefix}${r.agent.id}`)).toEqual(['├─ a', '│  └─ b', '└─ c'])
   expect(rows.map(r => r.depth)).toEqual([0, 1, 0])
-  expect(agentLine(agent('a', { effort: 'high' }), NOW)).toBe('Explore · Sonnet 5.5 high · running · 3m · searching hooks')
-  expect(agentLine(agent('a', { status: 'waiting' }), NOW)).toBe('Explore · Sonnet 5.5 · waiting · 3m · searching hooks')
-  expect(agentLine(agent('a', { status: 'completed', endedAt: NOW - 2 * MIN }), NOW)).toBe(`Explore · Sonnet 5.5 · done 2m ago · took 1m · warm until ~${clockTime(NOW + 58 * MIN)} · searching hooks`)
+  expect(agentLine(agent('a', { effort: 'high' }), NOW)).toBe('Claude · Sonnet 5.5 · high · Explore · running · 3m · searching hooks')
+  expect(agentLine(agent('a', { status: 'waiting' }), NOW)).toBe('Claude · Sonnet 5.5 · Explore · waiting · 3m · searching hooks')
+  expect(agentLine(agent('a', { status: 'completed', endedAt: NOW - 2 * MIN }), NOW)).toBe(`Claude · Sonnet 5.5 · Explore · done 2m ago · took 1m · warm until ~${clockTime(NOW + 58 * MIN)} · searching hooks`)
   const run = agent('r', { family: 'codex', type: 'Codex', model: 'gpt-6.2-sol', effort: 'high', label: 'Fix labels', activity: 'running npm test' })
-  expect(agentLine(run, NOW)).toBe('Codex · gpt-6.2-sol high · running · 3m · Fix labels · running npm test')
-  expect(agentLine({ ...run, status: 'failed', endedAt: NOW, exitCode: 1 }, NOW)).toBe(`Codex · gpt-6.2-sol high · failed <1m ago · took 3m · warm until ~${clockTime(NOW + 60 * MIN)} · Fix labels · exit 1`)
+  expect(agentLine(run, NOW)).toBe('Codex · gpt-6.2-sol · high · running · 3m · Fix labels · running npm test')
+  expect(agentLine({ ...run, status: 'failed', endedAt: NOW, exitCode: 1 }, NOW)).toBe(`Codex · gpt-6.2-sol · high · failed <1m ago · took 3m · warm until ~${clockTime(NOW + 60 * MIN)} · Fix labels · exit 1`)
 })
 
 test("a finished agent's cache stays warm for its tier from its last request, or from its end (~) where that is unknown", async () => {
   const done = agent('a', { status: 'completed', endedAt: NOW - 2 * MIN })
   // A Claude agent's own request names its tier; without one it takes the session's; a Codex run is given an hour.
-  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '1h' }, NOW)).toEqual({ text: `warm until ${clockTime(NOW + 56 * MIN)}`, isWarm: true })
-  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '5m' }, NOW)).toEqual({ text: `warm until ${clockTime(NOW + MIN)}`, isWarm: true })
-  expect(warmth(done, NOW, '5m')).toEqual({ text: `warm until ~${clockTime(NOW + 3 * MIN)}`, isWarm: true })
+  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '1h' }, NOW)).toEqual({ text: `warm until ${clockTime(NOW + 56 * MIN)}`, state: 'warm' })
+  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '5m' }, NOW)).toEqual({ text: `cooling until ${clockTime(NOW + MIN)}`, state: 'cooling' })
+  expect(warmth(done, NOW, '5m')).toEqual({ text: `warm until ~${clockTime(NOW + 3 * MIN)}`, state: 'warm' })
   expect(warmth({ ...done, family: 'codex', type: 'Codex' }, NOW, '5m')?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)}`)
+  // Cooling in its last 10 minutes of an hour's cache, its last minute of a 5-minute one.
+  expect(warmth({ ...done, lastAt: NOW - 50 * MIN, ttl: '1h' }, NOW)).toEqual({ text: `cooling until ${clockTime(NOW + 10 * MIN)}`, state: 'cooling' })
+  expect(warmth({ ...done, lastAt: NOW - 49 * MIN, ttl: '1h' }, NOW)?.state).toBe('warm')
+  expect(warmth({ ...done, lastAt: NOW - 3 * MIN, ttl: '5m' }, NOW)?.state).toBe('warm')
   // Cold once the tier has passed; the context size beside it either way; nothing while it runs.
-  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toEqual({ text: 'cold · ≤183k ctx', isWarm: false })
+  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toEqual({ text: 'cold · ≤183k ctx', state: 'cold' })
   expect(warmth({ ...done, contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · ≤35k ctx`)
   expect(warmth({ ...done, family: 'codex', type: 'Codex', contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · 34k ctx`)
   // A last request whose tier the engine did not report is an estimate too.
-  expect(warmth({ ...done, lastAt: NOW - 4 * MIN }, NOW, '5m')?.text).toBe(`warm until ~${clockTime(NOW + MIN)}`)
+  expect(warmth({ ...done, lastAt: NOW - 4 * MIN }, NOW, '5m')?.text).toBe(`cooling until ~${clockTime(NOW + MIN)}`)
   expect(warmth(agent('b'), NOW)).toBe(undefined)
   // A launch that kept no session cannot be resumed: no time and no way back.
   const ephemeral = { ...done, family: 'codex' as const, type: 'Codex', resumable: false as const, session: 's1' }
-  expect(warmth(ephemeral, NOW)).toEqual({ text: 'not resumable', isWarm: false })
+  expect(warmth(ephemeral, NOW)).toEqual({ text: 'not resumable', state: 'gone' })
   expect(resumeHint(ephemeral)).toBe(undefined)
-  // The line gives the warm time its tone and dims it once cold.
+  // The line: the family in its colour, the subagent's kind dim, the cache green while warm, amber while it cools and
+  // plain once cold.
   expect(agentParts({ ...done, lastAt: NOW - 4 * MIN }, NOW).map(p => [p.text, p.tone ?? (p.dim ? 'dim' : '')])).toEqual([
-    ['Explore', ''],
+    ['Claude', 'claude'],
     ['Sonnet 5.5', ''],
+    ['Explore', 'dim'],
     ['done 2m ago · took 1m', ''],
     [`warm until ~${clockTime(NOW + 56 * MIN)}`, 'success'],
     ['searching hooks', ''],
   ])
-  expect(agentParts({ ...done, lastAt: NOW - 70 * MIN }, NOW)[3]).toEqual({ text: 'cold', dim: true })
+  expect(agentParts({ ...done, lastAt: NOW - 55 * MIN }, NOW)[4]).toEqual({ text: `cooling until ~${clockTime(NOW + 5 * MIN)}`, tone: 'warning' })
+  expect(agentParts({ ...done, lastAt: NOW - 70 * MIN }, NOW)[4]).toEqual({ text: 'cold' })
+  expect(agentParts({ ...done, family: 'codex', type: 'Codex', model: 'gpt-6-luna', effort: 'low' }, NOW).slice(0, 3)).toEqual([{ text: 'Codex', tone: 'codex' }, { text: 'gpt-6-luna · low' }, { text: 'done 2m ago · took 1m' }])
+  expect(agentParts({ ...done, type: 'Claude CLI' }, NOW)[0]).toEqual({ text: 'Claude CLI', tone: 'claude' })
 })
 
 test('a finished agent says how to resume it on its own model and effort, only with a session UUID and plain names', async () => {
@@ -251,7 +279,7 @@ test("a Codex run's header names its session; another model than the launch aske
   expect('asked' in withHeader(read, { model: 'gpt-6.2-sol' })).toBe(false)
   expect(withHeader(run, { model: 'gpt-6.2-sol' }).asked).toBe(undefined)
   expect(withHeader({ ...run, model: undefined }, { model: 'gpt-6-astra' }).asked).toBe(undefined)
-  expect(agentLine({ ...read, status: 'running' }, NOW)).toBe('Codex · gpt-6-astra medium asked gpt-6.2-sol · running · 3m · searching hooks')
+  expect(agentLine({ ...read, status: 'running' }, NOW)).toBe('Codex · gpt-6-astra · medium · asked gpt-6.2-sol · running · 3m · searching hooks')
 })
 
 test("a Codex session file's last token count gives its last request's time and context; its id gives the day it started", async () => {
@@ -305,13 +333,14 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
   expect(draw.bad.source).toContain('class="no failed"')
   // Its one line gives how long it took to how long its cache stays warm; open, it has both, its exit code, how to
   // resume it, and the model its launch asked for in the warning colour.
-  expect(draw.bad.source).toContain(`failed 1m ago<tspan class="success"> · warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
+  expect(draw.bad.source).toContain(`failed 1m ago · <tspan class="success">warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
   const badRow = shown.find(r => r.agent.id === 'bad')!
   const S = '01a24b4d-dd22-7000-8000-000000000001'
   const open = rowSvg({ ...badRow, isOpen: true, agent: { ...badRow.agent, session: S, model: 'gpt-6-astra', asked: 'gpt-6.2-sol' } }, NOW, 560).source
   expect(open).toContain('text-anchor="end">failed 1m ago · took 7m</text>')
   expect(open).toContain(`><tspan class="success">warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
-  expect(open).toContain('<tspan class="warning">gpt-6-astra · asked gpt-6.2-sol</tspan> · searching hooks')
+  expect(open).toContain('<tspan class="codex">Codex</tspan> · <tspan class="warning">gpt-6-astra · asked gpt-6.2-sol</tspan></text>')
+  expect(open).toContain('>searching hooks</text>')
   expect(open).toContain('>exit 1</text>')
   expect(open).toContain(`>codex exec resume ${S} -m gpt-6-astra</text>`)
   // At 340 px, four deep too, the state leaves the left its room: neither the warm time nor how long it took.
@@ -320,7 +349,7 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
     expect(narrow).toContain('text-anchor="end">failed 1m ago</text>')
     expect(narrow).not.toContain('class="success"')
   }
-  expect(draw.r.alt).toBe('Codex · gpt-6.2-sol high · running · 3m · searching hooks · running npm test')
+  expect(draw.r.alt).toBe('Codex · gpt-6.2-sol · high · running · 3m · searching hooks · running npm test')
 
   const root = rootSvg('Opus 5.5 · xhigh', 560, true)
   expect(root.source).toContain('Claude Code · this session')
@@ -386,6 +415,14 @@ test('finished agents stay for the session, up to the ones that ended last; runn
   // Beside its bar, a guessed end's duration reads ~ as on its card.
   const took = (a: typeof week) => rowSvg(mapRows([a], {}, false).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
   expect([took(week), took({ ...week, guessed: true })]).toEqual(['24h 00m', '~24h 00m'])
+  // A finished bar keeps its family's colour, faded; a failed one turns red.
+  const fill = (a: typeof week) => rowSvg(mapRows([a], {}, false).shown[0]!, NOW, 1200, tl).source.match(/<rect x="[^"]*" y="[^"]*" width="[^"]*" height="12" rx="3" fill="([^"]+)"(?: opacity="([^"]+)")?/)?.slice(1)
+  expect([fill(week), fill({ ...week, family: 'codex', type: 'Codex' }), fill({ ...week, status: 'failed' }), fill({ ...week, status: 'running', endedAt: undefined })]).toEqual([
+    ['#D85A30', '.4'],
+    ['#378ADD', '.4'],
+    ['#E24B4A', '.75'],
+    ['#D85A30', undefined],
+  ])
 })
 
 test('the row groups running agents by family and model', async () => {

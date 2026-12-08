@@ -44,6 +44,9 @@ export type Agent = {
   taskId?: string
   outputPath?: string
   outputSize?: number
+  // A run in a branch of the command that may not run (an if/else, a case arm): hidden until its output file is
+  // written during the call, and dropped if the call ends without that.
+  conditional?: true
   activity?: string
   exitCode?: number
   // Its end is a guess, shown with ~: a run's from a turn's close, which no longer listed its task (the task's own

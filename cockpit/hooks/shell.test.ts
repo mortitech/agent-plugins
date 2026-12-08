@@ -235,7 +235,7 @@ test('a call for help or the version, and a shell that only checks syntax, start
   // Nor does a word that could still be an option end them, as a variable.
   expect(await families('opt=--exec; zsh -n "$opt" launch.sh')).toEqual(['codex'])
   expect(await families('bash --rcfile cfg -n launch.sh')).toEqual(['codex'])
-  // The -c text is still read with this level's folder and variables, as before.
+  // The -c text starts in this level's folder, with its own shell state.
   const nested: Record<string, string> = { ...launch, 'D:/repo/sub/nested.sh': 'codex exec go\n' }
   expect((await findRuns("dir=sub; bash -c 'cd sub; dir=.'; bash \"$dir/nested.sh\"", 'D:/repo', async path => nested[path])).map(f => f.family)).toEqual(['codex'])
   expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
@@ -492,4 +492,203 @@ test('path-qualified commands are not PowerShell aliases', async () => {
   const card = { family: 'codex', model: undefined, effort: undefined, name: undefined, output: undefined }
   expect(await findRuns('.\\sv.cmd; ./rv', 'D:/repo', reader, 'PowerShell')).toEqual([card, card])
   expect(paths).toEqual(['D:/repo/sv.cmd', 'D:/repo/rv'])
+})
+
+test('unknown Bash if and elif branches are marked but conditions, later launches and chains are not', async () => {
+  const command = 'if check "$MODE"; then codex exec go 2> a.log; elif check other; then (claude -p go > b.log); else bash launch.sh; fi; codex exec final 2> final.log; cmd && codex exec chained; cmd || claude -p fallback'
+  const runs = await findRuns(command, 'D:/repo', async path => path === 'D:/repo/launch.sh' ? 'claude -p go > c.log' : undefined)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['claude', 'D:/repo/b.log', true], ['claude', 'D:/repo/c.log', true],
+    ['codex', 'D:/repo/final.log', undefined], ['codex', undefined, undefined], ['claude', undefined, undefined],
+  ])
+  expect((await findRuns('if (claude -p check); then codex exec go; fi', 'D:/repo', read)).map(r => r.conditional)).toEqual([undefined, true])
+  // The mark alone cannot distinguish two possible launches that write the very same file.
+  const shared = await findRuns('if check; then codex exec go 2> shared.log; else claude -p go > shared.log; fi', 'D:/repo', read)
+  expect(shared.map(r => [r.output, r.conditional])).toEqual([['D:/repo/shared.log', true], ['D:/repo/shared.log', true]])
+})
+
+test('Bash case marks each arm, including alternatives and optional parentheses, not the following command', async () => {
+  const runs = await findRuns('case "$MODE" in\n (codex|other) codex exec go 2> a.log;;\n claude) claude -p go > b.log;; esac; codex exec final', 'D:/repo', read)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['claude', 'D:/repo/b.log', true], ['codex', undefined, undefined],
+  ])
+  expect((await findRuns('case $(claude -p check) in yes) codex exec go;; esac', 'D:/repo', read)).map(r => r.conditional)).toEqual([undefined, true])
+})
+
+test('PowerShell if, elseif, else and switch arms mark runs even on the same line', async () => {
+  const command = 'if ($mode -eq "codex") { codex exec go *> a.log } elseif ($mode -eq "other") { codex exec other } else { claude -p go > b.log }; switch ($mode) { "codex" { codex exec go }; default { claude -p go } }; codex exec final'
+  const runs = await findRuns(command, 'D:/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['codex', undefined, true], ['claude', 'D:/repo/b.log', true],
+    ['codex', undefined, true], ['claude', undefined, true], ['codex', undefined, undefined],
+  ])
+})
+
+test('timeout follows the program after its duration and known options, not an unknown option', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  const codex = { family: 'codex', model: 'test-model', effort: undefined, output: 'D:/repo/header.log' }
+  for (const options of ['', '-s TERM -k 5s --preserve-status --foreground -v', '--signal=TERM --kill-after=5s']) {
+    expect(await run(`timeout ${options} 30s codex exec -m test-model go 2> header.log`)).toEqual([codex])
+  }
+  expect(await run('timeout --unknown 30s codex exec go')).toEqual([])
+  expect(await run('timeout 30s codex exec --help')).toEqual([])
+})
+
+test('env handles options and assignments in the child folder without changing the shell folder', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'claude -p --model "${MODEL:-fallback}" go > answer.log')
+  const run = (command: string) => findRuns(command, 'D:/repo', reader)
+  const claude = { family: 'claude', model: 'test-model', effort: undefined, name: undefined, output: 'D:/repo/sub/answer.log' }
+  expect(await run('env -i -u UNUSED -C sub MODEL=test-model bash launch.sh; claude -p go > outer.log')).toEqual([
+    claude, { family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/outer.log' },
+  ])
+  expect(await run('MODEL=old env --unset=MODEL --chdir=sub bash launch.sh')).toEqual([{ ...claude, model: 'fallback' }])
+  expect(await run('MODEL=old env -i -C sub bash launch.sh')).toEqual([{ ...claude, model: 'fallback' }])
+  expect(await run('env -C sub claude -p go > outer.log')).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/outer.log' }])
+  expect(await run('env --unknown bash launch.sh')).toEqual([])
+  expect(await run('env -i bash -n launch.sh')).toEqual([])
+  expect(paths).toEqual(['D:/repo/sub/launch.sh', 'D:/repo/sub/launch.sh', 'D:/repo/sub/launch.sh'])
+})
+
+test('npx recognizes only the supported CLI packages, with or without versions and yes flags', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  for (const flags of ['', '-y', '--yes']) for (const version of ['', '@latest', '@1.2.3']) {
+    expect(await run(`npx ${flags} @openai/codex${version} exec -m test-model go 2> header.log`)).toEqual([{ family: 'codex', model: 'test-model', effort: undefined, output: 'D:/repo/header.log' }])
+    expect(await run(`npx ${flags} @anthropic-ai/claude-code${version} -p --model opus go > answer.log`)).toEqual([{ family: 'claude', model: 'opus', effort: undefined, output: 'D:/repo/answer.log' }])
+  }
+  expect(await run('npx --unknown @openai/codex exec go')).toEqual([])
+  expect(await run('npx @other/codex exec go')).toEqual([])
+  expect(await run('npx -y @openai/codex@latest exec --help')).toEqual([])
+  expect(await run('npx --yes @anthropic-ai/claude-code -p --help')).toEqual([])
+})
+
+test('Bash if alternatives do not inherit another arm’s folder', async () => {
+  const runs = await findRuns('if use_codex; then cd backend && codex exec review 2>run.log; else claude -p review >run.log; fi', '/repo', read)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', '/repo/backend/run.log', true], ['claude', '/repo/run.log', true],
+  ])
+})
+
+test('Bash if alternatives do not inherit another arm’s variables', async () => {
+  const runs = await findRuns('if x; then model=gpt-6-luna; codex exec -m "$model" >a.log 2>&1; else claude -p --model "$model" >b.log; fi', '/repo', read)
+  expect(runs.map(r => [r.family, r.model, r.output, r.conditional])).toEqual([
+    ['codex', 'gpt-6-luna', '/repo/a.log', true], ['claude', undefined, '/repo/b.log', true],
+  ])
+})
+
+test('after a Bash branch only untouched state is known, including nested changes', async () => {
+  const runs = await findRuns('model=old; keep=kept; unset log; if x; then cd backend; if y; then export model=new; log=new.log; fi; else unset model; fi; codex exec -m "$model" 2> "${log:-fallback.log}"; claude -p --model "$keep" >outer.log; codex exec final 2> /repo/absolute.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    [undefined, undefined, undefined], ['kept', undefined, undefined], [undefined, '/repo/absolute.log', undefined],
+  ])
+  const vars = await findRuns('log=old.log; keep=kept.log; if x; then unset log; fi; codex exec final 2> "${log:-fallback.log}"; codex exec final 2> "$keep"', '/repo', read)
+  expect(vars.map(r => r.output)).toEqual([undefined, '/repo/kept.log'])
+})
+
+test('Bash elif restores the preceding arm but keeps condition effects', async () => {
+  const runs = await findRuns('if cd base; then cd first; codex exec go 2>run.log; elif model=other; then claude -p --model "$model" >run.log; else codex exec -m "$model" 2>run.log; fi; claude -p --model "$model" >run.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    [undefined, '/repo/base/first/run.log', true], ['other', '/repo/base/run.log', true], ['other', '/repo/base/run.log', true], ['other', undefined, undefined],
+  ])
+})
+
+test('Bash case arms start from the same state and forget their changes afterwards', async () => {
+  const runs = await findRuns('model=old; case "$MODE" in first) cd backend; model=new; codex exec -m "$model" 2>run.log;; second) claude -p --model "$model" >run.log;; esac; codex exec -m "$model" 2>run.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    ['new', '/repo/backend/run.log', true], ['old', '/repo/run.log', true], [undefined, undefined, undefined],
+  ])
+})
+
+test('PowerShell if, elseif and else forget changed state after the whole chain', async () => {
+  const runs = await findRuns("$model='old'; $keep='kept'; if ($x) { Set-Location backend; $model='new'; codex exec -m $model 2>run.log } elseif ($y) { Set-Variable -Name model -Value other; claude -p --model $model > run.log } else { claude -p --model $model > run.log }; codex exec -m $model 2>run.log; claude -p --model $keep >run.log", '/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    ['new', '/repo/backend/run.log', true], [undefined, '/repo/run.log', true], ['old', '/repo/run.log', true],
+    [undefined, undefined, undefined], ['kept', undefined, undefined],
+  ])
+})
+
+test('PowerShell switch isolates each arm, including nested branches', async () => {
+  const runs = await findRuns('switch ($x) { first { if ($y) { Set-Location backend }; codex exec go 2>run.log } default { claude -p go > run.log } }; codex exec go 2>run.log', '/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.output, r.conditional])).toEqual([
+    [undefined, true], ['/repo/run.log', true], [undefined, undefined],
+  ])
+})
+
+test('timeout passes known shell variables to a shell command', async () => {
+  const reader = async (path: string) => path === '/repo/jobs/review.sh' ? 'claude -p review >run.log' : undefined
+  const runs = await findRuns('export RUN_DIR=jobs; timeout 60 bash -c \'bash "$RUN_DIR/review.sh"\'', '/repo', reader)
+  expect(runs.map(r => [r.family, r.output])).toEqual([['claude', '/repo/run.log']])
+})
+
+test('env -i clears inherited shell variables in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old; env -i bash -c \'claude -p --model "${MODEL:-fallback}" >run.log\'', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['fallback'])
+})
+
+test('env -u removes only the named variable in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old LOG=run.log; env -u MODEL bash -c \'claude -p --model "${MODEL:-fallback}" >"$LOG"\'', '/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['fallback', '/repo/run.log']])
+})
+
+test('env assignments override inherited shell variables in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old LOG=run.log; env MODEL=new bash -c \'claude -p --model "$MODEL" >"$LOG"\'', '/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['new', '/repo/run.log']])
+})
+
+for (const wrapper of ['', 'timeout 60 ']) {
+  test(`a local assignment after unset is not inherited by ${wrapper}bash -c`, async () => {
+    const runs = await findRuns(`unset REVIEW_MODEL; REVIEW_MODEL=opus; ${wrapper}bash -c 'claude -p --model "\${REVIEW_MODEL:-sonnet}" review >run.log'`, '/repo', read)
+    expect(runs.map(r => [r.model, r.output])).toEqual([['sonnet', '/repo/run.log']])
+  })
+}
+
+test('local variables stay unknown to children but expand in the outer shell', async () => {
+  const runs = await findRuns('MODEL=opus; timeout 60 bash -c \'claude -p --model "$MODEL" review\'; bash -c "claude -p --model $MODEL review"; timeout 60 claude -p --model "$MODEL" review', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual([undefined, 'opus', 'opus'])
+})
+
+test('export marks survive later assignments and export without a value', async () => {
+  for (const declarations of ['export MODEL; MODEL=opus', 'MODEL=opus; export MODEL', 'export MODEL=old; MODEL=opus']) {
+    for (const wrapper of ['', 'timeout 60 ']) {
+      const runs = await findRuns(`${declarations}; ${wrapper}bash -c 'claude -p --model "$MODEL" review'`, '/repo', read)
+      expect(runs.map(r => r.model)).toEqual(['opus'])
+    }
+  }
+})
+
+test('prefix assignments are exported to the child without changing the parent', async () => {
+  for (const wrapper of ['', 'timeout 60 ']) {
+    const runs = await findRuns(`MODEL=old; MODEL=new ${wrapper}bash -c 'claude -p --model "$MODEL" review'; claude -p --model "$MODEL" review`, '/repo', read)
+    expect(runs.map(r => r.model)).toEqual(['new', 'old'])
+  }
+})
+
+test('unset removes the export mark, including for a subsequent assignment', async () => {
+  const runs = await findRuns('export MODEL=opus; unset MODEL; bash -c \'claude -p --model "${MODEL:-sonnet}" review\'; MODEL=opus; timeout 60 bash -c \'claude -p --model "${MODEL:-sonnet}" review\'', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['sonnet', 'sonnet'])
+})
+
+test('set -a exports the assignments made while it is on', async () => {
+  const reader = async (path: string) => path === '/repo/jobs/review.sh' ? 'claude -p review >run.log' : undefined
+  const launcher = await findRuns('set -a; RUN_DIR=jobs; set +a; timeout 60 bash -c \'bash "$RUN_DIR/review.sh"\'', '/repo', reader)
+  expect(launcher.map(r => r.output)).toEqual(['/repo/run.log'])
+  const child = ' bash -c \'claude -p --model "${MODEL:-none}" review\';'
+  // A child shell starts with set -a off: its own assignment stays local.
+  const grandchild = ' set -o allexport; bash -c "MODEL=fast; timeout 60 bash -c \'claude -p --model \\"\\${MODEL:-none}\\" review\'"'
+  const runs = await findRuns('set -euo pipefail -a; MODEL=opus;' + child + ' set +o allexport; MODEL=sonnet;' + child + ' unset MODEL; MODEL=haiku;' + child + grandchild, '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['opus', 'sonnet', 'none', 'none'])
+})
+
+test('set -a in a branch holds only in that branch, and is unknown after it', async () => {
+  const child = 'bash -c \'claude -p --model "${MODEL:-none}" review\''
+  const arms = await findRuns(`if x; then set -a; MODEL=opus; ${child}; else MODEL=opus; ${child}; fi`, '/repo', read)
+  expect(arms.map(r => r.model)).toEqual(['opus', undefined])
+  // Bash runs sonnet when .env is absent; the reader cannot tell, so it names no model rather than opus.
+  const after = await findRuns('unset REVIEW_MODEL; if [ -f .env ]; then set -a; source .env; fi; REVIEW_MODEL=opus; timeout 60 bash -c \'claude -p --model "${REVIEW_MODEL:-sonnet}" review\'', '/repo', read)
+  expect(after.map(r => r.model)).toEqual([undefined])
+})
+
+test('conditional export marks and subshell exports do not leak', async () => {
+  const runs = await findRuns('MODEL=opus; if x; then export MODEL; bash -c \'claude -p --model "$MODEL" review\'; else bash -c \'claude -p --model "$MODEL" review\'; fi; (export MODEL); bash -c \'claude -p --model "$MODEL" review\'; claude -p --model "$MODEL" review', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['opus', undefined, undefined, 'opus'])
 })

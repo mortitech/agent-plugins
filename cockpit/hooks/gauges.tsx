@@ -92,8 +92,8 @@ const Gauges: ClientModule<JsonValue, S> = (raw, surface) => {
               left={0}
               width={across(share)}
               height="100%"
-              borderColor={r.tone}
-              backgroundColor={r.tone}
+              borderColor={r.tone === 'error' ? COLORS.full : r.tone}
+              backgroundColor={r.tone === 'error' ? COLORS.full : r.tone}
             />
           )}
           {r.tick !== undefined && (

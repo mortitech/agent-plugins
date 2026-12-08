@@ -8,6 +8,7 @@ import type { Found, Shell } from './shell'
 import {
   agentParts,
   bar,
+  filled,
   cacheRow,
   cacheView,
   clockTime,
@@ -39,6 +40,7 @@ import {
   rowSvg,
   sessionStart,
   sessionTail,
+  sharedLogFamily,
   spark,
   timeline,
   toastDue,
@@ -67,6 +69,8 @@ const SWITCH = 'keepWarm'
 
 const PANE = 'cockpit'
 const TICK = 5_000
+// How far a file's time may sit before a call's start and still be its write: the two clocks round differently.
+const SKEW = 1_000
 const ENDED = new Set(['completed', 'failed', 'killed'])
 const COLOR = { claude: 'claude', codex: 'suggestion' } as const
 // How much of a Codex run's output file is read on each tick it changed: its header, and its end.
@@ -170,6 +174,7 @@ const cards = (found: Found[], call: Call): Agent[] =>
       samples: [],
       ...(f.session ? { session: f.session } : {}),
       ...(f.resumable === false ? { resumable: false as const } : {}),
+      ...(f.conditional && f.output !== undefined ? { conditional: true as const } : {}),
       ...(found.filter(g => g.family === f.family).length > 1 ? { shared: true as const } : {}),
     }
   })
@@ -232,10 +237,50 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
     const only = mine.length === 1 && mine[0]?.outputPath === undefined && mine[0]?.session === undefined && head.session !== undefined ? mine[0] : undefined
     return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => (r === only ? withHeader(r, head) : r)))
   })
+  await confirm($)
 }
 
 // What makes a card the same run as when its output was read.
 const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
+
+// A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
+// without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
+// which ran. Each file is read once a pass, so runs that share it are decided alike; branches of one family there both
+// show. A call's end decides its runs at once, before a later call can write the same file.
+async function confirm($: EngineInterface) {
+  const list = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  const decided = new Map<string, { same: string; ran: boolean }>()
+  const times = new Map<string, Promise<number | undefined>>()
+  const heads = new Map<string, Promise<string | undefined>>()
+  for (const r of list.filter(r => r.conditional)) {
+    const path = r.outputPath ?? ''
+    if (!times.has(path)) times.set(path, $.fs.stat(path).then(s => s.mtimeMs, () => undefined))
+    const at = await times.get(path)
+    const written = at !== undefined && at >= r.startedAt - SKEW && (r.endedAt === undefined || at <= r.endedAt + SKEW)
+    const call = ofCall(r.id.replace(/:\d+$/, ''))
+    if (!written || !list.some(o => o.family !== r.family && o.outputPath === path && call(o))) {
+      if (written || r.endedAt !== undefined) decided.set(r.id, { same: sameRun(r), ran: written })
+      continue
+    }
+    if (!heads.has(path)) heads.set(path, $.fs.read(path, { length: HEAD }).catch(() => undefined))
+    const head = await heads.get(path)
+    const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined)
+    // The other family's text from a run outside the branches says nothing of this one, which may still run after it
+    // (a fallback): it waits for the call's end, when the log holds the last writer's text.
+    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && o.outputPath === path && call(o))
+    if (family !== undefined && (family === r.family || !isOutside)) decided.set(r.id, { same: sameRun(r), ran: family === r.family })
+  }
+  if (decided.size === 0) return
+  // A card replaced meanwhile (another run, file, model or effort under the same id) waits for the next pass.
+  await update($, runs, now =>
+    now.flatMap(r => {
+      const d = decided.get(r.id)
+      if (!r.conditional || d === undefined || d.same !== sameRun(r)) return [r]
+      const { conditional: _, ...sure } = r
+      return d.ran ? [sure] : []
+    }),
+  )
+}
 
 // A running run: a background Codex run's output file first, for the model, effort and session its header names and
 // its latest step, read again if a retry started it over; then, once its session is known, its own session file (not
@@ -286,8 +331,8 @@ async function readSession($: EngineInterface, r: Agent, path: string, size: num
   for (let length = ROLLOUT; ; length *= 4) {
     const offset = Math.max(0, size - length)
     const text = await $.fs.read(path, { offset, length: size - offset })
-    const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
-    if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK) continue
+    const { model, effort, activity, isPastStart } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
+    if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
     const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
     return { card, activity, text }
@@ -435,7 +480,8 @@ async function refresh($: EngineInterface, readPct?: number) {
     await reread($, w)
   }
 
-  const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  await confirm($)
+  const held: Agent[] = ((await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []).filter(r => !r.conditional)
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
@@ -587,6 +633,7 @@ export const register: Register = on => {
           else await w.reading
         }
         await update($, runs, endRun(isIt, n.status, now, n.exitCode))
+        await confirm($)
       }
     }
     return next(e)
@@ -621,12 +668,12 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The row above the prompt: the cache draining, the main model and effort, running agents by model, and the Map button.
+  // The row above the prompt: the cache draining, the main model and effort, running agents by model, and the Cockpit button.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const g = await read($, gauges)
     if (e.props.hasSurvey || g === null) return next(e)
     await read($, minute)
-    const all = [...(await read($, agents)), ...(await read($, runs))]
+    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
     const level = await read($, effort)
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
@@ -641,7 +688,11 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={2}>
         {cache && (
           <Box flexDirection="row" gap={1}>
-            <Text color={cache.tone}>{bar(cache.share)}</Text>
+            {/* One glyph for both parts, the empty part dim: a Mac font draws ▱ taller than ▰. */}
+            <Text>
+              <Text color={cache.tone}>{'▰'.repeat(filled(cache.share))}</Text>
+              <Text dimColor>{'▰'.repeat(8 - filled(cache.share))}</Text>
+            </Text>
             <Text dimColor>{cache.short}</Text>
             {isOn && (willPing ? <Text color={cache.tone}>↻ warm</Text> : <Text dimColor>↻ warm</Text>)}
           </Box>
@@ -652,7 +703,7 @@ export const register: Register = on => {
             {glyphs(grp)} {grp.name}
           </Text>
         ))}
-        <Button key="map" label="Map" onPress={() => void openPane($)} />
+        <Button key="map" label="Cockpit" onPress={() => void openPane($)} />
       </Box>
     )
   }).catch(($, e, next) => next(e))
@@ -667,7 +718,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
-    const all = [...(await read($, agents)), ...(await read($, runs))]
+    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
     const { shown, folded, foldable } = mapRows(all, await read($, opened), await read($, showFinished))
     const summary = mapSummary(all)
     const w = await read($, warm)
@@ -708,8 +759,9 @@ export const register: Register = on => {
     // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion.
     const drawnAt = Math.floor(now / MINUTE) * MINUTE
     const tl = timeline(shown.map(r => r.agent), drawnAt, width)
+    // At the top of its row, beside the card's first line, whether the card is open or closed.
     const toggle = (r: Shown) => (
-      <Box width={GUTTER} flexShrink={0}>
+      <Box width={GUTTER} flexShrink={0} paddingTop="xs">
         <Button
           key={`open:${r.agent.id}`}
           label={`${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
@@ -736,7 +788,7 @@ export const register: Register = on => {
               <els.Svg {...rootSvg(session, width, shown.length > 0, tl)} isInteractive />
             </Box>
             {shown.map(r => (
-              <Box flexDirection="row">
+              <Box flexDirection="row" alignItems="flex-start">
                 {toggle(r)}
                 <els.Svg {...rowSvg(r, drawnAt, width, tl, g?.cache?.ttl)} isInteractive />
               </Box>
@@ -759,11 +811,13 @@ export const register: Register = on => {
                       {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
                     </Text>
                     <Text wrap="truncate-end">
-                      {agentParts(a, now, g?.cache?.ttl).map((p, i) => (
-                        <Text color={p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
-                          {(i > 0 ? ' · ' : '') + p.text}
-                        </Text>
-                      ))}
+                      {/* The separators stay plain; only each part takes its tone. */}
+                      {agentParts(a, now, g?.cache?.ttl).flatMap((p, i) => [
+                        ...(i > 0 ? [<Text dimColor={isDone}> · </Text>] : []),
+                        <Text color={p.tone === 'claude' || p.tone === 'codex' ? COLOR[p.tone] : p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
+                          {p.text}
+                        </Text>,
+                      ])}
                       {isDone ? '' : `  ${spark(a.samples)}`}
                     </Text>
                   </Box>

@@ -96,13 +96,16 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
     expect((await band.find({ type: 'Text', text: /Sonnet/ }))?.text).toBe('● Sonnet')
     expect((await band.find({ type: 'Text', text: /Sol/ }))?.text).toBe('■ Sol')
     expect((await band.find({ type: 'Text', text: /42m/ }))?.text).toBe('42m')
+    // The cache bar draws both its parts with ▰, eight in all, as a Mac font draws ▱ taller; the button opens the pane.
+    expect((await band.find({ type: 'Text', text: /^▰{8}$/ }))?.text).toBe('▰'.repeat(8))
+    expect((await band.find({ type: 'Button', key: 'map' }))?.props.label).toBe('Cockpit')
     await band.press({ key: 'map' })
     await band.unmount()
   }
 
   const text = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await text.find({ type: 'Text', text: /Explore/ }))?.text?.startsWith('Explore · Sonnet 5.5 · running · 3m · searching hooks')).toBe(true)
-  expect((await text.find({ type: 'Text', text: /Codex/ }))?.text?.startsWith('Codex · gpt-6.2-sol high · running · <1m · Fix map labels · running npm test')).toBe(true)
+  expect((await text.find({ type: 'Text', text: /Explore/ }))?.text?.startsWith('Claude · Sonnet 5.5 · Explore · running · 3m · searching hooks')).toBe(true)
+  expect((await text.find({ type: 'Text', text: /Codex/ }))?.text?.startsWith('Codex · gpt-6.2-sol · high · running · <1m · Fix map labels · running npm test')).toBe(true)
   // The Session section: the Keep warm setting with its switch, then each figure as a line (name and value, details)
   // over its bar.
   expect((await text.find({ type: 'Button', key: 'keepWarm' }))?.props.label).toBe('Keep warm: off')
@@ -123,7 +126,7 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   const drawn = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const svgs = async () => Object.fromEntries((await drawn.findAll({ type: 'Svg' })).map(s => [String(s.props.alt).split(' ')[0], s.props]))
   let svg = await svgs()
-  expect(Object.keys(svg)).toEqual(['This', 'Explore', 'Codex'])
+  expect(Object.keys(svg)).toEqual(['This', 'Claude', 'Codex'])
   expect([svg.Codex.width, svg.Codex.height, svg.Codex.isInteractive]).toEqual([520, 96, true])
   expect(String(svg.Codex.source)).toContain('running npm test')
   expect(String(svg.This.source)).not.toContain('Timeline')
@@ -152,7 +155,7 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
   // Finished, it says until when its cache stays warm: an hour from its end, as its header names no session to read.
-  expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol high · failed <1m ago · took 2m · warm until ~\d\d:\d\d · Fix map labels · exit 1$/)
+  expect((await after.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol · high · failed <1m ago · took 2m · warm until ~\d\d:\d\d · Fix map labels · exit 1$/)
   await after.unmount()
   expect(opened).toEqual(['cockpit', 'cockpit'])
 
@@ -162,8 +165,8 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   for (let i = 0; i < 4; i++) await clock.advance(30 * MIN)
   const later = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await later.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 2 finished · 1 failed')
-  expect((await later.find({ type: 'Text', text: /Explore/ }))?.text).toMatch(/^Explore · Sonnet 5\.5 · done 1h 59m ago/)
-  expect((await later.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol high · failed 2h 00m ago/)
+  expect((await later.find({ type: 'Text', text: /Explore/ }))?.text).toMatch(/^Claude · Sonnet 5\.5 · Explore · done 1h 59m ago/)
+  expect((await later.find({ type: 'Text', text: /Codex/ }))?.text).toMatch(/^Codex · gpt-6\.2-sol · high · failed 2h 00m ago/)
   await later.unmount()
 })
 
@@ -437,7 +440,7 @@ test('a subagent the map let go keeps its time while the engine still lists it, 
   expect((await pane.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 500 finished ✓')
   // The three that ended last, by their last requests, tick after tick; the one let go is the oldest, not the newest.
   // First seen already ended, their times are guesses and read ~.
-  const ago = (await pane.findAll({ type: 'Text', text: /^Explore ·/ })).map(t => t.text.match(/done (\S+) ago · took (\S+)/)?.slice(1).join(' '))
+  const ago = (await pane.findAll({ type: 'Text', text: /^Claude · .*Explore ·/ })).map(t => t.text.match(/done (\S+) ago · took (\S+)/)?.slice(1).join(' '))
   expect(ago.sort()).toEqual(['~1m ~29m', '~2m ~29m', '~3m ~29m'])
   await pane.unmount()
 })
@@ -500,14 +503,14 @@ test('a Claude CLI run started from a shell is on the map until its background t
   await band.unmount()
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   // No step from its file: the line ends with its label (the terminal pads it to the column).
-  expect((await pane.find({ type: 'Text', text: /^Claude CLI/ }))?.text?.trimEnd()).toBe('Claude CLI · Opus 5.5 high · running · <1m · Opus review')
+  expect((await pane.find({ type: 'Text', text: /^Claude CLI/ }))?.text?.trimEnd()).toBe('Claude CLI · Opus 5.5 · high · running · <1m · Opus review')
   await pane.unmount()
 
   await clock.advance(MIN)
   const ended = '<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n<summary>Background command "Opus review" completed (exit code 0)</summary>\n</task-notification>'
   await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago · took 1m · warm until ~\d\d:\d\d · Opus review · exit 0$/)
+  expect((await after.find({ type: 'Text', text: /^Claude CLI/ }))?.text).toMatch(/^Claude CLI · Opus 5\.5 · high · done <1m ago · took 1m · warm until ~\d\d:\d\d · Opus review · exit 0$/)
   // Opened, it says how to resume it: its session, on its own model and effort.
   await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Claude CLI Opus review')?.key) })
   expect((await after.find({ type: 'Text', text: /--resume/ }))?.text.trim()).toBe('claude -p --resume 5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f --model claude-opus-5-5 --effort high')
@@ -566,8 +569,8 @@ test("a Codex run warns when another model answers than its launch asked for; fi
 
   // Running: the model its header names, in the warning tone, with the one it was asked for.
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await pane.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toBe('Codex · gpt-6-astra high asked gpt-6.2-sol · running · <1m · Fix')
-  expect((await pane.find({ type: 'Text', text: /^ · gpt-6-astra high asked gpt-6\.2-sol$/ }))?.props.color).toBe('warning')
+  expect((await pane.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toBe('Codex · gpt-6-astra · high · asked gpt-6.2-sol · running · <1m · Fix')
+  expect((await pane.find({ type: 'Text', text: /^gpt-6-astra · high · asked gpt-6\.2-sol$/ }))?.props.color).toBe('warning')
   await pane.unmount()
 
   // Finished: warm until about an hour after its last request (~, as its time is logged after the response), with
@@ -588,8 +591,8 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   for (let i = 0; i < 3; i++) await clock.advance(5_000)
   expect(lists).toEqual([dir, dir])
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra high asked gpt-6\.2-sol · done <1m ago · took 1m · warm until ~\d\d:\d\d · 34k ctx · Fix · exit 0$/)
-  expect((await after.find({ type: 'Text', text: /^ · warm until/ }))?.props.color).toBe('success')
+  expect((await after.find({ type: 'Text', text: /^Codex/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6-astra · high · asked gpt-6\.2-sol · done <1m ago · took 1m · warm until ~\d\d:\d\d · 34k ctx · Fix · exit 0$/)
+  expect((await after.find({ type: 'Text', text: /^warm until/ }))?.props.color).toBe('success')
   await after.press({ key: String((await after.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Codex Fix')?.key) })
   expect((await after.find({ type: 'Text', text: /exec resume/ }))?.text.trim()).toBe(`codex exec resume ${session} -m gpt-6-astra -c model_reasoning_effort="high"`)
   await after.unmount()
@@ -597,7 +600,7 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   // The desktop draws the same: the model in its warning colour, the warm time in its own, how to resume it when open.
   const drawn = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const source = String((await drawn.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.source)
-  expect(source).toContain('<tspan class="warning">gpt-6-astra · high · asked gpt-6.2-sol</tspan>')
+  expect(source).toContain('<tspan class="warning">gpt-6-astra · high · asked')
   expect(source).toMatch(/<tspan class="success">warm until ~\d\d:\d\d · 34k ctx<\/tspan>/)
   expect(source).toContain(`codex exec resume ${session}`)
   await drawn.unmount()
@@ -644,17 +647,17 @@ test('a run whose launcher the command writes itself is on the map once the comm
   expect(await codexLine()).toBe(undefined)
   written.set('D:/s/c1.sh', launcher('gpt-6.2-sol', 'high', 'fix'))
   await clock.advance(5_000)
-  expect(await codexLine()).toBe('Codex · gpt-6.2-sol high · running · <1m · Launch Sol')
+  expect(await codexLine()).toBe('Codex · gpt-6.2-sol · high · running · <1m · Launch Sol')
   const ended = '<task-notification>\n<task-id>b3</task-id>\n<status>completed</status>\n<summary>Background command "Launch Sol" completed (exit code 0)</summary>\n</task-notification>'
   await $.prompt.submit({ text: ended, wait: false, origin: { kind: 'task-notification' } })
-  expect(await codexLine()).toMatch(/^Codex · gpt-6\.2-sol high · done <1m ago .*Launch Sol · exit 0$/)
+  expect(await codexLine()).toMatch(/^Codex · gpt-6\.2-sol · high · done <1m ago .*Launch Sol · exit 0$/)
 
   // In the foreground: the launcher is there when the call returns, and the run is over.
   foreground = ['D:/s/c2.sh', launcher('gpt-6-luna', 'low', 'probe')]
   await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/c2.sh'), description: 'Probe with Luna' })
   foreground = undefined
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await pane.find({ type: 'Text', text: /Luna/ }))?.text).toMatch(/^Codex · gpt-6-luna low · done <1m ago .*Probe with Luna/)
+  expect((await pane.find({ type: 'Text', text: /Luna/ }))?.text).toMatch(/^Codex · gpt-6-luna · low · done <1m ago .*Probe with Luna/)
   await pane.unmount()
 
   // A launcher that never appears is read again for half a minute, then no more.
@@ -707,23 +710,23 @@ test("a rewritten launcher's card turns into its new run, a call shows each run 
   files.set('D:/s/re.sh', codex('gpt-6-luna', 'low', 'old'))
   runs = { task: 'b4' }
   await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/re.sh'), description: 'Relaunch Sol', run_in_background: true })
-  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6-luna low · running · <1m · Relaunch Sol')
+  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6-luna · low · running · <1m · Relaunch Sol')
   files.set('D:/s/re.sh', codex('gpt-6.2-sol', 'high', 'new'))
   await clock.advance(5_000)
-  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6.2-sol high · running · <1m · Relaunch Sol')
+  expect(await line(/Relaunch Sol/)).toBe('Codex · gpt-6.2-sol · high · running · <1m · Relaunch Sol')
 
   // One call that runs Codex itself and a launcher it writes: both runs, once the call is over.
   runs = { write: ['D:/s/sib.sh', 'cd /d/s\nclaude -p --model claude-opus-5-5 --effort high "review" > review.md\n'] }
   await $.tool.call({ tool: 'PowerShell', command: `codex exec -m gpt-6-luna "probe" > probe.log; ${writeAndRun('D:/s/sib.sh')}`, description: 'Probe and review' })
   expect(await line(/^Codex · gpt-6-luna/)).toMatch(/^Codex · gpt-6-luna · done <1m ago/)
-  expect(await line(/^Claude CLI/)).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago/)
+  expect(await line(/^Claude CLI/)).toMatch(/^Claude CLI · Opus 5\.5 · high · done <1m ago/)
 
   // A task that ends before a tick read the launcher it wrote: its run shows with the end its notice gave.
   runs = { task: 'b6', write: ['D:/s/quick.sh', codex('gpt-6.2-sol', 'medium', 'quick')] }
   await $.tool.call({ tool: 'PowerShell', command: writeAndRun('D:/s/quick.sh'), description: 'Quick fail', run_in_background: true })
   expect(await line(/Quick fail/)).toBe(undefined)
   await notify('b6', 'failed', 1)
-  expect(await line(/Quick fail/)).toMatch(/^Codex · gpt-6\.2-sol medium · failed <1m ago .*Quick fail · exit 1$/)
+  expect(await line(/Quick fail/)).toMatch(/^Codex · gpt-6\.2-sol · medium · failed <1m ago .*Quick fail · exit 1$/)
   // Later ends, so the map keeps the next card among the three finished ones it shows unfolded.
   await clock.advance(5_000)
 
@@ -780,7 +783,7 @@ test('a watched call follows a launcher named by a variable or started by anothe
   await $.tool.call({ tool: 'Bash', command: 'f=/d/s/v.sh; cat next.sh > "$f"; bash "$f"', description: 'By variable' })
   const byVariable = await lines(/By variable/)
   expect(byVariable.length).toBe(1)
-  expect(byVariable[0]).toMatch(/^Claude CLI · Opus 5\.5 high · done <1m ago/)
+  expect(byVariable[0]).toMatch(/^Claude CLI · Opus 5\.5 · high · done <1m ago/)
 
   // A launcher that starts another, each written after the call returned: each run joins on the tick after its write.
   runs = { task: 'n1' }
@@ -992,7 +995,7 @@ test("a tick that reads a run's output while its call returns keeps the task the
   // The notice names the task alone: the card must still hold it.
   await $.prompt.submit({ text: '<task-notification>\n<task-id>b8</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await pane.find({ type: 'Text', text: /Race/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6\.2-sol high · done <1m ago .*Race · exit 0$/)
+  expect((await pane.find({ type: 'Text', text: /Race/ }))?.text?.trimEnd()).toMatch(/^Codex · gpt-6\.2-sol · high · done <1m ago .*Race · exit 0$/)
   await pane.unmount()
 })
 
@@ -1057,7 +1060,7 @@ test('each call keeps its shell folder when reading its log or rereading its lau
   files.set(script, 'codex exec -m second-model ok 2> second.log')
   await clock.advance(5_000)
   await settle()
-  expect(await card('Relative log')).toMatch(/^Codex · test-model high · running/)
+  expect(await card('Relative log')).toMatch(/^Codex · test-model · high · running/)
   expect(await card('Relative script')).toMatch(/^Codex · second-model · running/)
   expect(reads.filter(path => path.endsWith('launch.sh'))).toEqual([script, script])
   expect(stats).toContain(log)
@@ -1166,7 +1169,7 @@ test("a run whose session is known takes its details from its own records in its
   files['D:/repo/fix.log'] = header(ours, 'gpt-6.1-sol')
   files[`${dayOf(ours)}/rollout-a-${ours}.jsonl`] = rollout(ours, 'gpt-6.1-sol', 'npm test', clock.now() + 1_000)
   await ticks(2)
-  expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.1-sol low · running/)
+  expect(await line(/Fix/)).toMatch(/^Codex · gpt-6\.1-sol · low · running/)
   expect(await line(/running npm test/)).toBeDefined()
   expect(await line(/npm run lint/)).toBeUndefined()
   // A later turn on another model, then more output: the header of the session it has is not applied again over it.
@@ -1206,10 +1209,10 @@ test("a run whose session is known takes its details from its own records in its
   await $.tool.call({ tool: 'Bash', command: 'codex exec "check the build" > D:/repo/again.log 2>&1', description: 'Fallback', run_in_background: true })
   files['D:/repo/again.log'] = header(kept, 'gpt-6-luna')
   await ticks(1)
-  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6-luna low/)
+  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6-luna · low/)
   files['D:/repo/again.log'] = `${header(kept, 'gpt-6.1-sol')}working\n`
   await ticks(1)
-  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6\.1-sol low/)
+  expect(await line(/Fallback/)).toMatch(/^Codex · gpt-6\.1-sol · low/)
 
   // A run whose log the map cannot follow names no session: a new file in its folder is not taken for its own.
   const unread = '01a24b4d-dd22-7000-8000-0000000000c3'
@@ -1285,6 +1288,8 @@ test("a run whose session is known takes its details from its own records in its
   const attachment = JSON.stringify({ type: 'attachment', timestamp: iso(clock.now() + 1_500), attachment: { content: 'x'.repeat(100_000) } })
   files[`C:/Users/me/.claude/projects/D--repo/${long}.jsonl`] = `${answer(long, 'claude-opus-5-5', clock.now() + 1_000)}\n${attachment}`
   await ticks(2)
+  // While it runs, a read takes only the file's end, which holds no answer: no model yet.
+  expect(await line(/Long/)).toMatch(/^Claude CLI · model unknown · running/)
   await finish(`t${task}`)
   expect(await resume('Open Claude CLI Long', long)).toBe(`claude -p --resume ${long} --model claude-opus-5-5`)
 
@@ -1296,6 +1301,129 @@ test("a run whose session is known takes its details from its own records in its
   foreground = { stdout: 'ok\n', stderr: header(quick, 'gpt-6-luna') }
   await $.tool.call({ tool: 'Bash', command: 'codex exec "check"', description: 'Check' })
   await ticks(2)
-  expect(await line(/Check/)).toMatch(/^Codex · gpt-6-luna low · done .* 34k ctx/)
+  expect(await line(/Check/)).toMatch(/^Codex · gpt-6-luna · low · done .* 34k ctx/)
   expect(await resume('Open Codex Check', quick)).toBe(`codex exec resume ${quick} -m gpt-6-luna -c model_reasoning_effort="low"`)
+})
+
+test('a run in a branch that may not run shows once its log is written during the call, and goes if the call ends without that', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('env.get', () => ({ value: undefined }))
+  let task = 0
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: `t${++task}`, backgroundOutputPath: `C:/t/t${task}.output` } }))
+  // Each log's last write; a log never written is not there.
+  const written: Record<string, number> = { 'D:/repo/old.log': NOW - 10 * MIN }
+  on('fs.stat', (_, e) => {
+    const at = written[e.path.replace(/\\/g, '/')]
+    if (at === undefined) throw new Error('not found')
+    return { value: { kind: 'file', size: (logs[e.path.replace(/\\/g, '/')] ?? '').length, mtimeMs: at, isLink: false, version: 1 } }
+  })
+  const logs: Record<string, string> = {}
+  on('fs.read', (_, e) => {
+    const text = logs[e.path.replace(/\\/g, '/')] ?? ''
+    const from = e.offset ?? 0
+    return { value: text.slice(from, from + (e.length ?? text.length)) }
+  })
+  const lines = async () => {
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const all = (await pane.findAll({ type: 'Text' })).map(t => t.text?.trimEnd() ?? '').filter(t => /^(Codex|Claude CLI) ·/.test(t))
+    await pane.unmount()
+    return all
+  }
+  const ticks = async (n: number) => {
+    for (let i = 0; i < n; i++) await clock.advance(5_000)
+  }
+  const ended = (id: string) =>
+    $.prompt.submit({ text: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+
+  // Neither branch shows until one writes its log; then only that one does, and the other goes with the call's end.
+  await $.tool.call({ tool: 'Bash', command: 'if [ -n "$FAST" ]; then codex exec -m gpt-6-luna "a" > D:/repo/a.log 2>&1; else claude -p --model opus "b" > D:/repo/b.log; fi', description: 'Pick', run_in_background: true })
+  await ticks(1)
+  expect(await lines()).toEqual([])
+  written['D:/repo/b.log'] = clock.now()
+  await ticks(1)
+  expect(await lines()).toEqual([expect.stringMatching(/^Claude CLI · opus · running · <1m · b$/)])
+  await ended('t1')
+  await ticks(2)
+  expect(await lines()).toEqual([expect.stringMatching(/^Claude CLI · opus · done <1m ago .*· b · exit 0$/)])
+
+  // A log last written before the call began is not its run's: the card never shows.
+  await $.tool.call({ tool: 'Bash', command: 'if [ -f go ]; then codex exec "c" > D:/repo/old.log 2>&1; fi', description: 'Maybe', run_in_background: true })
+  await ticks(2)
+  await ended('t2')
+  await ticks(2)
+  expect(await lines()).toEqual([expect.stringMatching(/· b · exit 0$/)])
+
+  // Branches of both families writing one log: its start says which ran. An empty log, truncated as a branch began,
+  // says nothing yet; Codex then opens it with its header.
+  const pick = (log: string) => `if [ "$R" = codex ]; then codex exec -m gpt-6-luna "x" > D:/repo/${log} 2>&1; else claude -p --model opus "y" > D:/repo/${log} 2>&1; fi`
+  const mine = async (label: string) => (await lines()).filter(l => l.endsWith(` · ${label}`) || l.includes(` · ${label} · `))
+  await $.tool.call({ tool: 'Bash', command: pick('one.log'), description: 'One', run_in_background: true })
+  written['D:/repo/one.log'] = clock.now()
+  logs['D:/repo/one.log'] = ''
+  await ticks(1)
+  expect(await mine('one')).toEqual([])
+  logs['D:/repo/one.log'] = 'OpenAI Codex v0.174.0\n--------\nmodel: gpt-6-luna\nreasoning effort: low\nsession id: 01a24b4d-dd22-7000-8000-0000000000e1\n--------\nuser\nx\n'
+  await ticks(1)
+  expect(await mine('one')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · low · running/)])
+  await ended('t3')
+  await ticks(2)
+  expect(await mine('one')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · low · done/)])
+  // The Claude CLI writes only its answer, which could be a Codex warning: it decides once the call is over.
+  await $.tool.call({ tool: 'Bash', command: pick('two.log'), description: 'Two', run_in_background: true })
+  written['D:/repo/two.log'] = clock.now()
+  logs['D:/repo/two.log'] = 'ok\n'
+  await ticks(1)
+  expect(await mine('two')).toEqual([])
+  await ended('t4')
+  await ticks(2)
+  expect(await mine('two')).toEqual([expect.stringMatching(/^Claude CLI · opus · done/)])
+
+  // A call's end decides its branches at once: a later call writing the same log does not start the one that never ran.
+  await $.tool.call({ tool: 'Bash', command: 'if [ -f go ]; then codex exec -m gpt-6-luna "c" > D:/repo/late.log 2>&1; fi', description: 'Late', run_in_background: true })
+  await ticks(1)
+  await ended('t5')
+  written['D:/repo/late.log'] = clock.now()
+  logs['D:/repo/late.log'] = logs['D:/repo/one.log'] ?? ''
+  await ticks(2)
+  expect(await mine('Late')).toEqual([])
+
+  // A run outside the branch writing the same log counts as the other family's: here only the Claude CLI ran.
+  await $.tool.call({ tool: 'Bash', command: 'claude -p --model opus "d" > D:/repo/four.log; if [ "$CHECK" = 1 ]; then codex exec -m gpt-6-luna "e" > D:/repo/four.log 2>&1; fi', description: 'Four', run_in_background: true })
+  written['D:/repo/four.log'] = clock.now()
+  logs['D:/repo/four.log'] = 'ok\n'
+  await ticks(1)
+  expect(await mine('four')).toEqual([expect.stringMatching(/^Claude CLI · opus · running/)])
+  await ended('t6')
+  await ticks(2)
+  expect(await mine('four')).toEqual([expect.stringMatching(/^Claude CLI · opus · done/)])
+
+  // A fallback writing the same log as the run before it: that run's header says nothing of the fallback, which waits
+  // for the call's end; then the log holds the fallback's answer, so both ran.
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-luna "r" > D:/repo/six.log 2>&1; if [ "$?" -ne 0 ]; then claude -p --model opus "r" > D:/repo/six.log 2>&1; fi', description: 'Six', run_in_background: true })
+  written['D:/repo/six.log'] = clock.now()
+  logs['D:/repo/six.log'] = logs['D:/repo/one.log'] ?? ''
+  await ticks(1)
+  expect(await mine('six')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · low · running/)])
+  logs['D:/repo/six.log'] = 'ok\n'
+  await ended('t7')
+  await ticks(2)
+  expect(await mine('six')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · low · done/), expect.stringMatching(/^Claude CLI · opus · done/)])
+
+  // A warning before Codex's banner waits for its header, or for the call's end.
+  await $.tool.call({ tool: 'Bash', command: pick('five.log'), description: 'Five', run_in_background: true })
+  written['D:/repo/five.log'] = clock.now()
+  logs['D:/repo/five.log'] = 'WARNING: proxy\nOpenAI Codex v0.174.0\n'
+  await ticks(1)
+  expect(await mine('five')).toEqual([])
+  await ended('t8')
+  await ticks(2)
+  expect(await mine('five')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · .*done/)])
 })

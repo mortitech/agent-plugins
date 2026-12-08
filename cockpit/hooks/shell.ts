@@ -1,5 +1,5 @@
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
-export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string; session?: string; resumable?: false }
+export type Found = { family: 'codex' | 'claude'; model?: string; effort?: string; name?: string; output?: string; session?: string; resumable?: false; conditional?: true }
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
@@ -7,9 +7,12 @@ export type Shell = 'Bash' | 'PowerShell'
 type Dialect = Shell | 'Batch'
 // Null is known unset; a missing entry may come from the environment.
 type Vars = Record<string, string | null>
+// True is exported, false is known absent from the environment (even after a local assignment).
+type Exports = Record<string, boolean>
 // unsure: text whose words the reader cannot split as its shell does (a batch file, or one with a CR, which bash keeps
 // in a word), so it finds no call for help in it.
-type Ctx = { cwd: string | undefined; vars: Vars; args?: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Dialect }
+// allexport: Bash's set -a, which exports every later assignment; null is unknown, after a branch that may have set it.
+type Ctx = { cwd: string | undefined; vars: Vars; exported: Exports; allexport?: boolean | null; args?: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Dialect }
 
 // shortcut: a small reader of shell text, enough for scripts that call scripts that run codex or claude; eval,
 // functions and loops over files are not followed. Upgrade only if a real launcher goes unseen.
@@ -109,14 +112,37 @@ const strip = (s: string) => s.replace(/^[ \t\n]+|[ \t\n]+$/g, '')
 
 // Shell text split into statements at newlines, `;`, `&&`, `||` and a lone `&`, outside quotes.
 export const statements = (text: string) => split(code(text))
-function split(src: string, shell: Dialect = 'Bash'): string[] {
+const PS_BRANCH = /^(?:if|elseif|else|switch)(?=\s|[({]|$)/i
+function split(src: string, shell: Dialect = 'Bash', branches = false): string[] {
   const m = bare(src, shell)
   const out: string[] = []
   let from = 0
+  let variableBrace = false
+  let psBlocks = 0
+  let psBranch = false
   for (let i = 0; i < m.length; i++) {
     const c = m[i]
     const isAmp = c === '&' && m[i - 1] !== '>' && m[i + 1] !== '>' && !(shell === 'Bash' && m[i - 1] === '|')
+    if (branches && shell === 'PowerShell') {
+      if (c === '{' && m[i - 1] === '$') variableBrace = true
+      else if (c === '}' && variableBrace) variableBrace = false
+      else if ((c === '{' && (psBranch || psBlocks > 0 || PS_BRANCH.test(strip(m.slice(from, i))))) || (c === '}' && psBlocks > 0)) {
+        psBlocks += c === '{' ? 1 : -1
+        psBranch = false
+        out.push(src.slice(from, i), c)
+        from = i + 1
+        continue
+      }
+    }
+    if (branches && shell === 'Bash' && c === ';' && /[;&]/.test(m[i + 1] ?? '')) {
+      const end = i + (m.slice(i, i + 3) === ';;&' ? 3 : 2)
+      out.push(src.slice(from, i), src.slice(i, end))
+      i = end - 1
+      from = end
+      continue
+    }
     if (c === '\n' || c === ';' || isAmp || (c === '|' && m[i + 1] === '|')) {
+      if (branches && shell === 'PowerShell' && PS_BRANCH.test(strip(m.slice(from, i)))) psBranch = true
       out.push(src.slice(from, i))
       if (m[i + 1] === c && c !== '\n') i++
       from = i + 1
@@ -124,6 +150,117 @@ function split(src: string, shell: Dialect = 'Bash'): string[] {
   }
   out.push(src.slice(from))
   return out.map(strip).filter(Boolean)
+}
+
+// Keep branch boundaries before splitting pipelines (a case pattern can itself contain |).
+function* branchStatements(src: string, ctx: Ctx, bodies: { group: boolean }[]): Generator<{ raw: string; conditional: boolean }> {
+  const shell = ctx.shell
+  type State = { before?: Pick<Ctx, 'cwd' | 'vars' | 'exported' | 'allexport'>; cwdChanged: boolean; allexportChanged: boolean; changed: Set<string>; exportsChanged: Set<string> }
+  const state = (): State => ({ cwdChanged: false, allexportChanged: false, changed: new Set(), exportsChanged: new Set() })
+  const start = (s: State) => { s.before = { cwd: ctx.cwd, vars: { ...ctx.vars }, exported: { ...ctx.exported }, allexport: ctx.allexport } }
+  const endArm = (s: State) => {
+    if (!s.before) return
+    s.cwdChanged ||= ctx.cwd !== s.before.cwd
+    s.allexportChanged ||= ctx.allexport !== s.before.allexport
+    ctx.allexport = s.before.allexport
+    for (const key of new Set([...Object.keys(ctx.vars), ...Object.keys(s.before.vars)]))
+      if (variable(ctx.vars, key) !== variable(s.before.vars, key)) s.changed.add(key)
+    for (const key of new Set([...Object.keys(ctx.exported), ...Object.keys(s.before.exported)]))
+      if (variable(ctx.exported, key) !== variable(s.before.exported, key)) s.exportsChanged.add(key)
+    ctx.cwd = s.before.cwd
+    ctx.vars = s.before.vars
+    ctx.exported = s.before.exported
+    s.before = undefined
+  }
+  const finish = (s: State) => {
+    endArm(s)
+    if (s.cwdChanged) ctx.cwd = undefined
+    if (s.allexportChanged) ctx.allexport = null
+    for (const key of s.changed) delete ctx.vars[key]
+    for (const key of s.exportsChanged) delete ctx.exported[key]
+  }
+  const blocks: { kind: 'if' | 'case' | 'switch' | 'brace'; branch: boolean; state?: State; pattern?: boolean; header?: boolean }[] = []
+  let nextBrace = ''
+  let pending: State | undefined
+  let nextState: State | undefined
+  for (let raw of split(src, shell, true)) {
+    if (shell === 'PowerShell') {
+      if (pending) {
+        if (/^(?:elseif|else)\b/i.test(raw)) nextState = pending
+        else finish(pending)
+        pending = undefined
+      }
+      if (raw === '{') {
+        const kind = nextBrace === 'switch' ? 'switch' : nextBrace ? 'if' : 'brace'
+        const top = blocks.at(-1)
+        const s = kind !== 'brace' ? nextState ?? state() : top?.kind === 'switch' ? top.state : undefined
+        if (s && kind !== 'switch') start(s)
+        blocks.push({ kind, branch: Boolean(nextBrace), state: s })
+        nextBrace = ''
+        nextState = undefined
+        continue
+      }
+      if (raw === '}') {
+        const top = blocks.pop()
+        if (top?.state) {
+          if (top.kind === 'switch') finish(top.state)
+          else {
+            endArm(top.state)
+            if (top.kind === 'if') pending = top.state
+          }
+        }
+        continue
+      }
+      nextBrace = PS_BRANCH.exec(raw)?.[0].toLowerCase() ?? nextBrace
+    } else if (shell === 'Bash') {
+      while (raw) {
+        const top = blocks.at(-1)
+        const keyword = /^(if|elif|then|else|fi|case|esac)(?=\s|$)/.exec(raw)?.[0]
+        if ((keyword === 'fi' && top?.kind === 'if') || (keyword === 'esac' && top?.kind === 'case')) {
+          if (top.state) finish(top.state)
+          blocks.pop()
+          raw = strip(raw.slice(keyword.length))
+        } else if (top?.kind === 'case' && top.header) {
+          const end = /(?:^|\s)in(?=\s|$)/.exec(bare(raw, shell))
+          // A substitution in the selector runs before any arm is chosen.
+          const selector = strip(raw.slice(0, end?.index ?? raw.length))
+          if (selector) yield { raw: `case ${selector}`, conditional: blocks.some(b => b.branch) }
+          if (!end) { raw = ''; break }
+          top.header = false
+          raw = strip(raw.slice(end.index + end[0].length))
+        } else if (top?.kind === 'case' && /^(?:;;|;&|;;&)$/.test(raw)) {
+          if (top.state) endArm(top.state)
+          top.branch = false
+          top.pattern = true
+          raw = ''
+        } else if (top?.kind === 'case' && top.pattern) {
+          // An optional leading (pattern) may already have been lifted as a group. It is a label, not a command.
+          const label = /^\u0001(\d+)\u0001/.exec(raw)
+          const end = label && bodies[Number(label[1])]?.group ? label[0].length - 1 : (Array.from(bare(raw, shell).matchAll(/\)/g)).find(m => !isEscaped(raw, m.index))?.index ?? -1)
+          if (end === -1) { raw = ''; break }
+          if (top.state) start(top.state)
+          top.branch = true
+          top.pattern = false
+          raw = strip(raw.slice(end + 1))
+        } else if (keyword === 'if') {
+          blocks.push({ kind: 'if', branch: false, state: state() })
+          raw = strip(raw.slice(keyword.length))
+        } else if (top?.kind === 'if' && (keyword === 'then' || keyword === 'else' || keyword === 'elif')) {
+          if (top.state) {
+            endArm(top.state)
+            if (keyword !== 'elif') start(top.state)
+          }
+          top.branch = true
+          raw = strip(raw.slice(keyword.length))
+        } else if (keyword === 'case') {
+          blocks.push({ kind: 'case', branch: false, pattern: true, header: true, state: state() })
+          raw = strip(raw.slice(keyword.length))
+        } else break
+      }
+    }
+    if (raw) yield { raw, conditional: blocks.some(b => b.branch) || (shell === 'PowerShell' && /^elseif\b/i.test(raw)) }
+  }
+  if (pending) finish(pending)
 }
 
 // What runs in a subshell, outside quotes: a ( … ) group where a command starts, and the substitutions $( … ), <( … )
@@ -138,7 +275,8 @@ function lift(src: string, shell: Dialect): { text: string; bodies: { text: stri
   for (let i = 0; i < src.length; i++) {
     const isSub = m[i] === '(' && /[$<>]/.test(m[i - 1] ?? '')
     // Where a command starts: after an operator, a reserved word that takes one, { or !.
-    const isGroup = m[i] === '(' && /(?:^|[;&|\n(]|(?:^|\s)[{!]|\b(?:if|elif|then|else|do|while|until|time))\s*$/.test(m.slice(Math.max(0, i - 80), i))
+    const before = m.slice(Math.max(0, i - 80), i)
+    const isGroup = m[i] === '(' && (/(?:^|[;&|\n(]|(?:^|\s)[{!]|\b(?:if|elif|then|else|do|while|until|time))\s*$/.test(before) || (shell === 'PowerShell' && /\b(?:if|elseif|switch)\s*$/i.test(before)))
     let k = i
     if (isSub || isGroup)
       for (let depth = 0; k < src.length; k++) {
@@ -175,7 +313,7 @@ const stages = (s: string, shell: Dialect) => {
 }
 
 // A statement's words with quotes taken off (an escaped quote inside double quotes kept).
-export function words(s: string, shell: Dialect = 'Bash', vars?: Vars): string[] {
+export function words(s: string, shell: Dialect = 'Bash', vars?: Vars, bash?: Pick<Ctx, 'vars' | 'args'>): string[] {
   const out: string[] = []
   let cur = ''
   let segment = ''
@@ -183,11 +321,17 @@ export function words(s: string, shell: Dialect = 'Bash', vars?: Vars): string[]
   let isWord = false
   // Expand a quoted or unquoted segment without splitting its substituted value.
   const flush = () => {
-    cur += shell === 'PowerShell' && vars && q !== "'" ? psFill(segment, vars) : segment
+    cur += q === "'" ? segment : bash ? expand(segment, bash.vars, bash.args) : shell === 'PowerShell' && vars ? psFill(segment, vars) : segment
     segment = ''
   }
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? ''
+    if (bash && c === '\\' && q !== "'" && s[i + 1] !== undefined && (q === null || /[$"\\\x60]/.test(s[i + 1] ?? ''))) {
+      flush()
+      cur += s[++i]
+      isWord = true
+      continue
+    }
     if (psEscape(s, i, q, shell)) {
       flush()
       const escaped = s[++i] ?? ''
@@ -262,7 +406,17 @@ export function resolve(path: string, cwd: string | undefined): string | undefin
 }
 
 const psVariable = /\$\{(\w+)\}|\$(\w+)(?![\w:])/g
-const variable = (vars: Vars, key: string) => Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : undefined
+const variable = <T>(vars: Record<string, T>, key: string) => Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : undefined
+const exportMarks = (vars: Vars): Exports => Object.fromEntries(Object.entries(vars).map(([key, value]) => [key, value !== null]))
+function childVars(ctx: Ctx): Vars {
+  if (ctx.shell !== 'Bash') return { ...ctx.vars }
+  const vars: Vars = {}
+  for (const [key, exported] of Object.entries(ctx.exported)) {
+    const value = exported ? variable(ctx.vars, key) : null
+    if (value !== undefined) vars[key] = value
+  }
+  return vars
+}
 const psFill = (s: string, vars: Vars) =>
   s.replace(psVariable, (v, braced, name) => variable(vars, (braced ?? name).toLowerCase()) ?? v)
 
@@ -376,7 +530,7 @@ export const stem = (path?: string) => path?.split('/').pop()?.replace(/\.[^.]+$
 const isScript = (w?: string) => w !== undefined && (/\.(?:sh|bash|ps1|cmd|bat)$/i.test(w) || /^\.\/(?:[^/]+\/)*[^./]+$/.test(w))
 // Words before the program a statement starts: runners and their `--`, and the shell's keywords that open a block or
 // a branch.
-const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command', 'env', '--', '{', '!', 'if', 'elif', 'then', 'else', 'do', 'while', 'until'])
+const LEAD = new Set(['&', 'exec', 'source', '.', 'call', 'nohup', 'time', 'command', '--', '{', '!', 'if', 'elif', 'then', 'else', 'do', 'while', 'until'])
 const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?$/i
 const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
 
@@ -432,13 +586,88 @@ const SURE = /^(?:[\w./:=+-]+|'[^'"$%`\\]+'|"[^'"$%`\\]+")$/
 // not sure. That word and the rest may reach the program otherwise than the reader reads them: a redirect, an escape,
 // an expansion or substitution (a shell's or a batch file's %), a glob, a splat, other whitespace, an empty argument
 // that Windows PowerShell drops, or quotes the shells join differently.
-const sure = (s: string, shell: Dialect) => {
+const sure = (s: string, shell: Dialect, wrapper?: { skipped: number; packageWord?: string } | null) => {
   let n = 0
   for (const m of bare(s, shell).matchAll(/[^ \t\n]+/g)) {
-    if (!SURE.test(s.slice(m.index, m.index + m[0].length))) break
+    const raw = s.slice(m.index, m.index + m[0].length)
+    if (!SURE.test(raw) && !(n === wrapper?.skipped && raw === wrapper?.packageWord)) break
     n++
   }
   return n
+}
+
+function setAssignment(a: string, vars: Vars): boolean {
+  const m = /^(\w+)=(.*)$/s.exec(a)
+  if (!m) return false
+  vars[m[1] ?? ''] = m[2] ?? ''
+  return true
+}
+
+// Peel known launch wrappers, keeping the shell's own expansion and redirects in its original folder. Only the
+// program's environment and working folder change. An unknown option ends the reading, not just that option.
+function unwrap(raw: string[], ctx: Ctx): { raw: string[]; cwd: Ctx['cwd']; env: Vars; vars: Vars; skipped: number; packageWord?: string } | null | undefined {
+  let at = 0
+  const env: Vars = {}
+  const inherited = childVars(ctx)
+  let cwd = ctx.cwd
+  let wrapped = false
+  const outer = { ...ctx, vars: { ...ctx.vars } }
+  const arg = (i: number) => argumentsOf(raw.slice(i, i + 1), outer)
+  while (at < raw.length) {
+    const word = arg(at)
+    if (word.length !== 1) return wrapped ? null : undefined
+    const value = word[0]?.value ?? ''
+    if (setAssignment(value, env) || isPrefix(value)) { at++; continue }
+    const name = program(value)
+    if (!/^(?:timeout|env|npx)$/.test(name)) break
+    wrapped = true
+    at++
+    while (at < raw.length) {
+      const options = arg(at)
+      if (options.length !== 1) return null
+      const opt = options[0]?.value ?? ''
+      if (opt === '--') { at++; break }
+      if (!opt.startsWith('-')) break
+      at++
+      if (name === 'timeout') {
+        if (/^(?:--preserve-status|--foreground|-v|--verbose)$/.test(opt)) continue
+        if (/^(?:-s|-k|--signal|--kill-after)$/.test(opt)) {
+          if (arg(at++).length !== 1) return null
+        } else if (!/^(?:--signal=|--kill-after=|-s.+|-k.+)/.test(opt)) return null
+      } else if (name === 'env') {
+        if (opt === '-i' || opt === '--ignore-environment') {
+          for (const key of Object.keys(env)) env[key] = null
+          for (const key of new Set([...Object.keys(ctx.vars), ...Object.keys(ctx.exported)])) inherited[key] = null
+          continue
+        }
+        const m = /^(?:--(unset|chdir)=)(.*)$/.exec(opt)
+        const unset = opt === '-u' || opt === '--unset' || m?.[1] === 'unset'
+        const chdir = opt === '-C' || opt === '--chdir' || m?.[1] === 'chdir'
+        if (!unset && !chdir) return null
+        const written = raw[at - 1] ?? ''
+        const operands = m ? [{ raw: written.slice(written.indexOf('=') + 1), value: m[2] ?? '' }] : arg(at++)
+        const operand = operands[0]
+        if (operands.length !== 1 || !operand) return null
+        if (unset) {
+          if (!/^\w+$/.test(operand.value)) return null
+          env[operand.value] = null
+        } else cwd = knownPath(operand, { ...ctx, cwd })
+      } else if (opt !== '-y' && opt !== '--yes') return null
+    }
+    if (name === 'timeout') {
+      // The duration occupies one word; it is never a program name.
+      const duration = arg(at++)
+      if (duration.length !== 1 || !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[smhd]?$/.test(duration[0]?.value ?? '')) return null
+    } else if (name === 'npx') {
+      const packageArgs = arg(at)
+      if (packageArgs.length !== 1) return null
+      const pkg = packageArgs[0]?.value ?? ''
+      const m = /^(@openai\/codex|@anthropic-ai\/claude-code)(?:@[\w.+-]+)?$/.exec(pkg)
+      if (!m) return null
+      return { raw: [m[1] === '@openai/codex' ? 'codex' : 'claude', ...raw.slice(at + 1)], cwd, env, vars: { ...inherited, ...env }, skipped: at, packageWord: raw[at] === pkg ? pkg : undefined }
+    }
+  }
+  return wrapped ? { raw: raw.slice(at), cwd, env, vars: { ...inherited, ...env }, skipped: at } : undefined
 }
 
 // The run a stage's words start: `codex … exec`, the Codex companion script, or `claude` with -p or --print. Only the
@@ -451,7 +680,7 @@ const sure = (s: string, shell: Dialect) => {
 // is another option's value asks for nothing.
 export function runOf(w: string[], plain = w.length): Omit<Found, 'name' | 'output'> | null {
   let i = 0
-  while (w[i] !== undefined && (isPrefix(w[i] ?? '') || /^(?:npx|bunx)$/.test(program(w[i])))) i++
+  while (w[i] !== undefined && (isPrefix(w[i] ?? '') || program(w[i]) === 'bunx')) i++
   const name = program(w[i])
   const end = w.indexOf('--', i)
   const args = w.slice(i + 1, end === -1 ? undefined : end)
@@ -491,7 +720,7 @@ const VALUED = {
 // options only checks the syntax (checks): it runs nothing. That is read from words as written, and only when each of
 // the shell's options and their values, and the operand that ends them, is plain text, so no expansion, glob, escape
 // or +word (an option too) can change them.
-function shellOf(w: string[]): ({ text: string; checks: boolean } | { at: number; checks: boolean }) & { shell: Shell } | undefined {
+function shellOf(w: string[]): ({ text: string; textAt: number; checks: boolean } | { at: number; checks: boolean }) & { shell: Shell } | undefined {
   let i = 0
   while (w[i] !== undefined && isPrefix(w[i] ?? '')) i++
   if (!SHELL.test(w[i] ?? '')) return undefined
@@ -516,7 +745,7 @@ function shellOf(w: string[]): ({ text: string; checks: boolean } | { at: number
     const group = !isPwsh && !SH_LONG.test(a) && /^-[a-zA-Z]+$/.test(a) ? (a.slice(1).split(/[oO]/)[0] ?? '') : ''
     if (group.includes('n')) noExec = true
     if (group.includes('c')) hasC = true
-    if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '', checks: false, shell }
+    if (isPwsh && /^-(?:c|command)$/i.test(a)) return { text: w[k + 1] ?? '', textAt: k + 1, checks: false, shell }
     // A group's option value, as -cO's: -c's text comes after it.
     const valued = (isPwsh ? VALUED.pwsh : VALUED.sh).test(a)
     const value = valued ? (w[++k] ?? '') : ''
@@ -529,7 +758,7 @@ function shellOf(w: string[]): ({ text: string; checks: boolean } | { at: number
     if (name === 'noexec') noExec = true
     else if (name === 'exec') noExec = false
   }
-  return { ...(hasC ? { text: w[k] ?? '' } : { at: k }), checks: noExec && isPlain, shell }
+  return { ...(hasC ? { text: w[k] ?? '', textAt: k } : { at: k }), checks: noExec && isPlain, shell }
 }
 const PLAIN = /^[\w./:=+-]+$/
 const OPERAND = /^[\w./:=-][\w./:=+ -]*$/
@@ -570,7 +799,7 @@ function forgetVariable(w: string[], vars: Vars) {
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
 export async function findRuns(command: string, cwd: string, read: Read, shell: Shell = 'Bash'): Promise<Found[]> {
-  const found = await walk(command, { cwd, vars: {}, depth: 0, reads: { left: READS }, unsure: command.includes('\r'), shell }, read)
+  const found = await walk(command, { cwd, vars: {}, exported: {}, depth: 0, reads: { left: READS }, unsure: command.includes('\r'), shell }, read)
   return found.map(f => ({ ...f, output: typeof f.output === 'string' ? f.output : undefined }))
 }
 
@@ -578,35 +807,52 @@ export async function findRuns(command: string, cwd: string, read: Read, shell: 
 async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise<Located[]> {
   const found: Located[] = []
   const { text: outer, bodies } = lift(isCode ? text : code(text, ctx.shell), ctx.shell)
-  for (const raw of split(outer, ctx.shell)) {
+  for (const { raw, conditional } of branchStatements(outer, ctx, bodies)) {
+    const branchStart = found.length
     for (const { part, pipe } of stages(raw, ctx.shell)) {
       const lexed = lexStage(part, ctx.shell)
-      const inner = shellOf(argumentsOf(lexed.args, ctx, false).map(a => a.value))
-      const argv = inner && 'text' in inner ? [] : argumentsOf(lexed.args, ctx)
+      const wrapper = unwrap(lexed.args, ctx)
+      const argsRaw = wrapper?.raw ?? lexed.args
+      const stageCtx = wrapper ? { ...ctx, cwd: wrapper.cwd, vars: wrapper.vars, exported: exportMarks(wrapper.vars) } : ctx
+      const literalArgs = argumentsOf(argsRaw, ctx, false)
+      const inner = shellOf(literalArgs.map(a => a.value))
+      const argv = inner && 'text' in inner ? [] : argumentsOf(argsRaw, ctx)
       const streams = redirects(lexed.redirects, ctx, pipe)
       // The groups and substitutions in this stage run first, each in a subshell: a cd or variable in it stays there.
       for (const [, n] of part.matchAll(MARKED)) {
         const body = bodies[Number(n)]
         if (!body) continue
-        const got = await walk(body.text, { ...ctx, vars: { ...ctx.vars } }, read, true)
+        const got = await walk(body.text, { ...ctx, vars: { ...ctx.vars }, exported: { ...ctx.exported } }, read, true)
         found.push(...got.map(f => ({ ...f, output: inherited(f.output, body.group && got.length === 1 ? streams : undefined) })))
       }
-      // A shell's -c text is read before this level's variables touch it. Its words come out of this level's quoting,
-      // which the reader does not decode as every shell does (PowerShell's ''), so no call for help is found in it.
+      if (wrapper === null) continue
+      // A shell's -c text comes out of this level's quoting, which the reader does not decode as every shell does
+      // (PowerShell's ''), so no call for help is found in it.
       // A shell that only checks the syntax runs nothing, unless the reader is unsure of this text or of where its words
       // end (other whitespace than space, tab and newline, which bash keeps in a word).
       if (inner?.checks && !ctx.unsure && !/[^\S \t\n]/.test(part)) continue
       if (inner !== undefined && 'text' in inner) {
-        const was = ctx.unsure
-        const shell = ctx.shell
-        ctx.unsure = true
-        ctx.shell = inner.shell
+        let child = stageCtx
+        let command = inner.text
+        if (ctx.shell === 'Bash' && inner.shell === 'Bash') {
+          const vars = wrapper ? wrapper.vars : childVars(ctx)
+          if (!wrapper) for (const arg of literalArgs) {
+            if (!isPrefix(arg.value)) break
+            for (const a of argumentsOf([arg.raw], ctx)) setAssignment(a.value, vars)
+          }
+          command = words(literalArgs[inner.textAt]?.raw ?? '', 'Bash', undefined, ctx)[0] ?? ''
+          child = { ...stageCtx, vars, exported: exportMarks(vars), allexport: false }
+        }
+        const was = child.unsure
+        const shell = child.shell
+        child.unsure = true
+        child.shell = inner.shell
         try {
-          const got = await walk(inner.text, ctx, read)
+          const got = await walk(command, child, read)
           found.push(...got.map(f => ({ ...f, output: inherited(f.output, got.length === 1 ? streams : undefined) })))
         } finally {
-          ctx.unsure = was
-          ctx.shell = shell
+          child.unsure = was
+          child.shell = shell
         }
         continue
       }
@@ -617,7 +863,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
         continue
       }
       // The words before the first unsure one are the same as written and expanded.
-      const run = runOf(w, ctx.unsure ? 0 : sure(part, ctx.shell))
+      const run = runOf(w, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)))
       if (run) {
         // Codex writes its header to stderr; Claude writes its answer to stdout.
         found.push({ ...run, output: streams[run.family === 'codex' ? 1 : 0] })
@@ -629,29 +875,47 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
         if (names[0]?.startsWith('-')) continue
         if (names.some(name => !/^\w+$/.test(name))) {
           for (const key of Object.keys(ctx.vars)) delete ctx.vars[key]
-        } else for (const name of names) ctx.vars[name] = null
+          ctx.exported = {}
+        } else for (const name of names) {
+          ctx.vars[name] = null
+          ctx.exported[name] = false
+        }
+        continue
+      }
+      if (ctx.shell === 'Bash' && w[0] === 'set') {
+        for (let i = 1; i < w.length; i++) {
+          const flag = w[i] ?? ''
+          if (!/^[-+][a-zA-Z]+$/.test(flag)) break
+          if (flag.includes('a')) ctx.allexport = flag[0] === '-'
+          // An o at the end of a cluster takes the next word as an option's name.
+          if (flag.endsWith('o') && w[++i] === 'allexport') ctx.allexport = flag[0] === '-'
+        }
         continue
       }
       if (ctx.shell === 'Bash' && w[0] === 'export') {
         for (const arg of w.slice(1)) {
-          const m = /^(\w+)=(.*)$/s.exec(arg)
-          if (m) ctx.vars[m[1] ?? ''] = m[2] ?? ''
+          const name = arg.split('=', 1)[0] ?? ''
+          if (!/^\w+$/.test(name)) continue
+          setAssignment(arg, ctx.vars)
+          ctx.exported[name] = true
         }
         continue
       }
-      const env: Record<string, string> = {}
-      while (w[0] !== undefined && /^\w+=/.test(w[0])) {
-        const [k = '', ...v] = (w.shift() ?? '').split('=')
+      const env: Vars = { ...wrapper?.env }
+      while (w[0] !== undefined && setAssignment(w[0], env)) {
+        w.shift()
         argv.shift()
-        env[k] = v.join('=')
       }
       if (w.length === 0) {
-        Object.assign(ctx.vars, env)
+        if (!wrapper) Object.assign(ctx.vars, env)
+        if (!wrapper && ctx.allexport) for (const key of Object.keys(env)) ctx.exported[key] = true
+        // Unknown set -a: a name not already exported may or may not be now.
+        if (!wrapper && ctx.allexport === null) for (const key of Object.keys(env)) if (variable(ctx.exported, key) !== true) delete ctx.exported[key]
         continue
       }
       if (w[0] === 'cd' || w[0] === 'pushd' || w[0] === 'Set-Location' || (ctx.shell === 'PowerShell' && /^(?:cd|pushd|Set-Location|sl|chdir)$/i.test(w[0] ?? ''))) {
         const at = ctx.shell === 'PowerShell' && /^-(?:LiteralPath|Path)$/i.test(w[1] ?? '') ? 2 : 1
-        ctx.cwd = w.length === at + 1 ? knownPath(argv[at], ctx) : undefined
+        stageCtx.cwd = w.length === at + 1 ? knownPath(argv[at], stageCtx) : undefined
         continue
       }
       // The script: the first word after the runners, or a shell's script operand.
@@ -661,7 +925,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       if (sh !== undefined) at = 'at' in sh ? sh.at : w.length
       const script = w[at]
       if (!isScript(script) || ctx.depth >= DEPTH || ctx.reads.left <= 0) continue
-      const path = knownPath(argv[at], ctx)
+      const path = knownPath(argv[at], stageCtx)
       if (path === undefined) continue
       ctx.reads.left -= 1
       const body = await read(path)
@@ -670,7 +934,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       const args = w.slice(at + 1)
       const shell = sh?.shell ?? (/\.(?:cmd|bat)$/i.test(script ?? '') ? 'Batch' : /\.ps1$/i.test(script ?? '') ? 'PowerShell' : 'Bash')
       const unsure = body.includes('\r') || shell === 'Batch'
-      const got = await walk(body, { cwd: ctx.cwd, vars: env, args, depth: ctx.depth + 1, reads: ctx.reads, unsure, shell }, read)
+      const got = await walk(body, { cwd: stageCtx.cwd, vars: env, exported: exportMarks(env), args, depth: ctx.depth + 1, reads: ctx.reads, unsure, shell }, read)
       if (got.length !== 1) {
         found.push(...got.map(f => ({ ...f, output: inherited(f.output) })))
         continue
@@ -682,6 +946,7 @@ async function walk(text: string, ctx: Ctx, read: Read, isCode = false): Promise
       const named = args[0] !== undefined && !/[\\/\u0001]|^-/.test(args[0]) ? args[0] : undefined
       found.push({ ...one, name: one.name ?? stem(typeof output === 'string' ? output : undefined) ?? named, output: inherited(one.output, streams) })
     }
+    if (conditional) for (const run of found.slice(branchStart)) run.conditional = true
   }
   return found
 }
