@@ -2083,7 +2083,7 @@ for (const order of ['same call', 'Antigravity first', 'Codex first'] as const) 
   })
 }
 
-test('cards restored at start keep only fingerprints and never read an Antigravity log as their output', async ($, on) => {
+for (const kept of ['with the Antigravity cards', 'alone'] as const) test(`cards restored at start keep only fingerprints and never read an Antigravity log as their output: ${kept}`, async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const now = clock.now()
   const textReads: string[] = []
@@ -2100,14 +2100,18 @@ test('cards restored at start keep only fingerprints and never read an Antigravi
   })
   // What an earlier version kept: decoded text marks, and a running Codex run appending to a running Antigravity log.
   const running = { type: 'Codex', status: 'running', samples: [], startedAt: now - MIN }
-  let held = [
+  // Collisions recorded while both ran, whose Antigravity run has ended since (its card kept or not); one reader was off.
+  const shared = [
+    { ...running, family: 'codex', id: 'e', label: 'Later', outputPath: 'D:/repo/done.log', logShared: true, activity: 'person@example.com' },
+    { ...running, family: 'codex', id: 'f', label: 'Off', outputPath: 'D:/repo/done.log', logShared: true, outputShared: true, activity: 'person@example.com' },
+  ]
+  let held = (kept === 'alone' ? shared : [
     { ...running, family: 'codex', id: 'c', label: 'Codex', outputPath: 'D:/repo/private.log', outputFrom: 10, outputMark: 'email=person@example.com', outputHeadMark: '', activity: 'email=person@example.com' },
     { ...running, family: 'codex', id: 'd', label: 'Other', outputPath: 'D:/repo/other.log', outputFrom: 0 },
     { ...running, family: 'antigravity', type: 'Antigravity', id: 'g', label: 'Review', logPath: 'D:/repo/private.log' },
-    // A collision recorded while both ran, whose Antigravity run has ended since.
-    { ...running, family: 'codex', id: 'e', label: 'Later', outputPath: 'D:/repo/done.log', logShared: true, activity: 'person@example.com' },
+    ...shared,
     { ...running, family: 'antigravity', type: 'Antigravity', id: 'h', label: 'Done', logPath: 'D:/repo/done.log', logShared: true, status: 'completed', endedAt: now - MIN / 2 },
-  ] as unknown as Agent[]
+  ]) as unknown as Agent[]
   on('state.get', (_, e, next) => (e.plugin === 'cockpit' && e.key === 'runs' ? { value: { value: held, version: 1 } } : next(e)))
   on('state.set', (_, e, next) => {
     if (e.plugin === 'cockpit' && e.key === 'runs') held = e.value as Agent[]
@@ -2115,11 +2119,14 @@ test('cards restored at start keep only fingerprints and never read an Antigravi
   })
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
   await clock.advance(5_000)
-  const [c, d, , e] = held
-  expect([c?.outputShared, e?.outputShared, c?.activity, e?.activity]).toEqual([true, true, undefined, undefined])
-  expect([c?.outputMark, c?.outputHeadMark].every(m => /^sha256:[0-9a-f]{64}$/.test(m ?? ''))).toBe(true)
-  // A card that had no mark gets none.
-  expect([d?.outputMark, d?.outputHeadMark]).toEqual([undefined, undefined])
+  const card = (id: string) => held.find(r => r.id === id)
+  expect(['e', 'f'].map(id => [card(id)?.outputShared, card(id)?.activity])).toEqual([[true, undefined], [true, undefined]])
+  if (kept !== 'alone') {
+    expect([card('c')?.outputShared, card('c')?.activity]).toEqual([true, undefined])
+    expect([card('c')?.outputMark, card('c')?.outputHeadMark].every(m => /^sha256:[0-9a-f]{64}$/.test(m ?? ''))).toBe(true)
+    // A card that had no mark gets none.
+    expect([card('d')?.outputMark, card('d')?.outputHeadMark]).toEqual([undefined, undefined])
+  }
   expect(JSON.stringify(held)).not.toContain('person@example.com')
   expect(textReads).toEqual([])
 })
