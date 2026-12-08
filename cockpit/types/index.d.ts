@@ -43,7 +43,21 @@ export type Agent = {
   // A background Codex run: its task, its output file, what it is doing now, how it ended.
   taskId?: string
   outputPath?: string
+  // A tee also writes to the task's own output; keep its named file for writer comparisons.
+  callOutputPath?: string
+  // A tee's named file has another writer; its separate call output can still be read.
+  outputFileShared?: true
   outputSize?: number
+  // An appended file's size before the call (or when a new launcher is first read).
+  outputFrom?: number
+  // The decoded last (up to 64) bytes preceding that offset, to detect a rewritten log.
+  outputMark?: string
+  // The decoded first (up to 512) bytes, bounded by that offset, including the previous header.
+  outputHeadMark?: string
+  // The run's stream reaches the call's own output.
+  toCall?: true
+  // More than one run writes this stream: do not read its header or activity.
+  outputShared?: true
   // A run in a branch of the command that may not run (an if/else, a case arm): hidden until its output file is
   // written during the call, and dropped if the call ends without that.
   conditional?: true

@@ -1,6 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { expand, findRuns, resolve, statements, words } from './shell'
+import { expand, findRuns as readRuns, resolve, statements, words } from './shell'
+
+// Earlier reader tests compare the original fields exactly; the destination metadata is tested separately below.
+const findRuns = async (...args: Parameters<typeof readRuns>) =>
+  (await readRuns(...args)).map(({ append: _append, toCall: _toCall, ...run }) => run)
 
 // The launcher chain one project uses: a batch script, two wrappers, and the one runner that calls codex.
 const S = '/d/code/shop/.runs'
@@ -302,7 +306,7 @@ test('run cards follow the ordered redirects of the stream the CLI writes', asyn
   expect(await run('claude -p ok > answer.log 2> header.log')).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/answer.log' }])
 })
 
-test('a single run inherits its group redirects in the outer folder', async () => {
+test('runs inherit their group redirects in the outer folder', async () => {
   const run = (command: string) => findRuns(command, 'D:/repo', read)
   const codex = (output?: string) => ({ family: 'codex', model: undefined, effort: undefined, output })
   expect(await run('( cd D:/repo/sub && codex exec ok ) > d.log 2>&1')).toEqual([codex('D:/repo/d.log')])
@@ -310,7 +314,7 @@ test('a single run inherits its group redirects in the outer folder', async () =
   expect(await run('( codex exec ok 2>&1 > answer.log ) > d.log')).toEqual([codex('D:/repo/d.log')])
   expect(await run('( codex exec ok 2> "$UNKNOWN/run.log" ) > d.log 2>&1')).toEqual([codex()])
   expect(await run('echo $(codex exec ok) > outer.log')).toEqual([codex()])
-  expect(await run('( codex exec ok; codex exec again ) > d.log 2>&1')).toEqual([codex(), codex()])
+  expect(await run('( codex exec ok; codex exec again ) > d.log 2>&1')).toEqual([codex('D:/repo/d.log'), codex('D:/repo/d.log')])
 })
 
 test('PowerShell uses literal assignments and case-insensitive variables in log paths', async () => {
@@ -351,13 +355,13 @@ test('PowerShell merges errors into the final success stream', async () => {
   const codex = { family: 'codex', model: undefined, effort: undefined }
   expect(await findRuns(command, 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
   expect(await findRuns(command, 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
-  expect(await findRuns('codex exec ok 2>&1 | tee current.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('codex exec ok 2>&1 | tee current.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/current.log' }])
 })
 
 test('Bash pipe-and merges stderr after the stage redirects', async () => {
   const run = (command: string) => findRuns(command, 'D:/repo', read)
   const codex = { family: 'codex', model: undefined, effort: undefined }
-  expect(await run('codex exec ok 2>> stale.log |& tee current.log')).toEqual([{ ...codex, output: undefined }])
+  expect(await run('codex exec ok 2>> stale.log |& tee current.log')).toEqual([{ ...codex, output: 'D:/repo/current.log' }])
   expect(await run('codex exec ok > both.log 2> stale.log |& tee current.log')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
   expect(await run('codex exec ok 2>> stale.log | tee current.log')).toEqual([{ ...codex, output: 'D:/repo/stale.log' }])
 })
@@ -691,4 +695,146 @@ test('set -a in a branch holds only in that branch, and is unknown after it', as
 test('conditional export marks and subshell exports do not leak', async () => {
   const runs = await findRuns('MODEL=opus; if x; then export MODEL; bash -c \'claude -p --model "$MODEL" review\'; else bash -c \'claude -p --model "$MODEL" review\'; fi; (export MODEL); bash -c \'claude -p --model "$MODEL" review\'; claude -p --model "$MODEL" review', '/repo', read)
   expect(runs.map(r => r.model)).toEqual(['opus', undefined, undefined, 'opus'])
+})
+
+test('append follows the run stream through redirects and child shells', async () => {
+  for (const [command, shell] of [
+    ['codex exec go 2>> run.log', 'Bash'],
+    [': > run.log; codex exec go 2>> run.log', 'Bash'],
+    ['mkdir -p D:/repo && : > run.log && codex exec go 2>> run.log', 'Bash'],
+    ['if test -f READY; then : >run.log && codex exec go 2>>run.log; fi', 'Bash'],
+    ['codex exec go &>> run.log', 'Bash'],
+    ['codex exec go >> run.log 2>&1', 'Bash'],
+    ['claude -p go >> run.log', 'Bash'],
+    ['claude -p go 2>> run.log >&2', 'Bash'],
+    ['{ codex exec go; } 2>> run.log', 'Bash'],
+    ['( codex exec go ) 2>> run.log', 'Bash'],
+    ["bash -c 'codex exec go' 2>> run.log", 'Bash'],
+    ['codex exec go 2>> run.log', 'PowerShell'],
+    ['codex exec go *>> run.log', 'PowerShell'],
+    ['codex exec go 2>&1 >> run.log', 'PowerShell'],
+    ['claude -p go >> run.log', 'PowerShell'],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+})
+
+test('only streams inherited to the call are toCall', async () => {
+  for (const command of ['codex exec go', 'codex exec go 2>&1 >> run.log', 'claude -p go >&2', '( codex exec go )', "bash -c 'codex exec go'"]) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.append, run?.toCall]).toEqual([undefined, undefined, true])
+  }
+  for (const command of ['codex exec go 2>/dev/null', 'codex exec go |& grep x', 'claude -p go | grep x', 'codex exec go 2> "$UNKNOWN/run.log"', 'codex exec go 2> run.log']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.append, run?.toCall]).toEqual([undefined, undefined])
+  }
+})
+
+test('all runs in a group or child shell keep their inherited destination', async () => {
+  for (const command of ['(codex exec a; codex exec b)', '{ codex exec a; codex exec b; }', "bash -c 'codex exec a; codex exec b'", 'bash launch.sh']) {
+    const reader = async () => 'codex exec a; codex exec b'
+    const call = await readRuns(command, 'D:/repo', reader)
+    expect(call.map(r => r.toCall)).toEqual([true, true])
+    const file = await readRuns(command + ' 2>> run.log', 'D:/repo', reader)
+    expect(file.map(r => [r.output, r.append])).toEqual([['D:/repo/run.log', true], ['D:/repo/run.log', true]])
+  }
+})
+
+test('a piped stream follows tee file output and stdout', async () => {
+  for (const [command, shell, output, append, toCall] of [
+    ['codex exec go 2>&1 | tee run.log', 'Bash', 'D:/repo/run.log', undefined, true],
+    ['codex exec go |& tee -a x.log', 'Bash', 'D:/repo/x.log', true, true],
+    ['codex exec go 2>> stale.log |& tee -ip x.log y.log', 'Bash', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | Tee-Object -FilePath x.log', 'PowerShell', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | tee x.log', 'PowerShell', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | tee run.log > /dev/null', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | grep x', 'Bash', undefined, undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log | cat', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log > actual.log', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log >> actual.log', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee > actual.log', 'Bash', 'D:/repo/actual.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee >> actual.log', 'Bash', 'D:/repo/actual.log', true, undefined],
+    ['codex exec go 2>&1 | Tee-Object -FilePath x.log > $null', 'PowerShell', 'D:/repo/x.log', undefined, undefined],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual([output, append, toCall])
+  }
+})
+
+test('substitutions capture stdout but inherit the enclosing stderr', async () => {
+  for (const command of ['answer=$(codex exec first)', 'cat <(codex exec first)', 'cat >(codex exec first)']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.toCall]).toEqual([undefined, true])
+  }
+  expect((await readRuns('answer=$(codex exec first); codex exec second', 'D:/repo', read)).map(r => r.toCall)).toEqual([true, true])
+  const [file] = await readRuns('answer=$(codex exec first) 2>> run.log', 'D:/repo', read)
+  expect([file?.output, file?.append, file?.toCall]).toEqual([undefined, undefined, true])
+  expect((await readRuns('answer=$(claude -p first)', 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('only cat without file operands forwards a pipeline', async () => {
+  for (const suffix of ['cat', 'cat -', 'cat -- -', 'cat -u']) {
+    const [run] = await readRuns('codex exec first 2>&1 | ' + suffix, 'D:/repo', read)
+    expect(run?.toCall).toBe(true)
+  }
+  for (const suffix of ['cat earlier.log', 'cat - earlier.log', 'cat > /dev/null', 'cat | grep x']) {
+    const [run] = await readRuns('codex exec first 2>&1 | ' + suffix, 'D:/repo', read)
+    expect(run?.toCall).toBe(undefined)
+  }
+})
+
+test('a background or piped brace group does not change the parent folder or variables', async () => {
+  const reader = async (path: string) => path === 'D:/repo/launch.sh' ? 'codex exec go' : undefined
+  for (const command of ['{ cd sub; } & wait; bash launch.sh', 'cat input | { cd sub; cat; }; bash launch.sh', '{ cd sub; } | cat; bash launch.sh']) {
+    expect((await readRuns(command, 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  }
+  for (const group of ['{ model=changed; } & wait', 'cat input | { model=changed; cat; }', '{ model=changed; } | cat']) {
+    expect((await readRuns('model=kept; ' + group + '; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+  }
+  expect((await readRuns('{ cd sub; model=changed; }; codex exec -m "$model" 2> run.log', 'D:/repo', read)).map(r => [r.model, r.output])).toEqual([['changed', 'D:/repo/sub/run.log']])
+})
+
+test('tee names its first file and also whether its stdout reaches the call', async () => {
+  for (const [command, shell, append] of [
+    ['codex exec first 2>&1 | tee -a run.log other.log', 'Bash', true],
+    ['codex exec first 2>&1 | tee run.log -a other.log', 'Bash', true],
+    ['codex exec first |& tee -ip run.log', 'Bash', undefined],
+    ['codex exec first 2>&1 | Tee-Object -FilePath run.log -Append', 'PowerShell', true],
+    ['codex exec first 2>&1 | Tee-Object -FilePath run.log', 'PowerShell', undefined],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', append, true])
+  }
+  expect((await readRuns("(codex exec first 2>&1 | tee -a run.log) 1>/dev/null", 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('B: a background and-or list isolates every brace group in that list', async () => {
+  const reader = async (path: string) => path === 'D:/repo/launch.sh' ? 'codex exec go' : undefined
+  expect((await readRuns('{ cd sub; make; } && echo built & wait; bash launch.sh', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  expect((await readRuns('model=kept; { model=changed; } || echo failed & wait; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+  expect((await readRuns('{ model=kept; }; { model=changed; } && echo built & wait; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+})
+
+test('F: Bash expands substitutions before the simple command redirects', async () => {
+  for (const command of ['answer=$(codex exec A) 2>/dev/null', 'x=$(codex exec A) true 2>/dev/null', 'x=$(codex exec A) true |& cat']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.toCall]).toEqual([undefined, true])
+  }
+  expect((await readRuns('{ x=$(codex exec A); } 2>/dev/null', 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('a background and-or list shares its own folder and variables, not the parent shell', async () => {
+  const reader = async (path: string) => path === 'D:/repo/sub/launch.sh' ? 'codex exec go' : undefined
+  expect((await readRuns('{ echo Building; cd sub && make; } && bash launch.sh & wait', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  const runs = await readRuns('model=outer; { cd sub; model=inner; } && codex exec -m "$model" first 2> run.log & wait; codex exec -m "$model" second 2> run.log', 'D:/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['inner', 'D:/repo/sub/run.log'], ['outer', 'D:/repo/run.log']])
+})
+
+
+test('an OR fallback can select the launcher, folder and exported variables used later', async () => {
+  const reader = async (path: string) => path === 'D:/repo/review.sh' ? 'codex exec review' : undefined
+  expect((await readRuns('launcher=local.sh; test -f "$launcher" || launcher=review.sh; bash "$launcher"', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  const command = `export MODEL=kept; true || { cd backup; export MODEL=backup; codex exec -m "$MODEL" fallback 2>fallback.log; }; bash -c 'codex exec -m "$MODEL" later 2>later.log'`
+  expect((await readRuns(command, 'D:/repo', read)).map(r => [r.model, r.output])).toEqual([['backup', 'D:/repo/backup/fallback.log'], ['backup', 'D:/repo/backup/later.log']])
 })

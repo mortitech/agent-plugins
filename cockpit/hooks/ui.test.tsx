@@ -1120,7 +1120,7 @@ test("a run whose session is known takes its details from its own records in its
     return { value: names.map(name => ({ name, kind: under.includes(name) ? ('file' as const) : ('dir' as const), size: files[`${dir}/${name}`]?.length ?? 0, mtimeMs: NOW, isLink: false })) }
   })
   on('fs.exists', (_, e) => ({ value: files[e.path.replace(/\\/g, '/')] !== undefined }))
-  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: files[e.path.replace(/\\/g, '/')]?.length ?? 0, mtimeMs: NOW, isLink: false, version: 1 } }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: files[e.path.replace(/\\/g, '/')]?.length ?? 0, mtimeMs: clock.now(), isLink: false, version: 1 } }))
   // A read of the file `held` names waits until the test lets it go; it says when it waits.
   let held: string | undefined
   let release = () => {}
@@ -1426,4 +1426,349 @@ test('a run in a branch that may not run shows once its log is written during th
   await ended('t8')
   await ticks(2)
   expect(await mine('five')).toEqual([expect.stringMatching(/^Codex · gpt-6-luna · .*done/)])
+
+  // An appended shared log describes this call's branch only after its previous contents.
+  const appended = 'D:/repo/append.log'
+  written[appended] = clock.now() - MIN
+  logs[appended] = logs['D:/repo/one.log'] ?? ''
+  await $.tool.call({ tool: 'Bash', command: pick('append.log').replaceAll(' > ', ' >> '), description: 'Append', run_in_background: true })
+  written[appended] = clock.now()
+  logs[appended] += 'review complete\n'
+  await ticks(1)
+  expect(await mine('append')).toEqual([])
+  await ended('t9')
+  await ticks(2)
+  expect(await mine('append')).toEqual([expect.stringMatching(/^Claude CLI \u00b7 opus \u00b7 done/)])
 })
+
+for (const scenario of ['append', 'append without header', 'append missing file', 'append settle', 'append recheck', 'late append', 'shared file', 'shared append', 'shared call output', 'single call output', 'tee call output', 'shared tee', 'shared alias', 'substitution foreground', 'shared substitution foreground', 'cat call output', 'truncated append', 'chain truncate', 'if chain truncate', 'if chain settle', 'retry identical tail', 'retry identical settle', 'retry true append', 'shrunken append', 'shrunken settle', 'overlap empty', 'overlap retained', 'discarded background', 'discarded foreground', 'unknown foreground'] as const) {
+  test(`header belongs to its run: ${scenario}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.model', () => ({ value: 'claude-opus-5-5' }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+    on('agent.list', () => ({ value: [] }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: 'D:/repo' }))
+    on('env.get', () => ({ value: undefined }))
+    on('prompt.submit', (_, e) => ({ text: e.text }))
+    const old = '01a24b4d-dd22-7000-8000-000000000001'
+    const current = '01a24b4d-dd22-7000-8000-000000000002'
+    const header = (id: string) => `model: ${id === old ? 'gpt-6-luna' : 'gpt-6-astra'}\nreasoning effort: high\nsession id: ${id}\n--------\n`
+    // Same prompt and model, so only the UUID changes before the identical prompt tail.
+    const retryLog = (id: string) => header(id).replace('gpt-6-luna', 'gpt-6-astra') + 'user\n' + 'Review the supplied work thoroughly. '.repeat(20) + '\n'
+    const path = scenario === 'chain truncate' ? 'D:/repo/logs/run.log' : 'D:/repo/run.log'
+    const background = 'D:/repo/task.output'
+    const launcher = 'D:/repo/launch.sh'
+    const logs: Record<string, string> = {}
+    const foreground = scenario.endsWith('foreground')
+    if ((scenario.startsWith('append') && scenario !== 'append missing file') || scenario === 'late append' || scenario === 'shared append') logs[path] = header(old) + 'exec\nprevious step\n'
+    if (['shrunken append', 'shrunken settle'].includes(scenario)) logs[path] = header(old) + 'old output'.repeat(1000)
+    if (['truncated append', 'chain truncate', 'if chain truncate', 'if chain settle'].includes(scenario)) logs[path] = 'x'.repeat(100)
+    if (scenario.startsWith('retry')) logs[path] = retryLog(old)
+    const priorSize = logs[path]?.length ?? 0
+    const headerOffsets: number[] = []
+    if (scenario === 'tee call output') logs['D:/repo/stale.log'] = header(old) + 'exec\nprevious step\n'
+    if (scenario === 'append recheck') logs[launcher] = 'codex exec go 2>> run.log'
+    on('fs.stat', (_, e) => {
+      const text = logs[e.path.replace(/\\/g, '/')]
+      if (text === undefined) throw new Error('not found')
+      return { value: { kind: 'file', size: text.length, mtimeMs: clock.now(), isLink: false, version: 1 } }
+    })
+    on('fs.read', (_, e) => {
+      const text = logs[e.path.replace(/\\/g, '/')] ?? ''
+      const offset = e.offset ?? 0
+      if (e.path.replace(/\\/g, '/') === path && e.length === 4096) headerOffsets.push(offset)
+      return { value: text.slice(offset, offset + (e.length ?? text.length)) }
+    })
+    let calls = 0
+    on('tool.run', () => ({ result: foreground
+      ? { stdout: scenario === 'substitution foreground' ? header(current) : header(old), stderr: '', interrupted: false }
+      : { stdout: '', stderr: '', interrupted: false, backgroundTaskId: ++calls === 1 ? 'task' : 'task2', backgroundOutputPath: background } }))
+    const commands = {
+      append: 'codex exec go 2>> run.log',
+      'append without header': 'codex exec go 2>> run.log',
+      'append missing file': 'codex exec go 2>> run.log',
+      'append settle': 'codex exec go 2>> run.log',
+      'append recheck': 'bash launch.sh',
+      'late append': 'bash launch.sh',
+      'shared file': 'codex exec a 2> run.log; codex exec b 2> run.log',
+      'shared append': 'codex exec a 2>> run.log; codex exec b 2>> run.log',
+      'shared call output': 'codex exec a; codex exec b',
+      'single call output': 'codex exec go',
+      'tee call output': 'codex exec go 2>> stale.log |& tee current.log',
+      'shared tee': 'codex exec first 2>&1 | tee -a run.log; codex exec second 2>> run.log',
+      'shared alias': 'codex exec first 2> run.log; cd sub; codex exec second 2>> ../run.log',
+      'substitution foreground': 'answer=$(codex exec first)',
+      'shared substitution foreground': 'answer=$(codex exec first); codex exec second',
+      'cat call output': 'codex exec first 2>&1 | cat',
+      'truncated append': ': > run.log; codex exec review 2>> run.log',
+      'chain truncate': 'mkdir -p logs && : >logs/run.log && codex exec review 2>>logs/run.log',
+      'if chain truncate': 'if test -f READY; then : >run.log && codex exec review 2>>run.log; fi',
+      'if chain settle': 'if test -f READY; then : >run.log && codex exec review 2>>run.log; fi',
+      'retry identical tail': ': >run.log; codex exec - <brief.txt 2>>run.log',
+      'retry identical settle': ': >run.log; codex exec - <brief.txt 2>>run.log',
+      'retry true append': 'codex exec - <brief.txt 2>>run.log',
+      'shrunken append': 'codex exec review 2>> run.log',
+      'shrunken settle': 'codex exec review 2>> run.log',
+      'overlap empty': 'codex exec first 2>> run.log',
+      'overlap retained': 'codex exec first 2>> run.log',
+      'discarded background': 'codex exec go 2>/dev/null; cat earlier.log',
+      'discarded foreground': 'codex exec go 2>/dev/null; cat earlier.log',
+      'unknown foreground': 'codex exec go 2> "$UNKNOWN/run.log"; cat earlier.log',
+    }
+    await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: 'Bash', command: commands[scenario], description: 'Run', run_in_background: !foreground })
+    if (scenario.startsWith('overlap')) {
+      const retained = scenario === 'overlap retained'
+      if (retained) {
+        logs[path] = header(old)
+        await clock.advance(5_000)
+      }
+      await $.tool.call({ tool: 'Bash', command: 'cd sub; codex exec second 2>> ../run.log', description: 'Second', run_in_background: true })
+      logs[path] = (logs[path] ?? '') + header(current) + 'exec\nsecond step\n'
+      // Also expose the lexical alias to the mock filesystem, as a real filesystem would.
+      logs['D:/repo/sub/../run.log'] = logs[path]
+      await clock.advance(5_000)
+      const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      const lines = (await pane.findAll({ type: 'Text' })).map(t => t.text ?? '').filter(t => t.startsWith('Codex \u00b7 '))
+      expect(lines.length).toBe(2)
+      expect(lines.filter(t => t.includes('model unknown')).length).toBe(retained ? 1 : 2)
+      expect(lines.some(t => t.includes('second step'))).toBe(false)
+      if (retained) expect(lines.some(t => t.includes('gpt-6-luna'))).toBe(true)
+      await pane.unmount()
+      for (const id of ['task', 'task2'])
+        await $.prompt.submit({ text: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+      for (let i = 0; i < 3; i++) await clock.advance(5_000)
+      const done = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      for (const b of (await done.findAll({ type: 'Button' })).filter(b => String(b.props.label).startsWith('Open Codex '))) await done.press({ key: String(b.key) })
+      const resumes = (await done.findAll({ type: 'Text' })).map(t => t.text ?? '').filter(t => t.includes('codex exec resume'))
+      expect(resumes.length).toBe(retained ? 1 : 0)
+      if (retained) expect(resumes[0]).toContain(old)
+      await done.unmount()
+      return
+    }
+    if (scenario === 'append' || scenario === 'append settle' || scenario === 'append recheck' || scenario === 'late append' || scenario === 'shared append')
+      logs[path] += header(current)
+    if (scenario === 'append missing file') logs[path] = header(current)
+    if (scenario === 'append without header') logs[path] += 'starting up\n'
+    if (scenario === 'append recheck') logs[launcher] = 'codex exec -m gpt-6-luna go 2>> run.log'
+    if (scenario === 'late append') logs[launcher] = 'codex exec go 2>> run.log'
+    if (['shrunken append', 'shrunken settle'].includes(scenario)) logs[path] = header(current)
+    if (['truncated append', 'chain truncate', 'if chain truncate', 'if chain settle'].includes(scenario)) logs[path] = header(current) + 'working '.repeat(30)
+    if (scenario === 'retry identical tail' || scenario === 'retry identical settle' || scenario === 'retry true append') {
+      const oldLog = logs[path] ?? ''
+      const newLog = retryLog(current) + 'working '.repeat(30)
+      expect(newLog.slice(priorSize - 64, priorSize)).toBe(oldLog.slice(-64))
+      expect(newLog.slice(0, 512)).not.toBe(oldLog.slice(0, 512))
+      logs[path] = scenario === 'retry true append' ? oldLog + newLog : newLog
+    }
+    if (['shared file', 'shared tee', 'shared alias'].includes(scenario)) logs[path] = header(current) + 'exec\nprevious step\n'
+    logs[background] = header(current) + (['single call output', 'tee call output', 'cat call output'].includes(scenario) ? '' : 'exec\nprevious step\n')
+    const expected = ['append', 'append missing file', 'append settle', 'append recheck', 'single call output', 'tee call output', 'cat call output', 'substitution foreground', 'truncated append', 'chain truncate', 'if chain truncate', 'if chain settle', 'retry identical tail', 'retry identical settle', 'retry true append', 'shrunken append', 'shrunken settle'].includes(scenario) ? current : undefined
+    const check = async (finished: boolean) => {
+      const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      const buttons = (await pane.findAll({ type: 'Button' })).filter(b => /^(Open|Close) Codex /.test(String(b.props.label)))
+      expect(buttons.length).toBe(scenario.startsWith('shared') ? 2 : 1)
+      for (const b of buttons) if (String(b.props.label).startsWith('Open')) await pane.press({ key: String(b.key) })
+      const lines = (await pane.findAll({ type: 'Text' })).map(t => t.text ?? '')
+      const cards = lines.filter(t => t.startsWith('Codex \u00b7 '))
+      expect(cards.length).toBe(buttons.length)
+      expect(cards.every(t => t.includes(expected ? 'gpt-6-astra' : 'model unknown'))).toBe(true)
+      expect(lines.some(t => t.includes('previous step'))).toBe(false)
+      if (finished) {
+        const resumes = lines.filter(t => t.includes('codex exec resume'))
+        expect(resumes.length).toBe(expected ? 1 : 0)
+        if (expected) expect(resumes[0]).toContain(expected)
+      }
+      await pane.unmount()
+    }
+    if (!scenario.endsWith('settle')) {
+      await clock.advance(5_000)
+      await check(foreground)
+    }
+    if (!foreground) {
+      await $.prompt.submit({ text: '<task-notification>\n<task-id>task</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+      for (let i = 0; i < 3; i++) await clock.advance(5_000)
+      await check(true)
+    }
+    // A real append must keep the pre-call offset; all the clear-then-append forms read from zero.
+    if (scenario === 'append' || scenario === 'retry true append') expect(headerOffsets).toEqual([priorSize])
+    if (['truncated append', 'chain truncate', 'if chain truncate', 'if chain settle', 'retry identical tail', 'retry identical settle'].includes(scenario)) {
+      expect(headerOffsets.length).toBeGreaterThan(0)
+      expect(headerOffsets.every(offset => offset === 0)).toBe(true)
+    }
+  })
+}
+
+for (const scenario of ['ambiguous foreground', 'ambiguous background', 'named background pair', 'authoritative foreground', 'distinct task outputs', 'mixed append branch', 'mixed rewrite branch', 'mixed identical tail', 'stale live file', 'stale settled file'] as const) {
+  test(`output attribution: ${scenario}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.model', () => ({ value: 'claude-opus-5-5' }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+    on('agent.list', () => ({ value: [] }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: 'D:/repo' }))
+    on('env.get', () => ({ value: undefined }))
+    on('prompt.submit', (_, e) => ({ text: e.text }))
+    const old = '01a24b4d-dd22-7000-8000-000000000001'
+    const current = '01a24b4d-dd22-7000-8000-000000000002'
+    const header = (id: string) => `model: ${id === old ? 'gpt-6-luna' : 'gpt-6-astra'}
+reasoning effort: high
+session id: ${id}
+--------
+`
+    const retryLog = (id: string) => header(id).replace('gpt-6-luna', 'gpt-6-astra') + 'user\n' + 'Review the supplied work thoroughly. '.repeat(20) + '\n'
+    const path = 'D:/repo/run.log'
+    const logs: Record<string, string> = {}
+    let written = NOW
+    if (scenario === 'authoritative foreground') logs[path] = header(old)
+    if (scenario.startsWith('mixed')) {
+      logs[path] = scenario === 'mixed identical tail' ? retryLog(old) : header(old) + 'old contents'.repeat(10)
+      written = NOW - MIN
+    }
+    if (scenario.startsWith('stale')) {
+      logs[path] = header(old)
+      written = NOW - MIN
+    }
+    on('fs.stat', (_, e) => {
+      const file = e.path.replace(/\\/g, '/')
+      const text = logs[file]
+      if (text === undefined) throw new Error('not found')
+      return { value: { kind: 'file', size: text.length, mtimeMs: file === path ? written : clock.now(), isLink: false, version: 1 } }
+    })
+    on('fs.read', (_, e) => {
+      const text = logs[e.path.replace(/\\/g, '/')] ?? ''
+      return { value: text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? text.length)) }
+    })
+    let calls = 0
+    let release = () => {}
+    const gate = new Promise<void>(r => { release = r })
+    let entered = () => {}
+    const started = new Promise<void>(r => { entered = r })
+    on('tool.run', async () => {
+      if (scenario === 'distinct task outputs' || scenario.endsWith('background') || scenario === 'named background pair' || scenario.startsWith('mixed')) {
+        const id = `task${++calls}`
+        return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: id, backgroundOutputPath: `D:/repo/${id}.output` } }
+      }
+      if (scenario === 'authoritative foreground' || scenario === 'stale live file') {
+        entered()
+        await gate
+      }
+      return { result: { stdout: scenario === 'ambiguous foreground' ? header(old) : scenario === 'authoritative foreground' ? header(current) : '', stderr: '', interrupted: false } }
+    })
+    const tick = async (n = 1) => { for (let i = 0; i < n; i++) await clock.advance(5_000) }
+    const cards = async (finished = false) => {
+      const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      if (finished) for (const b of (await pane.findAll({ type: 'Button' })).filter(b => String(b.props.label).startsWith('Open Codex '))) await pane.press({ key: String(b.key) })
+      const text = (await pane.findAll({ type: 'Text' })).map(t => t.text ?? '')
+      await pane.unmount()
+      return { lines: text.filter(t => /^(Codex|Claude CLI) \u00b7 /.test(t)), resumes: text.filter(t => t.includes('codex exec resume')) }
+    }
+    await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+    if (scenario === 'ambiguous foreground') {
+      logs['D:/repo/a.log'] = header(current)
+      await $.tool.call({ tool: 'Bash', command: 'codex exec A |& tee a.log | cat; codex exec B 2>&1', description: 'Pair' })
+      await tick(3)
+      const done = await cards(true)
+      expect(done.lines.length).toBe(2)
+      expect(done.resumes.length).toBe(1)
+      expect(done.resumes[0]).toContain(current)
+    } else if (scenario === 'ambiguous background' || scenario === 'named background pair') {
+      const bothNamed = scenario === 'named background pair'
+      const command = bothNamed ? 'codex exec A |& tee a.log; codex exec B |& tee b.log' : 'codex exec A |& tee a.log | cat; codex exec B 2>&1'
+      await $.tool.call({ tool: 'Bash', command, description: 'Pair', run_in_background: true })
+      logs['D:/repo/a.log'] = header(old)
+      if (bothNamed) logs['D:/repo/b.log'] = header(current)
+      logs['D:/repo/task1.output'] = header(old) + header(current)
+      await tick()
+      const live = await cards()
+      expect(live.lines.length).toBe(2)
+      expect(live.lines.filter(t => t.includes('gpt-6-luna')).length).toBe(1)
+      expect(live.lines.filter(t => t.includes(bothNamed ? 'gpt-6-astra' : 'model unknown')).length).toBe(1)
+      await $.prompt.submit({ text: '<task-notification>\n<task-id>task1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+      await tick(3)
+      const done = await cards(true)
+      expect(done.resumes.length).toBe(bothNamed ? 2 : 1)
+      expect(done.resumes.some(t => t.includes(old))).toBe(true)
+      expect(done.resumes.some(t => t.includes(current))).toBe(bothNamed)
+    } else if (scenario === 'distinct task outputs') {
+      await $.tool.call({ tool: 'Bash', command: 'codex exec A |& tee -a run.log', description: 'First', run_in_background: true })
+      await $.tool.call({ tool: 'Bash', command: 'codex exec B |& tee -a run.log', description: 'Second', run_in_background: true })
+      await $.tool.call({ tool: 'Bash', command: 'codex exec C 2>>run.log', description: 'Third', run_in_background: true })
+      logs['D:/repo/task1.output'] = header(old)
+      logs['D:/repo/task2.output'] = header(current)
+      logs[path] = header(old) + header(current)
+      await tick()
+      const live = await cards()
+      expect(live.lines.length).toBe(3)
+      expect(live.lines.some(t => t.includes('gpt-6-luna') && t.includes('First'))).toBe(true)
+      expect(live.lines.some(t => t.includes('gpt-6-astra') && t.includes('Second'))).toBe(true)
+      expect(live.lines.some(t => t.includes('model unknown') && t.includes('Third'))).toBe(true)
+      for (const id of ['task1', 'task2', 'task3']) await $.prompt.submit({ text: `<task-notification>
+<task-id>${id}</task-id>
+<status>completed</status>
+<summary>(exit code 0)</summary>
+</task-notification>`, wait: false, origin: { kind: 'task-notification' } })
+      await tick(3)
+      const done = await cards(true)
+      expect(done.resumes.length).toBe(2)
+      expect(done.resumes.some(t => t.includes(old))).toBe(true)
+      expect(done.resumes.some(t => t.includes(current))).toBe(true)
+    } else if (scenario.startsWith('mixed')) {
+      const samePrompt = scenario === 'mixed identical tail'
+      const command = samePrompt ? 'if test -f READY; then codex exec - <brief.txt &>run.log; else claude -p review >>run.log; fi' : 'if test -f READY; then codex exec a &>run.log; else claude -p b >>run.log; fi'
+      await $.tool.call({ tool: 'Bash', command, description: 'Pick', run_in_background: true })
+      const rewritten = scenario !== 'mixed append branch'
+      const oldLog = logs[path] ?? ''
+      logs[path] = rewritten ? (samePrompt ? retryLog(current) : header(current)) + 'working '.repeat(100) : logs[path] + 'review complete\n'
+      if (samePrompt) {
+        expect(logs[path].slice(oldLog.length - 64, oldLog.length)).toBe(oldLog.slice(-64))
+        expect(logs[path].slice(0, 512)).not.toBe(oldLog.slice(0, 512))
+      }
+      written = clock.now()
+      await tick()
+      const live = await cards()
+      expect(live.lines.length).toBe(rewritten ? 1 : 0)
+      if (rewritten) expect(live.lines[0]).toContain('gpt-6-astra')
+      await $.prompt.submit({ text: '<task-notification>\n<task-id>task1</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+      await tick(3)
+      const done = await cards(true)
+      expect(done.lines.length).toBe(1)
+      expect(done.lines[0]).toContain(rewritten ? 'gpt-6-astra' : 'Claude CLI')
+      expect(done.resumes.length).toBe(rewritten ? 1 : 0)
+      if (rewritten) expect(done.resumes[0]).toContain(current)
+    } else if (scenario === 'stale settled file') {
+      await $.tool.call({ tool: 'Bash', command: 'codex exec review 2>run.log', description: 'Run' })
+      await tick(3)
+      const done = await cards(true)
+      expect(done.lines.length).toBe(1)
+      expect(done.lines[0]).toContain('model unknown')
+      expect(done.resumes.length).toBe(0)
+    } else {
+      const call = $.tool.call({ tool: 'Bash', command: 'sleep 10; codex exec review |& tee run.log', description: 'Run' })
+      await started
+      try {
+        await tick()
+        const live = await cards()
+        expect(live.lines.length).toBe(1)
+        expect(live.lines[0]).toContain(scenario === 'stale live file' ? 'model unknown' : 'gpt-6-luna')
+        if (scenario === 'stale live file') {
+          logs[path] = header(current)
+          written = clock.now()
+          await tick()
+          expect((await cards()).lines[0]).toContain('gpt-6-astra')
+        }
+      } finally {
+        release()
+        await call
+      }
+      await tick(3)
+      const done = await cards(true)
+      expect(done.resumes.length).toBe(1)
+      expect(done.resumes[0]).toContain(current)
+      expect(done.lines[0]).toContain('gpt-6-astra')
+    }
+  })
+}

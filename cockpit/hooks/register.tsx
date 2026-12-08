@@ -3,7 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, sessionBody } from './rows'
-import { findRuns, stem, UUID } from './shell'
+import { findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
 import {
   agentParts,
@@ -137,8 +137,11 @@ async function recheck($: EngineInterface, w: Watch) {
       return w.texts.get(path)
     }, w.tool)
     if (JSON.stringify(found) === JSON.stringify(w.found)) return
-    w.found = found
     const ofThis = ofCall(w.id)
+    const previous = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+    // A newly discovered append may already have written its header; starting now leaves it unknown, not the old run's.
+    const nextCards = await cards($, found, w, previous)
+    w.found = found
     // Its task and end are read as the cards go in: the call may have returned, or its notice come, during the read.
     await update($, runs, list => {
       if (w.isDenied) return list
@@ -146,8 +149,8 @@ async function recheck($: EngineInterface, w: Watch) {
       const end = w.ended
         ? { status: w.ended.status, endedAt: w.ended.at, exitCode: w.ended.exitCode }
         : was && { status: was.status, endedAt: was.endedAt, exitCode: was.exitCode, ...(was.guessed ? { guessed: true as const } : {}) }
-      const next = cards(found, w).map(r => ({ ...r, taskId: w.taskId, outputPath: r.outputPath ?? w.outputPath, ...end }))
-      return [...list.filter(r => !ofThis(r)), ...next]
+      const next = nextCards.map(r => ({ ...taskOutput(r, w.outputPath), taskId: w.taskId, ...end }))
+      return addCards(list.filter(r => !ofThis(r)), next)
     })
   } finally {
     w.isReading = false
@@ -157,11 +160,60 @@ const reread = ($: EngineInterface, w: Watch) => (w.reading = w.reading.then(() 
 
 // One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
 type Call = { id: string; agentId?: string; description?: string; startedAt: number }
-const cards = (found: Found[], call: Call): Agent[] =>
-  found.map((f, i) => {
+const sameOutput = (a?: string, b?: string) => a !== undefined && b !== undefined && outputKey(a) === outputKey(b)
+const taskOutput = (r: Agent, path?: string): Agent =>
+  !r.toCall || path === undefined || (r.family === 'codex' && r.shared) ? r : r.outputPath === undefined ? { ...r, outputPath: path } : { ...r, callOutputPath: path }
+const readPath = (r: Agent) => r.callOutputPath ?? (r.outputFileShared ? undefined : r.outputPath)
+const readFrom = (r: Agent) => r.callOutputPath === undefined ? r.outputFrom ?? 0 : 0
+// Read the same byte window each time; the filesystem returns decoded text, whose string length need not be byte length.
+const readMark = ($: EngineInterface, path: string, from: number, window: 'head' | 'tail') => {
+  const length = Math.min(window === 'head' ? 512 : 64, from)
+  return $.fs.read(path, { offset: window === 'head' ? 0 : from - length, length }).catch(() => undefined)
+}
+async function appendStart($: EngineInterface, path: string, size: number, from: number, marks: Pick<Agent, 'outputMark' | 'outputHeadMark'>): Promise<number> {
+  if (size < from) return 0
+  if (from > 0) {
+    const [tail, head] = await Promise.all([
+      marks.outputMark === undefined ? undefined : readMark($, path, from, 'tail'),
+      marks.outputHeadMark === undefined ? undefined : readMark($, path, from, 'head'),
+    ])
+    if ((tail !== undefined && tail !== marks.outputMark) || (head !== undefined && head !== marks.outputHeadMark)) return 0
+  }
+  return from
+}
+
+// A new append and any still-running writer of its file cannot safely read that file again.
+function addCards(list: Agent[], next: Agent[]): Agent[] {
+  const shared = new Set<string>()
+  for (const r of next) {
+    if (r.outputFrom === undefined || r.endedAt !== undefined) continue
+    for (const other of list) {
+      if (other.endedAt === undefined && sameOutput(r.outputPath, other.outputPath)) {
+        shared.add(r.id)
+        shared.add(other.id)
+      }
+    }
+  }
+  // A tee can still read its separate call output; suppress its shared named file while that output is not available.
+  return [...list, ...next].map(r => shared.has(r.id)
+    ? r.toCall ? { ...r, outputFileShared: true as const } : { ...r, outputShared: true as const }
+    : r)
+}
+const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
+  Promise.all(found.map(async (f, i) => {
     const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
+    const id = found.length === 1 ? call.id : `${call.id}:${i + 1}`
+    const was = previous.find(r => r.id === id && sameOutput(r.outputPath, f.output))
+    const outputFrom = f.append && f.output !== undefined
+      ? was?.outputFrom ?? (await $.fs.stat(f.output).then(s => s.size, () => 0))
+      : undefined
+    const [outputMark, outputHeadMark] = outputFrom !== undefined && outputFrom > 0 && f.output !== undefined
+      ? was?.outputFrom !== undefined
+        ? [was.outputMark, was.outputHeadMark]
+        : await Promise.all([readMark($, f.output, outputFrom, 'tail'), readMark($, f.output, outputFrom, 'head')])
+      : []
     return {
-      id: found.length === 1 ? call.id : `${call.id}:${i + 1}`,
+      id,
       parentId: call.agentId,
       family: f.family,
       type,
@@ -169,6 +221,12 @@ const cards = (found: Found[], call: Call): Agent[] =>
       effort: f.effort,
       label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
+      ...(outputFrom !== undefined ? { outputFrom } : {}),
+      ...(outputMark !== undefined ? { outputMark } : {}),
+      ...(outputHeadMark !== undefined ? { outputHeadMark } : {}),
+      ...(f.toCall ? { toCall: true as const } : {}),
+      ...(was?.outputFileShared && f.toCall ? { outputFileShared: true as const } : {}),
+      ...(was?.outputShared || (was?.outputFileShared && !f.toCall) || (f.family === 'codex' && found.some(g => g !== f && g.family === 'codex' && sameOutput(f.output, g.output))) ? { outputShared: true as const } : {}),
       status: 'running',
       startedAt: call.startedAt,
       samples: [],
@@ -177,7 +235,7 @@ const cards = (found: Found[], call: Call): Agent[] =>
       ...(f.conditional && f.output !== undefined ? { conditional: true as const } : {}),
       ...(found.filter(g => g.family === f.family).length > 1 ? { shared: true as const } : {}),
     }
-  })
+  }))
 
 // A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
 // watched, as it may write them itself.
@@ -199,7 +257,10 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
       }
   if (found.length === 0 && texts.size === 0) return undefined
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
-  if (found.length > 0) await update($, runs, list => [...list, ...cards(found, call)])
+  if (found.length > 0) {
+    const next = await cards($, found, call)
+    await update($, runs, list => addCards(list, next))
+  }
   if (texts.size === 0) return { call }
   const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
@@ -222,26 +283,30 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
   if (out?.backgroundTaskId) {
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
     if (watch) Object.assign(watch, { taskId, outputPath: backgroundOutputPath })
-    // A run's own output file, where the command names one, says more than the task's.
-    return update($, runs, list => list.map(r => (ofThis(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
+    // Only a sole Codex card may take the task output; multiple runs keep their own named files.
+    return update($, runs, list => list.map(r => (ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r)))
   }
   if (watch) {
     unwatch(watch)
     await reread($, watch)
   }
-  // A foreground Codex run that wrote its header to the call's own output, as the call's only Codex run: what it names.
+  // Only a call with one Codex run may attribute its shown header; it supersedes any earlier file header.
   const shown = [out?.stderr, out?.stdout].filter((s): s is string => typeof s === 'string').join('\n')
   const head = shown.includes('session id:') ? codexHeader(shown) : {}
   await update($, runs, list => {
     const mine = list.filter(r => ofThis(r) && r.family === 'codex')
-    const only = mine.length === 1 && mine[0]?.outputPath === undefined && mine[0]?.session === undefined && head.session !== undefined ? mine[0] : undefined
-    return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => (r === only ? withHeader(r, head) : r)))
+    const only = mine.length === 1 && mine[0]?.toCall && head.session !== undefined ? mine[0] : undefined
+    return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => {
+      if (r !== only) return r
+      // A session file linked by an earlier header belongs to that session, not the one the call names.
+      return withHeader(r.session === head.session ? r : { ...r, sessionPath: undefined, sessionSize: undefined }, head)
+    }))
   })
   await confirm($)
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
 
 // A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
 // without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
@@ -250,33 +315,55 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, 
 async function confirm($: EngineInterface) {
   const list = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const decided = new Map<string, { same: string; ran: boolean }>()
-  const times = new Map<string, Promise<number | undefined>>()
+  const times = new Map<string, Promise<{ mtimeMs: number; size: number } | undefined>>()
   const heads = new Map<string, Promise<string | undefined>>()
+  const checked = new Map<string, { same: string; from: number; offset: number }>()
+  const startOf = async (r: Agent, path: string, size: number) => {
+    const previous = checked.get(r.id)
+    if (previous !== undefined) return previous.offset
+    const from = r.outputFrom ?? 0
+    const offset = await appendStart($, path, size, from, r)
+    checked.set(r.id, { same: sameRun(r), from, offset })
+    return offset
+  }
   for (const r of list.filter(r => r.conditional)) {
     const path = r.outputPath ?? ''
-    if (!times.has(path)) times.set(path, $.fs.stat(path).then(s => s.mtimeMs, () => undefined))
-    const at = await times.get(path)
+    const file = outputKey(path)
+    if (!times.has(file)) times.set(file, $.fs.stat(path).catch(() => undefined))
+    const stat = await times.get(file)
+    const at = stat?.mtimeMs
     const written = at !== undefined && at >= r.startedAt - SKEW && (r.endedAt === undefined || at <= r.endedAt + SKEW)
     const call = ofCall(r.id.replace(/:\d+$/, ''))
-    if (!written || !list.some(o => o.family !== r.family && o.outputPath === path && call(o))) {
+    const writers = list.filter(o => sameOutput(o.outputPath, path) && call(o))
+    if (!written || stat === undefined || !writers.some(o => o.family !== r.family)) {
       if (written || r.endedAt !== undefined) decided.set(r.id, { same: sameRun(r), ran: written })
       continue
     }
-    if (!heads.has(path)) heads.set(path, $.fs.read(path, { length: HEAD }).catch(() => undefined))
-    const head = await heads.get(path)
+    // A truncate arm cannot claim an old header if an append arm's original marks are still present. Both arms
+    // classify the bytes written during this call; distinct observed append offsets must agree to classify a truncate arm.
+    const sources = r.outputFrom !== undefined ? [r] : writers.filter(o => o.outputFrom === 0 || o.outputMark !== undefined || o.outputHeadMark !== undefined)
+    const offsets = new Set(await Promise.all(sources.map(o => startOf(o, path, stat.size))))
+    if (offsets.size > 1) continue
+    const offset = offsets.values().next().value ?? 0
+    const key = JSON.stringify([file, offset])
+    if (!heads.has(key)) heads.set(key, $.fs.read(path, { offset, length: HEAD }).catch(() => undefined))
+    const head = await heads.get(key)
     const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined)
     // The other family's text from a run outside the branches says nothing of this one, which may still run after it
     // (a fallback): it waits for the call's end, when the log holds the last writer's text.
-    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && o.outputPath === path && call(o))
+    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && sameOutput(o.outputPath, path) && call(o))
     if (family !== undefined && (family === r.family || !isOutside)) decided.set(r.id, { same: sameRun(r), ran: family === r.family })
   }
-  if (decided.size === 0) return
+  if (decided.size === 0 && ![...checked.values()].some(c => c.offset !== c.from)) return
   // A card replaced meanwhile (another run, file, model or effort under the same id) waits for the next pass.
   await update($, runs, now =>
     now.flatMap(r => {
+      const same = sameRun(r)
+      const c = checked.get(r.id)
+      const card = c?.same === same && c.offset !== c.from ? { ...r, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined } : r
       const d = decided.get(r.id)
-      if (!r.conditional || d === undefined || d.same !== sameRun(r)) return [r]
-      const { conditional: _, ...sure } = r
+      if (!r.conditional || d === undefined || d.same !== same) return [card]
+      const { conditional: _, ...sure } = card
       return d.ran ? [sure] : []
     }),
   )
@@ -287,12 +374,13 @@ async function confirm($: EngineInterface) {
 // for a run that shares its call with another of its family). A Claude CLI run without a known session writes its
 // answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
+  const output = readPath(r)
   if (r.endedAt !== undefined) {
     const v = version(r)
-    const readable = r.session !== undefined || (r.family === 'codex' && r.outputPath !== undefined)
+    const readable = r.session !== undefined || (r.family === 'codex' && !r.outputShared && output !== undefined)
     return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, r, r.endedAt)
   }
-  const card = r.family === 'codex' && r.outputPath !== undefined ? await watchOutput($, r, r.outputPath) : r
+  const card = r.family === 'codex' && !r.outputShared && output !== undefined ? await watchOutput($, r, output) : r
   if (card.session === undefined || card.resumable === false || card.shared) return card
   // A retry whose header names another session leaves the file of the session before. A session file that cannot be
   // found or read yet leaves what the output said; the next tick tries again.
@@ -303,14 +391,19 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   return watchSession($, linked, path).catch(() => linked)
 }
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
-  const { size } = await $.fs.stat(outputPath)
-  if (size === r.outputSize) return r
+  const { size, mtimeMs } = await $.fs.stat(outputPath)
+  if (mtimeMs < r.startedAt - SKEW) return r
+  const from = readFrom(r)
+  const start = await appendStart($, outputPath, size, from, r)
+  if (start === from && (size === r.outputSize || size <= start)) return r
+  if (start !== from) r = { ...r, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
+  if (size === 0) return { ...r, outputSize: size }
   // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over
   // with another session. The header of the session the card has is not applied again once that session's file is
   // linked, so a model the file named since stays; the file logs a resume on another model as a turn of its own.
-  const head = codexHeader(await $.fs.read(outputPath, { length: HEAD }))
+  const head = codexHeader(await $.fs.read(outputPath, { offset: start, length: HEAD }))
   const card = head.session !== undefined && head.session === r.session && r.sessionPath !== undefined ? r : withHeader(r, head)
-  const offset = Math.max(0, size - TAIL)
+  const offset = Math.max(start, size - TAIL)
   const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
   return { ...card, activity, outputSize: size }
 }
@@ -357,7 +450,18 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
   settling.add(v)
   let done = r
   try {
-    if (r.session === undefined && r.family === 'codex' && r.outputPath !== undefined) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
+    const output = readPath(r)
+    if (r.session === undefined && r.family === 'codex' && !r.outputShared && output !== undefined) {
+      const { size, mtimeMs } = await $.fs.stat(output)
+      if (mtimeMs < r.startedAt - SKEW) {
+        settled.add(v)
+        return done
+      }
+      const from = readFrom(r)
+      const start = await appendStart($, output, size, from, r)
+      if (start !== from) done = { ...done, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
+      done = withHeader(done, codexHeader(await $.fs.read(output, { offset: start, length: HEAD })))
+    }
     if (done.session === undefined || done.resumable === false || done.shared) {
       settled.add(v)
       return done
@@ -493,7 +597,7 @@ async function refresh($: EngineInterface, readPct?: number) {
         if (w?.from !== sameRun(r)) return r
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
         const { asked: _, sessionPath: _linked, ...was } = r
-        const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
+        const heard = { ...was, model, effort, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
         // its finished read, bounded by that end.
