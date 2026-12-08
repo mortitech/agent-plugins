@@ -777,24 +777,22 @@ export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'ou
     if (/^(?:-h|--help|help)$/.test(asked[1] ?? '')) return null
     return { family: 'codex', model: option(args, '-m', '--model'), effort: option(args, '--effort') }
   }
+  // A shell call has no terminal, so `agy` without a subcommand runs one prompt, from -p or from standard input.
   if (name === 'agy') {
-    let print = false
     let model: string | undefined, effort: string | undefined, session: string | undefined, log: string | undefined
     for (let k = 0; k < args.length; k++) {
       const arg = args[k] ?? ''
       const [flag = '', ...inline] = arg.split('=')
       if (/^(?:-h|--help|-v|-V|--version)$/.test(flag)) return null
-      if (!flag.startsWith('-')) return null // subcommands, not print mode
+      if (!flag.startsWith('-')) return null // a subcommand (models, conversations, help), no run
       if (!VALUED_BY.antigravity.test(flag)) continue
       const value = inline.length ? inline.join('=') : args[++k]
-      if (/^(?:-p|--print|--prompt)$/.test(flag)) print = true
-      else if (/^(?:-i|--prompt-interactive)$/.test(flag)) return null
+      if (/^(?:-i|--prompt-interactive)$/.test(flag)) return null
       else if (flag === '--model') model = plain(value)
       else if (flag === '--effort') effort = plain(value)
       else if (/^(?:--conversation|--resume|-r)$/.test(flag)) session = value && UUID.test(value) ? value : undefined
       else if (flag === '--log-file') log = value
     }
-    if (!print) return null
     const suffix = /-(low|medium|high|xhigh|max)$/.exec(model ?? '')
     return { family: 'antigravity', model: suffix ? model?.slice(0, -suffix[0].length) : model, effort: effort ?? suffix?.[1], ...(session ? { session } : {}), ...(log ? { log } : {}) }
   }
