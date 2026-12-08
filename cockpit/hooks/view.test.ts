@@ -211,16 +211,16 @@ test('the map nests agents under their parents, puts orphans under the session, 
 test("a finished agent's cache stays warm for its tier from its last request, or from its end (~) where that is unknown", async () => {
   const done = agent('a', { status: 'completed', endedAt: NOW - 2 * MIN })
   // A Claude agent's own request names its tier; without one it takes the session's; a Codex run is given an hour.
-  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '1h' }, NOW)).toEqual({ text: `warm until ${clockTime(NOW + 56 * MIN)}`, state: 'warm' })
-  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '5m' }, NOW)).toEqual({ text: `cooling until ${clockTime(NOW + MIN)}`, state: 'cooling' })
-  expect(warmth(done, NOW, '5m')).toEqual({ text: `warm until ~${clockTime(NOW + 3 * MIN)}`, state: 'warm' })
+  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '1h' }, NOW)).toMatchObject({ text: `warm until ${clockTime(NOW + 56 * MIN)}`, textWithoutContext: `warm until ${clockTime(NOW + 56 * MIN)}`, state: 'warm' })
+  expect(warmth({ ...done, lastAt: NOW - 4 * MIN, ttl: '5m' }, NOW)).toMatchObject({ text: `cooling until ${clockTime(NOW + MIN)}`, textWithoutContext: `cooling until ${clockTime(NOW + MIN)}`, state: 'cooling' })
+  expect(warmth(done, NOW, '5m')).toMatchObject({ text: `warm until ~${clockTime(NOW + 3 * MIN)}`, textWithoutContext: `warm until ~${clockTime(NOW + 3 * MIN)}`, state: 'warm' })
   expect(warmth({ ...done, family: 'codex', type: 'Codex' }, NOW, '5m')?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)}`)
   // Cooling in its last 10 minutes of an hour's cache, its last minute of a 5-minute one.
-  expect(warmth({ ...done, lastAt: NOW - 50 * MIN, ttl: '1h' }, NOW)).toEqual({ text: `cooling until ${clockTime(NOW + 10 * MIN)}`, state: 'cooling' })
+  expect(warmth({ ...done, lastAt: NOW - 50 * MIN, ttl: '1h' }, NOW)).toMatchObject({ text: `cooling until ${clockTime(NOW + 10 * MIN)}`, textWithoutContext: `cooling until ${clockTime(NOW + 10 * MIN)}`, state: 'cooling' })
   expect(warmth({ ...done, lastAt: NOW - 49 * MIN, ttl: '1h' }, NOW)?.state).toBe('warm')
   expect(warmth({ ...done, lastAt: NOW - 3 * MIN, ttl: '5m' }, NOW)?.state).toBe('warm')
   // Cold once the tier has passed; the context size beside it either way; nothing while it runs.
-  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toEqual({ text: 'cold · ≤183k ctx', state: 'cold' })
+  expect(warmth({ ...done, lastAt: NOW - 10 * MIN, ttl: '5m', contextTokens: 182_400 }, NOW)).toMatchObject({ text: 'cold · ≤183k ctx', textWithoutContext: 'cold', state: 'cold' })
   expect(warmth({ ...done, contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · ≤35k ctx`)
   expect(warmth({ ...done, family: 'codex', type: 'Codex', contextTokens: 34_378 }, NOW)?.text).toBe(`warm until ~${clockTime(NOW + 58 * MIN)} · 34k ctx`)
   // A last request whose tier the engine did not report is an estimate too.
@@ -228,7 +228,7 @@ test("a finished agent's cache stays warm for its tier from its last request, or
   expect(warmth(agent('b'), NOW)).toBe(undefined)
   // A launch that kept no session cannot be resumed: no time and no way back.
   const ephemeral = { ...done, family: 'codex' as const, type: 'Codex', resumable: false as const, session: 's1' }
-  expect(warmth(ephemeral, NOW)).toEqual({ text: 'not resumable', state: 'gone' })
+  expect(warmth(ephemeral, NOW)).toMatchObject({ text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' })
   expect(resumeHint(ephemeral)).toBe(undefined)
   // The line: the family in its colour, the subagent's kind dim, the cache green while warm, amber while it cools and
   // plain once cold.
@@ -311,6 +311,7 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
     ],
     {},
     0,
+    NOW,
   )
   const drawn = shown.map(r => rowSvg(r, NOW, 560))
   const of = (id: string) => {
@@ -331,9 +332,10 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
   // Finished: closed to one line, a check or a cross for its mark, its link still.
   expect([draw.ok.height, draw.ok.source.includes('class="ok"'), draw.ok.source.includes('class="ring"'), draw.ok.source.includes('class="flow"')]).toEqual([34, true, false, false])
   expect(draw.bad.source).toContain('class="no failed"')
-  // Its one line gives how long it took to how long its cache stays warm; open, it has both, its exit code, how to
-  // resume it, and the model its launch asked for in the warning colour.
-  expect(draw.bad.source).toContain(`failed 1m ago · <tspan class="success">warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
+  // Its closed line keeps the warm time when the full left line needs the room; open, it has both, its exit code,
+  // how to resume it, and the model its launch asked for in the warning colour.
+  expect(draw.bad.source).toContain(`<tspan class="success">warm until ~${clockTime(NOW + 59 * MIN)}</tspan></text>`)
+  expect(draw.bad.source).toContain('text-anchor="end"><tspan class="success">warm until')
   const badRow = shown.find(r => r.agent.id === 'bad')!
   const S = '01a24b4d-dd22-7000-8000-000000000001'
   const open = rowSvg({ ...badRow, isOpen: true, agent: { ...badRow.agent, session: S, model: 'gpt-6-astra', asked: 'gpt-6.2-sol' } }, NOW, 560).source
@@ -343,11 +345,10 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
   expect(open).toContain('>searching hooks</text>')
   expect(open).toContain('>exit 1</text>')
   expect(open).toContain(`>codex exec resume ${S} -m gpt-6-astra</text>`)
-  // At 340 px, four deep too, the state leaves the left its room: neither the warm time nor how long it took.
+  // At 340 px, four deep too, its label clips to preserve the warm time.
   for (const depth of [0, 4]) {
     const narrow = rowSvg({ ...badRow, depth }, NOW, 340).source
-    expect(narrow).toContain('text-anchor="end">failed 1m ago</text>')
-    expect(narrow).not.toContain('class="success"')
+    expect(narrow).toContain('text-anchor="end"><tspan class="success">warm until')
   }
   expect(draw.r.alt).toBe('Codex · gpt-6.2-sol · high · running · 3m · searching hooks · running npm test')
 
@@ -356,6 +357,31 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
   expect(root.source).toContain('Opus 5.5 · xhigh')
   expect(root.source).not.toContain('Timeline')
   expect([root.height, rootSvg('Opus 5.5', 560, false).height]).toEqual([64, 54])
+})
+
+test('a narrow warm closed card drops context, then the end time, before clipping its label', async () => {
+  const done = agent('warm', {
+    family: 'codex', type: 'Codex', model: 'gpt-6.2-sol',
+    status: 'completed', startedAt: NOW - 10 * MIN, endedAt: NOW,
+    lastAt: NOW, ttl: '1h', contextTokens: 32_000, label: 'keep this task label',
+  })
+  const shown = mapRows([done], {}, 0, NOW).shown[0]!
+  const source = (width: number) => rowSvg(shown, NOW, width).source
+  const right = (width: number) => source(width).match(/<text class="s"[^>]*text-anchor="end">([\s\S]*?)<\/text>/)?.[1] ?? ''
+  const narrow = source(640)
+  expect(narrow).toContain('keep this task label')
+  expect(right(640)).toContain('done &#60;1m ago')
+  expect(right(640)).toContain(`<tspan class="success">warm until ${clockTime(NOW + 60 * MIN)}</tspan>`)
+  expect(right(640)).not.toContain('32k ctx')
+  const narrower = source(500)
+  expect(narrower).toContain('keep this task label')
+  expect(right(500)).toContain(`<tspan class="success">warm until ${clockTime(NOW + 60 * MIN)}</tspan>`)
+  expect(right(500)).not.toContain('done')
+  expect(right(500)).not.toContain('32k ctx')
+  const wide = source(900)
+  expect(right(900)).toContain('done &#60;1m ago')
+  expect(right(900)).toContain('32k ctx')
+  expect(right(900)).toContain('warm until')
 })
 
 test('the map opens what runs and closes what finished, folds the older finished agents until shown, and sums them up', async () => {
@@ -367,14 +393,24 @@ test('the map opens what runs and closes what finished, folds the older finished
   ]
   const ids = (m: ReturnType<typeof mapRows>) => m.shown.map(r => `${'  '.repeat(r.depth)}${r.agent.id}${r.isOpen ? ' open' : ''}`)
   // A finished agent stays open while one below it runs; of the five finished leaves the three that ended last stay.
-  const docked = mapRows(agents, {}, 0)
+  const mapNow = NOW + 2 * 60 * MIN
+  const docked = mapRows(agents, {}, 0, mapNow)
   expect([docked.folded, docked.foldable]).toEqual([2, 2])
   expect(ids(docked)).toEqual(['p open', '  c open', 'd1', 'd2', 'd3', 'run open'])
-  expect(mapRows(agents, {}, 2).shown.length).toBe(8)
+  expect(mapRows(agents, {}, 2, mapNow).shown.length).toBe(8)
   // The person's choice wins: closing p hides the agent it started; opening d1 shows its details.
-  expect(ids(mapRows(agents, { p: false, d1: true }, 0))).toEqual(['p', 'd1 open', 'd2', 'd3', 'run open'])
+  expect(ids(mapRows(agents, { p: false, d1: true }, 0, mapNow))).toEqual(['p', 'd1 open', 'd2', 'd3', 'run open'])
+  // A closed finished agent whose agents all finished folds as one row; opened, it stays.
+  const quiet = [
+    agent('q', { status: 'completed', startedAt: NOW - 90 * MIN, endedAt: NOW - 80 * MIN }),
+    agent('qk', { parentId: 'q', status: 'completed', startedAt: NOW - 89 * MIN, endedAt: NOW - 81 * MIN }),
+    ...agents.slice(2),
+  ]
+  const closedQuiet = mapRows(quiet, {}, 0, mapNow)
+  expect([ids(closedQuiet), closedQuiet.folded]).toEqual([['d1', 'd2', 'd3', 'run open'], 3])
+  expect(ids(mapRows(quiet, { q: true }, 0, mapNow))[0]).toBe('q open')
   // A branch ends at its last shown agent, not at one folded away.
-  expect(mapRows(agents.slice(0, 7), {}, 0).shown.at(-1)?.prefix).toBe('└─ ')
+  expect(mapRows(agents.slice(0, 7), {}, 0, mapNow).shown.at(-1)?.prefix).toBe('└─ ')
 
   expect(mapSummary(agents)).toEqual({ text: '2 running · 6 finished' })
   expect(mapSummary(agents.filter(a => a.id === 'p' || a.id === 'd1'))).toEqual({ text: 'All 2 finished ✓', tone: 'success' })
@@ -396,12 +432,20 @@ test('the map opens what runs and closes what finished, folds the older finished
 test('finished agents are revealed in pages of twenty', async () => {
   const agents = Array.from({ length: 30 }, (_, i) => agent(`f${i}`, {
     status: 'completed', startedAt: NOW - 60 * MIN, endedAt: NOW - i * MIN,
+    ...(i === 5 ? { lastAt: NOW - 55 * MIN, ttl: '1h' as const } : i >= 3 && i < 25 ? { lastAt: NOW - (i + 5) * MIN, ttl: '1h' as const } : {}),
+    ...(i >= 25 ? { lastAt: NOW - 2 * 60 * MIN, ttl: '1h' as const } : {}),
   }))
   const counts = (shownBeyond: number) => {
-    const { shown, folded } = mapRows(agents, {}, shownBeyond)
-    return [shown.length, folded]
+    const { shown, folded } = mapRows(agents, {}, shownBeyond, NOW)
+    return [shown.map(r => r.agent.id), folded] as const
   }
-  expect([counts(0), counts(20), counts(27)]).toEqual([[3, 27], [23, 7], [30, 0]])
+  const [shownDefault, foldedDefault] = counts(0)
+  expect(warmth(agents[5]!, NOW)?.state).toBe('cooling')
+  expect([shownDefault.length, foldedDefault]).toEqual([20, 10])
+  expect(shownDefault.slice(0, 4)).toEqual(['f0', 'f1', 'f2', 'f3'])
+  expect(shownDefault).toContain('f5')
+  expect(counts(5)[0]).toHaveLength(25)
+  expect(counts(10)[0]).toHaveLength(30)
 })
 
 test('finished agents stay for the session, up to the ones that ended last; running ones always stay', async () => {
@@ -424,10 +468,10 @@ test('finished agents stay for the session, up to the ones that ended last; runn
   const labels = [...rootSvg('Opus 5.5', 1200, true, tl).source.matchAll(/y="38" text-anchor="middle">([^<]+)</g)].map(m => m[1])
   expect([labels.length >= 7, new Set(labels).size === labels.length, labels.every(l => l === 'now' || /^\d{1,2} [A-Z][a-z]{2}$/.test(l ?? ''))]).toEqual([true, true, true])
   // Beside its bar, a guessed end's duration reads ~ as on its card.
-  const took = (a: typeof week) => rowSvg(mapRows([a], {}, 0).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
+  const took = (a: typeof week) => rowSvg(mapRows([a], {}, 0, NOW).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
   expect([took(week), took({ ...week, guessed: true })]).toEqual(['24h 00m', '~24h 00m'])
   // A finished bar keeps its family's colour, faded; a failed one turns red.
-  const fill = (a: typeof week) => rowSvg(mapRows([a], {}, 0).shown[0]!, NOW, 1200, tl).source.match(/<rect x="[^"]*" y="[^"]*" width="[^"]*" height="12" rx="3" fill="([^"]+)"(?: opacity="([^"]+)")?/)?.slice(1)
+  const fill = (a: typeof week) => rowSvg(mapRows([a], {}, 0, NOW).shown[0]!, NOW, 1200, tl).source.match(/<rect x="[^"]*" y="[^"]*" width="[^"]*" height="12" rx="3" fill="([^"]+)"(?: opacity="([^"]+)")?/)?.slice(1)
   expect([fill(week), fill({ ...week, family: 'codex', type: 'Codex' }), fill({ ...week, status: 'failed' }), fill({ ...week, status: 'running', endedAt: undefined })]).toEqual([
     ['#D85A30', '.4'],
     ['#378ADD', '.4'],

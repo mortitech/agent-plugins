@@ -349,20 +349,21 @@ export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude
 // request's cache holds, exactly; otherwise an estimate (~) from what is known, its last request or its end, on the
 // session's tier `ttl` for a Claude agent and an hour for a Codex run. With its last context size: a Claude agent's
 // figure counts all its output on top of its last input, so it is at most that (≤).
-export type Warmth = { text: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
+export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
 export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): Warmth | undefined {
   if (!isEnded(a)) return undefined
-  if (a.resumable === false) return { text: 'not resumable', state: 'gone' }
+  if (a.resumable === false) return { text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' }
   const from = a.lastAt ?? a.endedAt
   if (from === undefined) return undefined
   const isExact = a.lastAt !== undefined && a.ttl !== undefined
   const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
   const until = from + LIFETIME[tier]
   const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? `≤${tokens(a.contextTokens, Math.ceil)}` : tokens(a.contextTokens)} ctx` : ''
-  if (until <= now) return { text: `cold${ctx}`, state: 'cold' }
+  if (until <= now) return { text: `cold${ctx}`, textWithoutContext: 'cold', state: 'cold' }
   // Its last minutes, while a resume still finds the cache: 10 of an hour's cache, 1 of a 5-minute one.
   const isCooling = until - now <= COOLING[tier]
-  return { text: `${isCooling ? 'cooling' : 'warm'} until ${isExact ? '' : '~'}${clockTime(until)}${ctx}`, state: isCooling ? 'cooling' : 'warm' }
+  const textWithoutContext = `${isCooling ? 'cooling' : 'warm'} until ${isExact ? '' : '~'}${clockTime(until)}`
+  return { text: `${textWithoutContext}${ctx}`, textWithoutContext, state: isCooling ? 'cooling' : 'warm' }
 }
 const COOLING = { '1h': 10 * MINUTE, '5m': MINUTE }
 // A finished agent's cache as a part of its line: warm green, cooling amber, cold plain, not resumable dim.
@@ -467,9 +468,10 @@ export const TIMELINE_FROM = 960
 
 export type Shown = Row & { isOpen: boolean; showsKids: boolean }
 // What the map draws. An agent is open, with its details and the agents it started, while the person opened it or,
-// until they choose, while it or one below it runs. Agents under a closed one are left out, and finished agents with
-// none below them past the FOLD_AFTER that ended last fold into a count unless shownBeyond includes them.
-export function mapRows(agents: Agent[], opened: Record<string, boolean>, shownBeyond: number) {
+// until they choose, while it or one below it runs. Agents under a closed one are left out, and finished agents shown
+// closed (with what they started, all finished) past the FOLD_AFTER that ended last fold into a count unless
+// shownBeyond includes them.
+export function mapRows(agents: Agent[], opened: Record<string, boolean>, shownBeyond: number, now: number, ttl: CacheFigures['ttl'] = '1h') {
   const all = treeRows(agents)
   const kids = new Map<string | undefined, Row[]>()
   for (const r of all) kids.set(r.parentId, [...(kids.get(r.parentId) ?? []), r])
@@ -482,10 +484,13 @@ export function mapRows(agents: Agent[], opened: Record<string, boolean>, shownB
     if (parent === undefined || (reached.has(parent.id) && isOpen(parent))) reached.add(r.agent.id)
   }
   const foldable = all
-    .filter(r => reached.has(r.agent.id) && isEnded(r.agent) && !kids.has(r.agent.id))
+    .filter(r => reached.has(r.agent.id) && isEnded(r.agent) && (!kids.has(r.agent.id) || (!isOpen(r.agent) && !isBusy(r.agent.id))))
     .sort((a, b) => (b.agent.endedAt ?? 0) - (a.agent.endedAt ?? 0))
     .slice(FOLD_AFTER)
-  const hide = new Set(foldable.slice(Math.max(0, shownBeyond)).map(r => r.agent.id))
+  const warm = foldable.filter(r => ['warm', 'cooling'].includes(warmth(r.agent, now, ttl)?.state ?? '')).slice(0, FINISHED_PAGE - FOLD_AFTER)
+  const warmIds = new Set(warm.map(r => r.agent.id))
+  const pageable = foldable.filter(r => !warmIds.has(r.agent.id))
+  const hide = new Set(pageable.slice(Math.max(0, shownBeyond)).map(r => r.agent.id))
   // Drawn again from what stays, so each branch ends where its last shown agent is.
   const rows = treeRows(agents.filter(a => reached.has(a.id) && !hide.has(a.id)))
   const parents = new Set(rows.map(r => r.parentId))
@@ -604,7 +609,15 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
   const leaves = (parts: Part[]) => w - 38 - parts.map(p => p.text).join(' · ').length * GLYPH.s >= LEFT_MIN
   const short: Part = { text: agentState(a, now, false) }
   const full: Part = { text: agentState(a, now) }
-  const right: Part[] = !isOpen && cache && leaves([short, cache]) ? [short, cache] : [leaves([full]) ? full : short]
+  const left = [...title, { text: agentDetail(a) }].filter(p => p.text !== '')
+  const fitsLeft = (parts: Part[]) => w - 38 - parts.map(p => p.text).join(' · ').length * GLYPH.s >= left.map(p => p.text).join(' · ').length * GLYPH.s
+  const right: Part[] = !isOpen && warm
+    ? [
+        [short, cache!],
+        [short, { ...cache!, text: warm.textWithoutContext }],
+        [{ ...cache!, text: warm.textWithoutContext }],
+      ].find(fitsLeft) ?? [{ ...cache!, text: warm.textWithoutContext }]
+    : !isOpen && cache && leaves([short, cache]) ? [short, cache] : [leaves([full]) ? full : short]
   const room = w - 38 - right.map(p => p.text).join(' · ').length * GLYPH.s
   const hint = resumeHint(a)
   const details: Part[][] = isOpen
@@ -644,7 +657,7 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
   const text = isOpen
     ? `<text class="t${ended ? ' s' : ''}" x="${x + 26}" y="22">${spans(title, room, GLYPH.t)}</text>` +
       details.map((line, i) => `<text class="s" x="${x + 26}" y="${41 + i * 18}">${spans(line, w - 38, GLYPH.s)}</text>`).join('')
-    : `<text class="s" x="${x + 26}" y="18">${spans([...title, { text: agentDetail(a) }].filter(p => p.text !== ''), room, GLYPH.s)}</text>`
+    : `<text class="s" x="${x + 26}" y="18">${spans(left, room, GLYPH.s)}</text>`
   let bar = ''
   if (tl) {
     // Drawn at the minute, an agent may have started or ended since: it is held at now.

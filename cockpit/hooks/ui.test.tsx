@@ -439,10 +439,11 @@ test('a subagent the map let go keeps its time while the engine still lists it, 
   for (let i = 0; i < 3; i++) await clock.advance(5_000)
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /finished/ }))?.text).toBe('All 500 finished ✓')
-  // The three that ended last, by their last requests, tick after tick; the one let go is the oldest, not the newest.
+  // The first twenty ended last remain warm; the remaining finished rows stay folded.
   // First seen already ended, their times are guesses and read ~.
   const ago = (await pane.findAll({ type: 'Text', text: /^Claude · .*Explore ·/ })).map(t => t.text.match(/done (\S+) ago · took (\S+)/)?.slice(1).join(' '))
-  expect(ago.sort()).toEqual(['~1m ~29m', '~2m ~29m', '~3m ~29m'])
+  expect(ago.sort()).toEqual(Array.from({ length: 20 }, (_, i) => `~${i + 1}m ~29m`).sort())
+  expect((await pane.find({ type: 'Button', key: 'finished-more' }))?.props.label).toBe('Show 20 more finished')
   await pane.unmount()
 })
 
@@ -455,8 +456,8 @@ test('finished agent buttons reveal twenty more, then fold back to three', async
   on('agent.list', () => ({
     value: Array.from({ length: 30 }, (_, i): AgentInfo => ({
       id: `page${i}`, description: `Task ${i}`, type: 'Explore', status: 'completed', kind: 'local_agent',
-      taskStatus: 'completed', label: `task ${i}`, startTime: now - 60 * MIN, cwd: '/', model: 'claude-sonnet-5-5',
-      tokenCount: 0, tokenSamples: [], hasRow: true, lastRequest: { at: now - i * MIN, model: 'claude-sonnet-5-5' },
+      taskStatus: 'completed', label: `task ${i}`, startTime: now - (120 + i) * MIN, cwd: '/', model: 'claude-sonnet-5-5',
+      tokenCount: 0, tokenSamples: [], hasRow: true,
     })),
   }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -466,6 +467,7 @@ test('finished agent buttons reveal twenty more, then fold back to three', async
   const rows = async () => (await pane.findAll({ type: 'Text', text: /^Claude · Sonnet .*Explore ·/ })).length
   expect(await rows()).toBe(3)
   expect((await pane.find({ type: 'Button', key: 'finished-more' }))?.props.label).toBe('Show 20 more finished')
+  expect(await pane.find({ type: 'Button', key: 'finished-hide' })).toBe(undefined)
   await pane.press({ key: 'finished-more' })
   expect(await rows()).toBe(23)
   expect((await pane.find({ type: 'Button', key: 'finished-more' }))?.props.label).toBe('Show 7 more finished')

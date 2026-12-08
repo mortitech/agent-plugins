@@ -855,8 +855,13 @@ export const register: Register = on => {
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
     const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
-    const { shown, folded, foldable } = mapRows(all, await read($, opened), await read($, finishedShown))
-    const beyond = foldable - folded
+    const finishedCount = await read($, finishedShown)
+    // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
+    // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion. Which finished
+    // agents stay warm on the map is judged at the time the cards are drawn with, so a card never says cold while it stays.
+    const drawnAt = Math.floor(now / MINUTE) * MINUTE
+    const drawsSvg = e.surface !== 'terminal' && 'Svg' in els
+    const { shown, folded } = mapRows(all, await read($, opened), finishedCount, drawsSvg ? drawnAt : now, g?.cache?.ttl)
     const summary = mapSummary(all)
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
@@ -888,9 +893,6 @@ export const register: Register = on => {
     // Each drawn row is its own drawing beside its button, since a press inside a drawing never reaches the plugin.
     // Sizes are given: left out, the desktop's sandboxed frame shrinks a drawing to a sliver.
     const width = viewWidth(e.props.bodyColumns - GUTTER - 1)
-    // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
-    // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion.
-    const drawnAt = Math.floor(now / MINUTE) * MINUTE
     const tl = timeline(shown.map(r => r.agent), drawnAt, width)
     // At the top of its row, beside the card's first line, whether the card is open or closed.
     const toggle = (r: Shown) => (
@@ -914,7 +916,7 @@ export const register: Register = on => {
             {summary.text}
           </Text>
         </Box>
-        {e.surface !== 'terminal' && 'Svg' in els ? (
+        {drawsSvg && 'Svg' in els ? (
           <Box flexDirection="column">
             <Box flexDirection="row">
               <Box width={GUTTER} flexShrink={0} />
@@ -968,15 +970,28 @@ export const register: Register = on => {
             })}
           </Box>
         )}
-        {folded > 0 && (
-          <Button key="finished-more" dimColor onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}>
-            {`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
-          </Button>
-        )}
-        {beyond > 0 && (
-          <Button key="finished-hide" dimColor onPress={() => update($, finishedShown, () => 0)}>
-            Hide older finished
-          </Button>
+        {/* One quiet line under the last card: how many are folded, then plain text buttons, as the cards' arrows. */}
+        {(folded > 0 || finishedCount > 0) && (
+          <Box flexDirection="row" gap={1}>
+            {folded > 0 && <Text dimColor>{`${folded} older finished ·`}</Text>}
+            {folded > 0 && (
+              <Button
+                key="finished-more"
+                label={`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
+                plain
+                dimColor
+                onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}
+              >
+                {`Show ${Math.min(FINISHED_PAGE, folded)} more`}
+              </Button>
+            )}
+            {folded > 0 && finishedCount > 0 && <Text dimColor>·</Text>}
+            {finishedCount > 0 && (
+              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={() => update($, finishedShown, () => 0)}>
+                {folded > 0 ? 'Hide' : 'Hide older finished'}
+              </Button>
+            )}
+          </Box>
         )}
       </Box>
     )
