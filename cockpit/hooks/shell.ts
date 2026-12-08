@@ -1,5 +1,5 @@
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
-export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true }
+export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; launchModel?: string; launchEffort?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true }
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
@@ -636,6 +636,12 @@ const plain = (v?: string) => {
   return s !== undefined && /^[\w.:[\]-]+$/.test(s) ? s : undefined
 }
 
+// Antigravity model IDs may carry their effort; keep the ID separately for resuming.
+export function antigravityModel(id?: string, effort?: string) {
+  const suffix = /-(low|medium|high|xhigh|max)$/.exec(id ?? '')
+  return { model: suffix ? id?.slice(0, -suffix[0].length) : id, effort: effort ?? suffix?.[1] }
+}
+
 // The options of `codex` (its own and `exec`'s) and `claude` that take a value, from their --help. One missing here
 // ends the help check where it stands (`parse`): Codex's -i is left out, as its values may swallow a `help` word.
 const VALUED_BY = {
@@ -779,22 +785,29 @@ export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'ou
   }
   // A shell call has no terminal, so `agy` without a subcommand runs one prompt, from -p or from standard input.
   if (name === 'agy') {
-    let model: string | undefined, effort: string | undefined, session: string | undefined, log: string | undefined
-    for (let k = 0; k < args.length; k++) {
-      const arg = args[k] ?? ''
+    let launchModel: string | undefined, launchEffort: string | undefined, session: string | undefined, log: string | undefined
+    let firstOperand = true
+    const agyArgs = w.slice(i + 1)
+    const askedCount = Math.max(0, certain - i - 1)
+    for (let k = 0; k < agyArgs.length; k++) {
+      const arg = agyArgs[k] ?? ''
+      if (arg === '--') break
       const [flag = '', ...inline] = arg.split('=')
-      if (/^(?:-h|--help|-v|-V|--version)$/.test(flag)) return null
-      if (!flag.startsWith('-')) return null // a subcommand (models, conversations, help), no run
+      if (k < askedCount && /^(?:-h|--help|-v|-V|--version)$/.test(flag)) return null
+      if (!flag.startsWith('-') || flag === '-') {
+        if (firstOperand && /^(?:acp|agent|agents|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update|usage)$/.test(arg)) return null
+        firstOperand = false
+        continue
+      }
       if (!VALUED_BY.antigravity.test(flag)) continue
-      const value = inline.length ? inline.join('=') : args[++k]
+      const value = inline.length ? inline.join('=') : agyArgs[++k]
       if (/^(?:-i|--prompt-interactive)$/.test(flag)) return null
-      else if (flag === '--model') model = plain(value)
-      else if (flag === '--effort') effort = plain(value)
+      else if (flag === '--model') launchModel = plain(value)
+      else if (flag === '--effort') launchEffort = plain(value)
       else if (/^(?:--conversation|--resume|-r)$/.test(flag)) session = value && UUID.test(value) ? value : undefined
       else if (flag === '--log-file') log = value
     }
-    const suffix = /-(low|medium|high|xhigh|max)$/.exec(model ?? '')
-    return { family: 'antigravity', model: suffix ? model?.slice(0, -suffix[0].length) : model, effort: effort ?? suffix?.[1], ...(session ? { session } : {}), ...(log ? { log } : {}) }
+    return { family: 'antigravity', ...antigravityModel(launchModel, launchEffort), ...(launchModel !== undefined ? { launchModel } : {}), ...(launchEffort !== undefined ? { launchEffort } : {}), ...(session ? { session } : {}), ...(log ? { log } : {}) }
   }
   if (name === 'claude' && (args.includes('-p') || args.includes('--print'))) {
     if (parse(asked, VALUED_BY.claude, /^(?:-h|--help|-v|--version)$/, /^(?:-p|--print)$/).help) return null

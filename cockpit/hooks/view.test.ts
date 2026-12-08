@@ -525,17 +525,41 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
 })
 
 
-test('Antigravity log details are allowlisted, count only requests after the conversation and identify shared logs', () => {
+test('Antigravity log details are allowlisted, count answered requests and reset on each CRLF startup record', () => {
   const prefix = 'I1208 19:11:43.686350       1 '
-  const start = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="gemini-4-neon-xhigh", conversationID="")\n' + prefix + 'server_oauth.go:221] applyAuthResult: email=person@example.com\n' + prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"\n'
   const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
-  const req = prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent\n'
-  expect(antigravityLog(start + req)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session: undefined, activity: 'starting' })
-  const log = start + req + prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + req + req + prefix + 'auth.go:2] authenticated successfully as person@example.com'
-  expect(antigravityLog(log)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session, activity: '2 model requests' })
-  expect(antigravityLog(log + '\n' + start)).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session: undefined, activity: 'starting' })
-  expect(sharedLogFamily(log, false)).toBe('antigravity')
-  expect(sharedLogFamily(log, true)).toBe('antigravity')
+  const start = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="gemini-4-neon-xhigh", conversationID="")\r\n'
+  const label = prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Carbon (High)"\r\n'
+  const request = prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent ResponseID: 123\r\n'
+  const error = prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent retry 429\r\n'
+  const first = antigravityLog(start + label + request)
+  expect(first).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', session: undefined, resolvedModel: 'gemini-4-neon-xhigh', started: true, requests: 0, activity: 'starting' })
+  const log = prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\r\n' + request + error + request + prefix + 'auth.go:2] authenticated successfully as person@example.com'
+  expect(antigravityLog(log, first)).toEqual({ ...first, session, sending: true, requests: 2, activity: '2 model requests' })
+  expect(antigravityLog(start, antigravityLog(log, first))).toEqual(first)
+  const resumed = antigravityLog(start.replace('conversationID=""', 'conversationID="' + session + '"'))
+  expect(resumed.session).toBe(session)
+  expect(antigravityLog(label)).toEqual({ model: 'gemini-4-carbon', effort: 'high', requests: 0, activity: 'starting' })
+})
+
+test('Antigravity shared-log classification requires its candidate and its startup record', () => {
+  const prefix = 'I1208 19:11:43.686350       1 '
+  const resolver = prefix + 'resolver.go:85] email=person@example.com\n'
+  const start = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="demo-high", conversationID="")\n'
+  expect(sharedLogFamily(resolver + start, false, ['codex', 'antigravity'])).toBe('antigravity')
+  expect(sharedLogFamily(resolver, false, ['codex', 'antigravity'])).toBe(undefined)
+  expect(sharedLogFamily(resolver + start, false, ['codex', 'claude'])).toBe(undefined)
+  expect(sharedLogFamily(resolver + start, true, ['codex', 'claude'])).toBe('claude')
+})
+
+test('Antigravity resume uses only the original model ID or the resolved ID, and only explicit effort', () => {
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const a = agent('agy', { family: 'antigravity', type: 'Antigravity', session, status: 'completed', endedAt: NOW, model: 'demo', effort: 'high', resolvedModel: 'demo-high' })
+  const base = 'agy --conversation ' + session
+  expect(resumeHint(a)).toBe(base + ' --model demo-high')
+  expect(resumeHint({ ...a, launchModel: 'demo-preview', launchEffort: 'high' })).toBe(base + ' --model demo-preview --effort high')
+  expect(resumeHint({ ...a, launchModel: 'demo-low', launchEffort: 'high' })).toBe(base + ' --model demo-low --effort high')
+  expect(resumeHint({ ...a, resolvedModel: undefined })).toBe(base)
 })
 
 test('Antigravity cards and groups use a purple diamond and have no cache tier or warm time', () => {
@@ -545,6 +569,7 @@ test('Antigravity cards and groups use a purple diamond and have no cache tier o
   const row = mapRows([a], {}, 0, NOW).shown[0]!
   const source = rowSvg(row, NOW, 1200, timeline([a], NOW, 1200)).source
   expect(source).toContain('.antigravity{fill:#534AB7}')
+  expect(source).toMatch(/@media \(prefers-color-scheme:dark\)\{.*\.antigravity\{fill:#AFA9EC\}/)
   expect(source).toMatch(/<path class="kick"[^>]*fill="#7F77DD"/)
   expect(source).toMatch(/height="12" rx="3" fill="#7F77DD"/)
   const done = { ...a, status: 'completed', endedAt: NOW }

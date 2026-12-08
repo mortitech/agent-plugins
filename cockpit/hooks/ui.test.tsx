@@ -1,6 +1,11 @@
 import type { AgentInfo, EngineInterface, RenderElement, RenderInput } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { register } from './register'
+import type { Agent } from '../types'
+
+const fileRead = (e: { as?: string }, text: string) => ({
+  value: e.as === 'bytes' ? { base64: btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('')) } : text,
+})
 
 const MIN = 60_000
 const NOW = Date.UTC(2026, 11, 5, 13, 0, 0)
@@ -1165,7 +1170,7 @@ test("a run whose session is known takes its details from its own records in its
     }
     const text = files[path] ?? ''
     const from = e.offset ?? 0
-    return { value: text.slice(from, from + (e.length ?? text.length)) }
+    return fileRead(e, text.slice(from, from + (e.length ?? text.length)))
   })
   // The test runner has timers; the mod's types leave them out.
   const wait = () => new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50))
@@ -1360,7 +1365,7 @@ test('a run in a branch that may not run shows once its log is written during th
   on('fs.read', (_, e) => {
     const text = logs[e.path.replace(/\\/g, '/')] ?? ''
     const from = e.offset ?? 0
-    return { value: text.slice(from, from + (e.length ?? text.length)) }
+    return fileRead(e, text.slice(from, from + (e.length ?? text.length)))
   })
   const lines = async () => {
     const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1512,7 +1517,7 @@ for (const scenario of ['append', 'append without header', 'append missing file'
       const text = logs[e.path.replace(/\\/g, '/')] ?? ''
       const offset = e.offset ?? 0
       if (e.path.replace(/\\/g, '/') === path && e.length === 4096) headerOffsets.push(offset)
-      return { value: text.slice(offset, offset + (e.length ?? text.length)) }
+      return fileRead(e, text.slice(offset, offset + (e.length ?? text.length)))
     })
     let calls = 0
     on('tool.run', () => ({ result: foreground
@@ -1686,7 +1691,7 @@ session id: ${id}
     })
     on('fs.read', (_, e) => {
       const text = logs[e.path.replace(/\\/g, '/')] ?? ''
-      return { value: text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? text.length)) }
+      return fileRead(e, text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? text.length)))
     })
     let calls = 0
     let release = () => {}
@@ -1926,7 +1931,7 @@ test('Antigravity uses its own log for model, conversation and progress without 
   const prefix = 'I1208 19:11:43.686350       1 '
   let log = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="gemini-4-neon-xhigh", conversationID="")\n' + prefix + 'server_oauth.go:221] applyAuthResult: email=person@example.com\n' + prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"\n'
   let mtime = NOW
-  const reads: string[] = []
+  const reads: { path: string; offset: number; length: number }[] = []
   on('command.register', () => ({ value: { command: 'cockpit' } }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
@@ -1945,18 +1950,21 @@ test('Antigravity uses its own log for model, conversation and progress without 
   on('fs.stat', () => ({ value: { kind: 'file', size: log.length, mtimeMs: mtime, isLink: false, version: 1 } }))
   on('fs.read', (_, e) => {
     const path = e.path.replace(/\\/g, '/')
-    reads.push(path)
-    return { value: path === 'D:/repo/agy.log' ? log : prefix + 'printmode.go:20] Print mode: conversation=00000000-0000-0000-0000-000000000000, sending message' }
+    const offset = e.offset ?? 0, length = e.length ?? log.length
+    reads.push({ path, offset, length })
+    const text = path === 'D:/repo/agy.log' ? log : prefix + 'printmode.go:20] Print mode: conversation=00000000-0000-0000-0000-000000000000, sending message'
+    return fileRead(e, text.slice(offset, offset + length))
   })
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'agy -p "Review" --log-file agy.log > answer.json', description: 'Review', run_in_background: true })
   await clock.advance(5_000)
-  expect(reads).toEqual(['D:/repo/agy.log'])
+  expect(reads.map(r => r.path)).toEqual(['D:/repo/agy.log', 'D:/repo/agy.log'])
+  const initialSize = log.length
   const first = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await first.find({ type: 'Text', text: /^Antigravity/ }))?.text).toMatch(/gemini-4-neon.*xhigh.*starting/)
   await first.unmount()
   mtime = clock.now()
-  log += prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + (prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent\n').repeat(2)
+  log += prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + (prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent ResponseID: 123\n').repeat(2)
   await clock.advance(5_000)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await band.find({ type: 'Text', text: /\u25c6 gemini-4-neon/ }))?.props.color).toBe('merged')
@@ -1978,9 +1986,10 @@ test('Antigravity uses its own log for model, conversation and progress without 
   expect((await done.find({ type: 'Text', text: /^Antigravity.*done/ }))?.text).toMatch(/Review.*exit 0/)
   expect(await done.find({ type: 'Text', text: /warm until/ })).toBe(undefined)
   await done.press({ key: String((await done.findAll({ type: 'Button' })).find(b => b.props.label === 'Open Antigravity Review')?.key) })
-  expect((await done.find({ type: 'Text', text: /agy --resume/ }))?.text.trim()).toBe('agy --resume ' + session + ' --model gemini-4-neon-xhigh -p')
+  expect((await done.find({ type: 'Text', text: /agy --conversation/ }))?.text.trim()).toBe('agy --conversation ' + session + ' --model gemini-4-neon-xhigh')
   await done.unmount()
-  expect(reads).toEqual(['D:/repo/agy.log', 'D:/repo/agy.log'])
+  expect(reads.map(r => r.path)).toEqual(['D:/repo/agy.log', 'D:/repo/agy.log', 'D:/repo/agy.log', 'D:/repo/agy.log'])
+  expect(reads.at(-1)?.offset).toBe(initialSize)
 })
 
 
@@ -1988,7 +1997,7 @@ test('Antigravity branch evidence comes from its own log even when another CLI w
   const clock = mock.clock(on, { now: NOW })
   const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
   const prefix = 'I1208 19:11:43.686350       1 '
-  const log = prefix + 'resolver.go:85] email=person@example.com\n' + prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n'
+  const log = prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="different-low", conversationID="")\n' + prefix + 'resolver.go:85] email=person@example.com\n' + prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n'
   let written = false
   on('command.register', () => ({ value: { command: 'cockpit' } }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -2002,9 +2011,9 @@ test('Antigravity branch evidence comes from its own log even when another CLI w
     if (!written || !e.path.endsWith('shared.log')) throw new Error('not found')
     return { value: { kind: 'file', size: log.length, mtimeMs: NOW + 5_000, isLink: false, version: 1 } }
   })
-  on('fs.read', (_, e) => ({ value: e.path.endsWith('shared.log') ? log : '' }))
+  on('fs.read', (_, e) => fileRead(e, e.path.endsWith('shared.log') ? log.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? log.length)) : ''))
   await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'if true; then agy -p Review --model gemini-4-neon-high --log-file shared.log > answer.md; else codex exec Review 2> shared.log; fi', description: 'Review', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: 'if true; then agy -p Review --model gemini-4-neon-low --effort high --log-file shared.log > answer.md; else codex exec Review 2> shared.log; fi', description: 'Review', run_in_background: true })
   await clock.advance(5_000)
   const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await before.find({ type: 'Text', text: /^Antigravity/ })).toBe(undefined)
@@ -2022,3 +2031,157 @@ test('Antigravity branch evidence comes from its own log even when another CLI w
   expect((await done.find({ type: 'Text', text: /^Antigravity.*failed/ }))?.text).toMatch(/exit 1/)
   await done.unmount()
 })
+
+
+for (const order of ['same call', 'Antigravity first', 'Codex first'] as const) {
+  test(`Antigravity log collisions suppress other output reads and persist only fingerprints: ${order}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const path = 'D:/repo/private.log'
+    const log = 'I1208 19:11:43.686350       1 server_oauth.go:221] email=person@example.com\nexec\nperson@example.com\n'
+    let held: Agent[] = []
+    const textReads: string[] = []
+    let calls = 0
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.model', () => ({ value: 'claude-opus-5-5' }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+    on('agent.list', () => ({ value: [] }))
+    on('session.cwd', () => ({ value: 'D:/repo' }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('state.set', (_, e, next) => {
+      if (e.plugin === 'cockpit' && e.key === 'runs') held = e.value as Agent[]
+      return next(e)
+    })
+    on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'collision' + ++calls, backgroundOutputPath: 'D:/repo/captured' } }))
+    on('fs.stat', (_, e) => {
+      if (e.path.replace(/\\/g, '/') !== path) throw new Error('not found')
+      return { value: { kind: 'file', size: log.length, mtimeMs: NOW, isLink: false, version: 1 } }
+    })
+    on('fs.read', (_, e) => {
+      if (e.path.replace(/\\/g, '/') !== path) return fileRead(e, '')
+      if (e.as !== 'bytes') textReads.push(path)
+      return fileRead(e, log.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? log.length)))
+    })
+    await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+    const agy = 'agy -p review --log-file private.log > answer.md'
+    const codex = 'codex exec review 2>> private.log'
+    const call = (command: string) => $.tool.call({ tool: 'Bash', command, description: 'Review', run_in_background: true })
+    if (order === 'same call') await call(agy + '; ' + codex)
+    else for (const command of order === 'Antigravity first' ? [agy, codex] : [codex, agy]) await call(command)
+    await clock.advance(5_000)
+    const c = held.find(r => r.family === 'codex')
+    expect(c?.outputShared).toBe(true)
+    expect(held.find(r => r.family === 'antigravity')?.logShared).toBe(true)
+    if (order !== 'same call') {
+      expect(c?.outputMark).toMatch(/^sha256:[0-9a-f]{64}$/)
+      expect(c?.outputHeadMark).toMatch(/^sha256:[0-9a-f]{64}$/)
+    }
+    expect(JSON.stringify(held)).not.toContain('person@example.com')
+    expect(textReads).toEqual([])
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await pane.find({ type: 'Text', text: /person@example.com/ })).toBe(undefined)
+    await pane.unmount()
+  })
+}
+
+test('Antigravity log cursors read increments, skip irrelevant writes and clear persisted derived fields on reset and rewrite', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  // The fingerprints are hashed off the clock; let each tick's reads finish.
+  const step = async () => { await clock.advance(5_000); await new Promise(r => (globalThis as unknown as { setTimeout: (f: (v?: unknown) => void, ms: number) => void }).setTimeout(r, 50)) }
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  const other = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e60'
+  const prefix = 'I1208 19:11:43.686350       1 '
+  const start = (model: string, id = '') => prefix + 'printmode.go:209] Print mode: starting (promptLength=1, model="' + model + '", conversationID="' + id + '")\r\n'
+  const send = (id: string) => prefix + 'printmode.go:20] Print mode: conversation=' + id + ', sending message\r\n'
+  const req = prefix + 'http_helpers.go:817] streamGenerateContent ResponseID: answer\r\n'
+  const noise = prefix + 'server_oauth.go:221] email=person@example.com\r\n'
+  let log = start('demo-high', session) + send(session) + req
+  let mtime = NOW
+  let held: Agent[] = []
+  let writes = 0, stats = 0
+  const reads: { offset: number; length: number }[] = []
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: 'D:/repo' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'cursor', backgroundOutputPath: 'D:/repo/cursor.output' } }))
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') { held = e.value as Agent[]; writes++ }
+    return next(e)
+  })
+  on('fs.stat', () => {
+    stats++
+    return { value: { kind: 'file', size: log.length, mtimeMs: mtime, isLink: false, version: 1 } }
+  })
+  on('fs.read', (_, e) => {
+    const offset = e.offset ?? 0, length = e.length ?? log.length
+    reads.push({ offset, length })
+    return fileRead(e, log.slice(offset, offset + length))
+  })
+  await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'agy -p review --log-file cursor.log > answer.md', description: 'Review', run_in_background: true })
+  await step()
+  const card = () => held.find(r => r.family === 'antigravity')!
+  expect([card().model, card().effort, card().session, card().activity, card().resolvedModel]).toEqual(['demo', 'high', session, '1 model request', 'demo-high'])
+  const append = async (text: string) => { log += text; mtime = clock.now(); await step() }
+  const initialSize = log.length, initialWrites = writes
+  await append(noise)
+  expect(writes).toBe(initialWrites)
+  expect(reads.at(-1)).toEqual({ offset: initialSize, length: noise.length })
+  await append(start('').slice(0, -2))
+  expect(card().session).toBe(session)
+  await append('\r\n')
+  expect([card().model, card().effort, card().session, card().resolvedModel, card().activity]).toEqual([undefined, undefined, undefined, undefined, 'starting'])
+  await append(prefix + 'model_config_manager.go:379] Propagating selected model override to backend: label="Gemini 4 Carbon (Low)"\r\n')
+  expect([card().model, card().effort, card().session]).toEqual(['gemini-4-carbon', 'low', undefined])
+  // A larger replacement changes the first bytes; a smaller replacement also starts over.
+  log = start('different-max', other) + noise.repeat(20)
+  mtime = clock.now()
+  await step()
+  expect(reads.at(-1)?.offset).toBe(0)
+  expect([card().model, card().effort, card().session]).toEqual(['different', 'max', other])
+  const larger = log
+  await append(start('short-low'))
+  expect([card().model, card().effort, card().session]).toEqual(['short', 'low', undefined])
+  log = larger // Same first 512 bytes, but the file shrank.
+  mtime = clock.now()
+  await step()
+  expect(reads.at(-1)?.offset).toBe(0)
+  expect([card().model, card().effort, card().session]).toEqual(['different', 'max', other])
+  expect(JSON.stringify(held)).not.toContain('person@example.com')
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>cursor</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  const before = stats
+  for (let i = 0; i < 4; i++) await step()
+  expect(stats - before).toBe(1)
+})
+
+for (const mode of ['missing', 'outside window'] as const) {
+  test(`Antigravity finishes with bounded log polling: ${mode}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    let stats = 0
+    let reads = 0
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.model', () => ({ value: 'claude-opus-5-5' }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, tokens: 1000, percent: 0 }, rateLimits: [] } }))
+    on('agent.list', () => ({ value: [] }))
+    on('session.cwd', () => ({ value: 'D:/repo' }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('prompt.submit', (_, e) => ({ text: e.text }))
+    on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'done', backgroundOutputPath: 'D:/repo/task.output' } }))
+    on('fs.stat', () => {
+      stats++
+      if (mode === 'missing') throw new Error('not found')
+      return { value: { kind: 'file', size: 100, mtimeMs: NOW + 60_000, isLink: false, version: 1 } }
+    })
+    on('fs.read', (_, e) => { reads++; return fileRead(e, '') })
+    await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: 'Bash', command: 'agy -p review --log-file absent.log', description: 'Review', run_in_background: true })
+    await $.prompt.submit({ text: '<task-notification>\n<task-id>done</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+    const before = stats
+    for (let i = 0; i < 7; i++) await clock.advance(5_000)
+    expect(stats - before).toBe(mode === 'missing' ? 3 : 1)
+    expect(reads).toBe(0)
+  })
+}

@@ -1,7 +1,7 @@
 import type { ModelUsage } from 'claude-code'
 
 import type { Agent, CacheFigures, Limit, Wake, Warm } from '../types'
-import { UUID } from './shell'
+import { antigravityModel, UUID } from './shell'
 
 export type Tone = 'success' | 'warning' | 'error' | 'inactive'
 
@@ -171,33 +171,37 @@ export function codexHeader(head: string): { model?: string; effort?: string; se
 // opens it with its banner and header, or under --json with its thread event, perhaps after warnings; the Claude CLI
 // writes only its answer. While the call runs only Codex's header or event decides; anything else waits for the call's
 // end, when a Codex banner line says Codex started and an empty log or any other text that the Claude CLI ran.
-export function sharedLogFamily(head: string, isOver: boolean): Agent['family'] | undefined {
+export function sharedLogFamily(head: string, isOver: boolean, candidates: Agent['family'][] = []): Agent['family'] | undefined {
   if (codexHeader(head).session !== undefined || /^\{"type":"thread\.started"/m.test(head)) return 'codex'
-  if (/^[IWEF]\d{4} [\d:.]+\s+\d+\s+(?:resolver|printmode|model_config_manager)\.go:\d+\]/m.test(head)) return 'antigravity'
+  if (candidates.includes('antigravity') && /^[IWEF]\d{4} [\d:.]+\s+\d+\s+\w+\.go:\d+\][^\S\r\n]*Print mode: starting\b/m.test(head)) return 'antigravity'
   if (!isOver) return undefined
   return /^(?:OpenAI Codex v[\w.+-]+|Reading prompt from stdin\.\.\.)[^\S\n]*$/m.test(head) ? 'codex' : 'claude'
 }
 
 // Only these fields may leave an Antigravity log; never carry the log's text into a card.
-export function antigravityLog(text: string): { model?: string; effort?: string; session?: string; activity: string } {
-  let model: string | undefined, effort: string | undefined, session: string | undefined
-  let requests = 0
-  for (const line of text.split('\n')) {
-    const record = /^[IWEF]\d{4} [\d:.]+\s+\d+\s+(\w+\.go:\d+)\]\s*(.*)$/.exec(line)
-    const message = record?.[2]
+export type AntigravityLog = { model?: string; effort?: string; resolvedModel?: string; session?: string; started?: true; sending?: true; requests: number; activity: string }
+export function antigravityLog(text: string, previous?: AntigravityLog): AntigravityLog {
+  let state: AntigravityLog = previous ? { ...previous } : { requests: 0, activity: 'starting' }
+  for (const line of text.split(/\r?\n/)) {
+    const message = /^[IWEF]\d{4} [\d:.]+\s+\d+\s+\w+\.go:\d+\]\s*(.*)$/.exec(line)?.[1]
     if (!message) continue
-    // A new CLI invocation can replace an earlier conversation in a reused log.
-    if (/^Print mode: starting\b/.test(message)) { model = effort = session = undefined; requests = 0 }
+    if (/^Print mode: starting\b/.test(message)) {
+      const resolvedModel = /(?:^|[ ,(])model="([\w.:[\]-]+)"/.exec(message)?.[1]
+      const id = /(?:^|[ ,(])conversationID="([\da-f-]+)"/i.exec(message)?.[1]
+      state = { started: true, resolvedModel, ...antigravityModel(resolvedModel), session: id && UUID.test(id) ? id : undefined, requests: 0, activity: 'starting' }
+    }
     const label = /^Propagating selected model override to backend: label="([\w.-]+(?: [\w.-]+)*)(?: \((Low|Medium|High|XHigh|Max)\))?"/i.exec(message)
     if (label) {
-      model = label[1]?.toLowerCase().replace(/ /g, '-')
-      effort = label[2]?.toLowerCase()
+      const model = label[1]?.toLowerCase().replace(/ /g, '-')
+      if (!state.resolvedModel) { state.model = model; state.effort = label[2]?.toLowerCase() }
+      else if (state.model === model && state.effort === undefined) state.effort = label[2]?.toLowerCase()
     }
     const id = /^Print mode: conversation=([\da-f-]+), sending message/i.exec(message)?.[1]
-    if (id && UUID.test(id)) { session = id; requests = 0 }
-    else if (session && message.includes('streamGenerateContent')) requests++
+    if (id && UUID.test(id)) { state.session = id; state.sending = true; state.requests = 0 }
+    else if (state.sending && message.includes('streamGenerateContent') && message.includes('ResponseID:')) state.requests++
   }
-  return { model, effort, session, activity: session ? `${requests} model request${requests === 1 ? '' : 's'}` : 'starting' }
+  state.activity = state.sending ? `${state.requests} model request${state.requests === 1 ? '' : 's'}` : 'starting'
+  return state
 }
 
 // A Codex run with what its header says. The model its launch asked for is kept as asked while the header names
@@ -402,8 +406,11 @@ export function resumeHint(a: Agent): string | undefined {
   const isCodex = a.family === 'codex'
   if (a.family === 'claude' && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
   if (a.session === undefined || !UUID.test(a.session) || ![a.model, a.effort].every(v => v === undefined || PLAIN.test(v))) return undefined
-  // Antigravity's model names carry the effort (gemini-4-neon-xhigh), and -p takes the next prompt, so it comes last.
-  if (a.family === 'antigravity') return ['agy --resume', a.session, a.model ? `--model ${a.effort ? `${a.model}-${a.effort}` : a.model}` : a.effort && `--effort ${a.effort}`, '-p'].filter(Boolean).join(' ')
+  if (a.family === 'antigravity') {
+    const model = a.launchModel ?? a.resolvedModel
+    if (![model, a.launchEffort].every(v => v === undefined || PLAIN.test(v))) return undefined
+    return ['agy --conversation', a.session, model && `--model ${model}`, a.launchEffort && `--effort ${a.launchEffort}`].filter(Boolean).join(' ')
+  }
   return isCodex
     ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
     : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
@@ -590,7 +597,7 @@ const STYLE =
   // second, dash and gap in the library's 3.2 : 2.2 for a 1.5 px line.
   '.flow{fill:none;stroke-width:1.5;stroke-dasharray:4 2.75;animation:flow .5s linear infinite}@keyframes flow{to{stroke-dashoffset:-6.75}}' +
   '@media (prefers-reduced-motion:reduce){.ring{display:none}.kick,.flow{animation:none}.flow{stroke-dasharray:none}}' +
-  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}.success{fill:#97C459}.warning{fill:#EF9F27}.claude{fill:#F0997B}.codex{fill:#85B7EB}}'
+  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}.success{fill:#97C459}.warning{fill:#EF9F27}.claude{fill:#F0997B}.codex{fill:#85B7EB}.antigravity{fill:#AFA9EC}}'
 const svg = (width: number, height: number, body: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><style>${STYLE}</style>${body}</svg>`
 const cardX = (depth: number) => 40 + Math.min(depth, 4) * 28

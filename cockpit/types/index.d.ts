@@ -44,8 +44,10 @@ export type Agent = {
   taskId?: string
   // An Antigravity run reads only its named log and keeps no raw log text.
   logPath?: string
-  logSize?: number
-  logMtime?: number
+  launchModel?: string
+  launchEffort?: string
+  launchSession?: string
+  resolvedModel?: string
   logShared?: true
   outputPath?: string
   // A tee also writes to the task's own output; keep its named file for writer comparisons.
@@ -55,9 +57,9 @@ export type Agent = {
   outputSize?: number
   // An appended file's size before the call (or when a new launcher is first read).
   outputFrom?: number
-  // The decoded last (up to 64) bytes preceding that offset, to detect a rewritten log.
+  // The fingerprint of the last (up to 64) bytes preceding that offset, to detect a rewritten log.
   outputMark?: string
-  // The decoded first (up to 512) bytes, bounded by that offset, including the previous header.
+  // The fingerprint of the first (up to 512) bytes, bounded by that offset, including the previous header.
   outputHeadMark?: string
   // The run's stream reaches the call's own output.
   toCall?: true

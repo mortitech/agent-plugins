@@ -3,7 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
 import { COLORS, glyphBar, sessionBody } from './rows'
-import { findRuns, outputKey, stem, UUID } from './shell'
+import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
 import {
   agentParts,
@@ -50,7 +50,7 @@ import {
   warmPlan,
   withHeader,
 } from './view'
-import type { Renewal, SessionProps, Shown } from './view'
+import type { AntigravityLog, Renewal, SessionProps, Shown } from './view'
 
 const gauges = atom({ plugin: 'cockpit', key: 'gauges' } as const, null)
 const effort = atom({ plugin: 'cockpit', key: 'effort' } as const, null)
@@ -176,10 +176,14 @@ async function outputStat($: EngineInterface, r: Agent, path: string) {
     return { path: r.callOutputPath, ...await $.fs.stat(r.callOutputPath) }
   }
 }
-// Read the same byte window each time; the filesystem returns decoded text, whose string length need not be byte length.
+// Keep fingerprints only: these windows may contain private text from another CLI's log.
+const fingerprint = async (bytes: Uint8Array) =>
+  'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('')
+const readBytes = async ($: EngineInterface, path: string, offset: number, length: number) =>
+  Uint8Array.from(atob((await $.fs.read(path, { as: 'bytes', offset, length })).base64), c => c.charCodeAt(0))
 const readMark = ($: EngineInterface, path: string, from: number, window: 'head' | 'tail') => {
   const length = Math.min(window === 'head' ? 512 : 64, from)
-  return $.fs.read(path, { offset: window === 'head' ? 0 : from - length, length }).catch(() => undefined)
+  return readBytes($, path, window === 'head' ? 0 : from - length, length).then(fingerprint).catch(() => undefined)
 }
 async function appendStart($: EngineInterface, path: string, size: number, from: number, marks: Pick<Agent, 'outputMark' | 'outputHeadMark'>): Promise<number> {
   if (size < from) return 0
@@ -211,9 +215,21 @@ function addCards(list: Agent[], next: Agent[]): Agent[] {
     }
   }
   // A tee can still read its separate call output; suppress its shared named file while that output is not available.
-  return [...list, ...next].map(r => shared.has(r.id)
+  return protectLogOutputs([...list, ...next].map(r => shared.has(r.id)
     ? r.toCall ? { ...r, outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : { ...r, outputShared: true as const }
-    : r).map(r => logShared.has(r.id) ? { ...r, logShared: true as const } : r)
+    : r).map(r => logShared.has(r.id) ? { ...r, logShared: true as const } : r))
+}
+// A named Antigravity log is not another run's output, even if it was discovered after that run.
+function protectLogOutputs(list: Agent[]): Agent[] {
+  const logs = list.filter(r => r.logPath !== undefined)
+  const overlaps = (r: Agent, o: Agent) => r.id !== o.id && (ofCall(r.id.replace(/:\d+$/, ''))(o) || (r.endedAt === undefined && o.endedAt === undefined))
+  return list.map(r => {
+    const named = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.outputPath))
+    const captured = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.callOutputPath))
+    const logShared = r.logPath !== undefined && list.some(o => overlaps(r, o) && sameOutput(o.callOutputPath, r.logPath))
+    if (!named && !captured && !logShared) return r
+    return { ...r, ...(captured || (named && !r.toCall) ? { outputShared: true as const } : named ? { outputFileShared: true as const } : {}), ...(logShared ? { logShared: true as const } : {}) }
+  })
 }
 const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
   Promise.all(found.map(async (f, i) => {
@@ -236,6 +252,7 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
       type,
       model: f.model,
       effort: f.effort,
+      ...(f.family === 'antigravity' ? { launchModel: f.launchModel, launchEffort: f.launchEffort, launchSession: f.session } : {}),
       label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
       ...(f.log ? { logPath: f.log } : {}),
@@ -304,7 +321,7 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
     if (watch) Object.assign(watch, { taskId, outputPath: backgroundOutputPath })
     // Only a sole Codex card may take the task output; multiple runs keep their own named files.
-    return update($, runs, list => list.map(r => (ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r)))
+    return update($, runs, list => protectLogOutputs(list.map(r => (ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r))))
   }
   if (watch) {
     unwatch(watch)
@@ -341,7 +358,7 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.launchModel, r.launchEffort, r.launchSession, r.resolvedModel, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
 
 // A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
 // without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
@@ -386,7 +403,7 @@ async function confirm($: EngineInterface) {
     const key = JSON.stringify([file, offset])
     if (!heads.has(key)) heads.set(key, $.fs.read(path, { offset, length: HEAD }).catch(() => undefined))
     const head = await heads.get(key)
-    const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined)
+    const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined, writers.map(o => o.family))
     // The other family's text from a run outside the branches says nothing of this one, which may still run after it
     // (a fallback): it waits for the call's end, when the log holds the last writer's text.
     const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && sameOutput(branchPath(o), path) && call(o))
@@ -414,8 +431,11 @@ async function confirm($: EngineInterface) {
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   const output = readPath(r)
   if (r.family === 'antigravity') {
-    if (!r.logPath || r.logShared) return r
-    if (r.endedAt !== undefined && (r.endedAt < loadedAt || settled.has(version(r)))) return r
+    if (!r.logPath || r.logShared || readingLogs.has(logKey(r))) return r
+    if (r.endedAt !== undefined) {
+      const v = version(r)
+      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, r, r.endedAt)
+    }
     return watchAntigravity($, r, r.logPath)
   }
   if (r.endedAt !== undefined) {
@@ -433,12 +453,46 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   const linked = path === was ? card : { ...rest, sessionPath: path }
   return watchSession($, linked, path).catch(() => linked)
 }
+// Per-card read cursors stay in memory, not in rendered state. The incomplete last record is reread, not stored.
+type LogCursor = { size: number; mtime: number; offset: number; head: string; parsed: AntigravityLog }
+const logCursors = new Map<string, LogCursor>()
+const readingLogs = new Set<string>()
+const logKey = (r: Agent) => JSON.stringify([r.id, r.startedAt, r.logPath, r.launchModel, r.launchEffort, r.launchSession])
 async function watchAntigravity($: EngineInterface, r: Agent, path: string): Promise<Agent> {
-  const { size, mtimeMs } = await $.fs.stat(path)
-  if (mtimeMs < r.startedAt - SKEW || mtimeMs > (r.endedAt ?? Infinity) + SKEW) return r
-  if (size === r.logSize && mtimeMs === r.logMtime) return r
-  const { model, effort, session, activity } = antigravityLog(await $.fs.read(path, { offset: 0, length: size }))
-  return { ...r, model: r.model ?? model, effort: r.effort ?? effort, session: session ?? r.session, activity, logSize: size, logMtime: mtimeMs }
+  const key = logKey(r)
+  readingLogs.add(key)
+  try {
+    const { size, mtimeMs } = await $.fs.stat(path)
+    if (mtimeMs < r.startedAt - SKEW || mtimeMs > (r.endedAt ?? Infinity) + SKEW) return r
+    let cursor = logCursors.get(key)
+    if (!cursor || size !== cursor.size || mtimeMs !== cursor.mtime || (r.endedAt !== undefined && cursor.offset < size)) {
+      const head = await readBytes($, path, 0, Math.min(512, size))
+      if (cursor && (size < cursor.size || await fingerprint(head.subarray(0, Math.min(512, cursor.size))) !== cursor.head)) cursor = undefined
+      const from = cursor?.offset ?? 0
+      const added: Uint8Array[] = []
+      let length = 0
+      for (let at = from; at < size;) {
+        const bytes = await readBytes($, path, at, Math.min(1_048_576, size - at))
+        if (bytes.length === 0) break
+        added.push(bytes)
+        length += bytes.length
+        at += bytes.length
+      }
+      const bytes = new Uint8Array(length)
+      let at = 0
+      for (const part of added) { bytes.set(part, at); at += part.length }
+      const complete = r.endedAt === undefined ? bytes.lastIndexOf(10) + 1 : bytes.length
+      const parsed = antigravityLog(new TextDecoder().decode(bytes.subarray(0, complete)), cursor?.parsed)
+      cursor = { size, mtime: mtimeMs, offset: from + complete, head: await fingerprint(head), parsed }
+      logCursors.set(key, cursor)
+    }
+    const { model, effort } = antigravityModel(r.launchModel, r.launchEffort)
+    const parsed = cursor.parsed
+    const next = { model: model ?? parsed.model, effort: effort ?? parsed.effort, session: parsed.started ? parsed.session : parsed.session ?? r.launchSession, resolvedModel: r.launchModel === undefined ? parsed.resolvedModel : undefined, activity: parsed.activity }
+    return (Object.keys(next) as (keyof typeof next)[]).every(k => r[k] === next[k]) ? r : { ...r, ...next }
+  } finally {
+    readingLogs.delete(key)
+  }
 }
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
   const { path, size, mtimeMs } = await outputStat($, r, outputPath)
@@ -500,6 +554,11 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
   settling.add(v)
   let done = r
   try {
+    if (r.family === 'antigravity') {
+      const card = await watchAntigravity($, r, r.logPath!)
+      if (card === r) settled.add(v)
+      return card
+    }
     const output = readPath(r)
     if (r.session === undefined && r.family === 'codex' && !r.outputShared && output !== undefined) {
       const { path, size, mtimeMs } = await outputStat($, r, output)
@@ -635,25 +694,35 @@ async function refresh($: EngineInterface, readPct?: number) {
   }
 
   await confirm($)
-  const held: Agent[] = ((await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []).filter(r => !r.conditional)
+  const allRuns: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  const held = allRuns.filter(r => !r.conditional)
+  const logKeys = new Set(held.filter(r => r.family === 'antigravity' && r.logPath && !r.logShared && (r.endedAt === undefined || (r.endedAt >= loadedAt && !settled.has(version(r))))).map(logKey))
+  for (const key of logCursors.keys()) if (!logKeys.has(key) && !readingLogs.has(key)) logCursors.delete(key)
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
-  await update($, runs, list => {
+  if (seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length) await update($, runs, list => {
     const kept = keepFinished(
       list.map(r => {
         const w = seen.get(r.id)
         if (w?.from !== sameRun(r)) return r
+        if (r.family === 'antigravity') {
+          if (r.endedAt !== undefined && !w.isFinal) return r
+          const { model, effort, session, resolvedModel, activity } = w.read
+          const card = { ...r, model, effort, session, resolvedModel, activity }
+          if (r.endedAt !== undefined) settled.add(version(r)).add(version(card))
+          return card
+        }
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
         const { asked: _, sessionPath: _linked, ...was } = r
         const heard = { ...was, model, effort, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
-        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, logSize: w.read.logSize, logMtime: w.read.logMtime, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
+        if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
         // its finished read, bounded by that end.
         if (!w.isFinal) return r
         // A finished card took its one read: neither it nor what it becomes is read again.
-        const taken = { ...heard, ...(r.family === 'antigravity' ? { activity: w.read.activity, logSize: w.read.logSize, logMtime: w.read.logMtime } : {}), ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
+        const taken = { ...heard, ...(lastAt !== undefined ? { lastAt } : {}), ...(contextTokens !== undefined ? { contextTokens } : {}) }
         settled.add(version(r)).add(version(taken))
         return taken
       }),
@@ -725,6 +794,11 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
     loadedAt = await $.clock.now()
+    const prior = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+    const oldMarks = new Map<string, string>()
+    for (const r of prior) for (const mark of [r.outputMark, r.outputHeadMark])
+      if (mark !== undefined && !/^sha256:[0-9a-f]{64}$/.test(mark) && !oldMarks.has(mark)) oldMarks.set(mark, await fingerprint(new TextEncoder().encode(mark)))
+    if (oldMarks.size) await update($, runs, list => list.map(r => ({ ...r, outputMark: oldMarks.get(r.outputMark ?? '') ?? r.outputMark, outputHeadMark: oldMarks.get(r.outputHeadMark ?? '') ?? r.outputHeadMark })))
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))
