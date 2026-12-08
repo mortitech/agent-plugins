@@ -838,3 +838,40 @@ test('an OR fallback can select the launcher, folder and exported variables used
   const command = `export MODEL=kept; true || { cd backup; export MODEL=backup; codex exec -m "$MODEL" fallback 2>fallback.log; }; bash -c 'codex exec -m "$MODEL" later 2>later.log'`
   expect((await readRuns(command, 'D:/repo', read)).map(r => [r.model, r.output])).toEqual([['backup', 'D:/repo/backup/fallback.log'], ['backup', 'D:/repo/backup/later.log']])
 })
+
+test('unscoped npx passes through the program after its options', async () => {
+  expect(await findRuns('npx codex exec -m gpt-6-luna "review" 2> run.log', 'D:/repo', read)).toEqual([{ family: 'codex', model: 'gpt-6-luna', effort: undefined, output: 'D:/repo/run.log' }])
+  expect(await findRuns('npx -y claude -p --model opus "review" > run.log', 'D:/repo', read)).toEqual([{ family: 'claude', model: 'opus', effort: undefined, output: 'D:/repo/run.log' }])
+  expect(await findRuns('MODEL=opus; env -C sub npx --yes claude -p --model "$MODEL" --effort high "review" > run.log', 'D:/repo', read)).toEqual([{ family: 'claude', model: 'opus', effort: 'high', output: 'D:/repo/run.log' }])
+})
+
+test('PowerShell tee accepts positional files after switches and skips their values', async () => {
+  for (const tee of ['tee -Append run.log', 'Tee-Object -Append run.log', 'tee -Encoding utf8 -Append run.log', 'Tee-Object -Append -FilePath run.log']) {
+    const [run] = await readRuns(`codex exec "review" 2>&1 | ${tee} > $null`, 'D:/repo', read, 'PowerShell')
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+  const [run] = await readRuns('codex exec "review" 2>&1 | tee -Variable result > $null', 'D:/repo', read, 'PowerShell')
+  expect([run?.output, run?.append, run?.toCall]).toEqual([undefined, undefined, undefined])
+})
+
+test('PowerShell tee skips common valued parameters and accepts LiteralPath', async () => {
+  for (const flag of ['ErrorAction', 'WarningAction', 'InformationAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutVariable', 'OutBuffer', 'PipelineVariable', 'InputObject']) {
+    const [run] = await readRuns(`codex exec review 2>&1 | Tee-Object -${flag} Stop -Append run.log > $null`, 'D:/repo', read, 'PowerShell')
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+  const [run] = await readRuns('codex exec review 2>&1 | Tee-Object -ErrorAction Stop -LiteralPath run.log -Append > $null', 'D:/repo', read, 'PowerShell')
+  expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+})
+
+test('PowerShell tee skips common parameter aliases and leaves the path after inline values', async () => {
+  for (const [name, alias, value] of [
+    ['ErrorAction', 'ea', 'Stop'], ['WarningAction', 'wa', 'Stop'], ['InformationAction', 'infa', 'Stop'],
+    ['ErrorVariable', 'ev', 'errors'], ['WarningVariable', 'wv', 'warnings'], ['InformationVariable', 'iv', 'info'],
+    ['OutVariable', 'ov', 'output'], ['OutBuffer', 'ob', '1'], ['PipelineVariable', 'pv', 'item'],
+  ]) {
+    for (const option of [`-${alias} ${value}`, `-${alias}:${value}`, `-${name}:${value}`]) {
+      const [run] = await readRuns(`codex exec review 2>&1 | Tee-Object ${option} -Append run.log > $null`, 'D:/repo', read, 'PowerShell')
+      expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+    }
+  }
+})

@@ -101,8 +101,8 @@ declare module 'claude-code' {
       keepWarm: boolean
       // The map's agents the person opened (true) or closed (false); one not here is open while it or one below it runs.
       opened: Record<string, boolean>
-      // Whether the map shows the finished agents it otherwise folds into a count.
-      showFinished: boolean
+      // How many finished agents beyond the three newest the map shows.
+      finishedShown: number
     }
   }
 }

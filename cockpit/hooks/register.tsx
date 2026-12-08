@@ -2,13 +2,11 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
-import { COLORS, sessionBody } from './rows'
+import { COLORS, glyphBar, sessionBody } from './rows'
 import { findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
 import {
   agentParts,
-  bar,
-  filled,
   cacheRow,
   cacheView,
   clockTime,
@@ -20,6 +18,7 @@ import {
   glyphs,
   groups,
   GUTTER,
+  FINISHED_PAGE,
   hitsRow,
   isEnded,
   KEEP_ALIVE,
@@ -63,7 +62,7 @@ const IDLE: Warm = { busy: false, pings: 0 }
 const warm = atom({ plugin: 'cockpit', key: 'warm' } as const, IDLE)
 const keepWarm = atom({ plugin: 'cockpit', key: 'keepWarm' } as const, false)
 const opened = atom({ plugin: 'cockpit', key: 'opened' } as const, {})
-const showFinished = atom({ plugin: 'cockpit', key: 'showFinished' } as const, false)
+const finishedShown = atom({ plugin: 'cockpit', key: 'finishedShown' } as const, 0)
 // The switch is one preference for the computer: every session reads it from the store shared across sessions.
 const SWITCH = 'keepWarm'
 
@@ -118,6 +117,7 @@ const last = { gauges: '', agents: '' }
 let windowReadAt = 0
 // The desktop modules that failed in this pane: the engine draws it again, and those parts are drawn as text instead.
 const faulted = new Set<string>()
+const drawingRetries = new Map<string, number>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
@@ -163,8 +163,17 @@ type Call = { id: string; agentId?: string; description?: string; startedAt: num
 const sameOutput = (a?: string, b?: string) => a !== undefined && b !== undefined && outputKey(a) === outputKey(b)
 const taskOutput = (r: Agent, path?: string): Agent =>
   !r.toCall || path === undefined || (r.family === 'codex' && r.shared) ? r : r.outputPath === undefined ? { ...r, outputPath: path } : { ...r, callOutputPath: path }
-const readPath = (r: Agent) => r.callOutputPath ?? (r.outputFileShared ? undefined : r.outputPath)
-const readFrom = (r: Agent) => r.callOutputPath === undefined ? r.outputFrom ?? 0 : 0
+const readPath = (r: Agent) => (r.outputFileShared ? undefined : r.outputPath) ?? r.callOutputPath
+const readFrom = (r: Agent, path: string) => sameOutput(path, r.outputPath) ? r.outputFrom ?? 0 : 0
+async function outputStat($: EngineInterface, r: Agent, path: string) {
+  try {
+    return { path, ...await $.fs.stat(path) }
+  } catch (e) {
+    // A tee whose named file is absent can still have its separate captured output.
+    if (r.callOutputPath === undefined || sameOutput(path, r.callOutputPath)) throw e
+    return { path: r.callOutputPath, ...await $.fs.stat(r.callOutputPath) }
+  }
+}
 // Read the same byte window each time; the filesystem returns decoded text, whose string length need not be byte length.
 const readMark = ($: EngineInterface, path: string, from: number, window: 'head' | 'tail') => {
   const length = Math.min(window === 'head' ? 512 : 64, from)
@@ -182,11 +191,11 @@ async function appendStart($: EngineInterface, path: string, size: number, from:
   return from
 }
 
-// A new append and any still-running writer of its file cannot safely read that file again.
+// Overlapping writers of one file cannot safely read that file again.
 function addCards(list: Agent[], next: Agent[]): Agent[] {
   const shared = new Set<string>()
   for (const r of next) {
-    if (r.outputFrom === undefined || r.endedAt !== undefined) continue
+    if (r.endedAt !== undefined) continue
     for (const other of list) {
       if (other.endedAt === undefined && sameOutput(r.outputPath, other.outputPath)) {
         shared.add(r.id)
@@ -196,7 +205,7 @@ function addCards(list: Agent[], next: Agent[]): Agent[] {
   }
   // A tee can still read its separate call output; suppress its shared named file while that output is not available.
   return [...list, ...next].map(r => shared.has(r.id)
-    ? r.toCall ? { ...r, outputFileShared: true as const } : { ...r, outputShared: true as const }
+    ? r.toCall ? { ...r, outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : { ...r, outputShared: true as const }
     : r)
 }
 const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
@@ -290,16 +299,31 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
     unwatch(watch)
     await reread($, watch)
   }
-  // Only a call with one Codex run may attribute its shown header; it supersedes any earlier file header.
+  // Only a call with one Codex run may attribute its shown header. A named, unshared file written by that run
+  // takes precedence when it has a session header; the combined output can contain other commands' headers.
   const shown = [out?.stderr, out?.stdout].filter((s): s is string => typeof s === 'string').join('\n')
   const head = shown.includes('session id:') ? codexHeader(shown) : {}
+  const mine = ((await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []).filter(r => ofThis(r) && r.family === 'codex')
+  const candidate = mine.length === 1 && mine[0]?.toCall ? mine[0] : undefined
+  let own: ReturnType<typeof codexHeader> | undefined
+  if (candidate?.outputPath !== undefined && !candidate.outputFileShared && !candidate.outputShared) {
+    const path = candidate.outputPath
+    const stat = await $.fs.stat(path).catch(() => undefined)
+    if (stat && stat.mtimeMs >= candidate.startedAt && stat.mtimeMs <= now + SKEW) {
+      const offset = await appendStart($, path, stat.size, candidate.outputFrom ?? 0, candidate)
+      own = codexHeader(await $.fs.read(path, { offset, length: HEAD }).catch(() => ''))
+    }
+  }
   await update($, runs, list => {
     const mine = list.filter(r => ofThis(r) && r.family === 'codex')
-    const only = mine.length === 1 && mine[0]?.toCall && head.session !== undefined ? mine[0] : undefined
+    const only = mine.length === 1 && mine[0]?.toCall ? mine[0] : undefined
     return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => {
       if (r !== only) return r
-      // A session file linked by an earlier header belongs to that session, not the one the call names.
-      return withHeader(r.session === head.session ? r : { ...r, sessionPath: undefined, sessionSize: undefined }, head)
+      // The read may have overlapped a new writer: a now-shared file no longer belongs to this run alone.
+      const preferred = own?.session !== undefined && candidate !== undefined && r.id === candidate.id && sameOutput(r.outputPath, candidate.outputPath) && !r.outputFileShared && !r.outputShared ? own : head
+      if (preferred.session === undefined) return r
+      // A session file linked by an earlier header belongs to that session, not the one the selected header names.
+      return withHeader(r.session === preferred.session ? r : { ...r, sessionPath: undefined, sessionSize: undefined }, preferred)
     }))
   })
   await confirm($)
@@ -335,7 +359,9 @@ async function confirm($: EngineInterface) {
     const written = at !== undefined && at >= r.startedAt - SKEW && (r.endedAt === undefined || at <= r.endedAt + SKEW)
     const call = ofCall(r.id.replace(/:\d+$/, ''))
     const writers = list.filter(o => sameOutput(o.outputPath, path) && call(o))
-    if (!written || stat === undefined || !writers.some(o => o.family !== r.family)) {
+    // An appended fallback cannot be classified by the preceding, unconditional writer's header.
+    const outsideAppend = r.outputFrom !== undefined && writers.some(o => !o.conditional && o.family !== r.family)
+    if (!written || stat === undefined || outsideAppend || !writers.some(o => o.family !== r.family)) {
       if (written || r.endedAt !== undefined) decided.set(r.id, { same: sameRun(r), ran: written })
       continue
     }
@@ -391,21 +417,21 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   return watchSession($, linked, path).catch(() => linked)
 }
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
-  const { size, mtimeMs } = await $.fs.stat(outputPath)
+  const { path, size, mtimeMs } = await outputStat($, r, outputPath)
   if (mtimeMs < r.startedAt - SKEW) return r
-  const from = readFrom(r)
-  const start = await appendStart($, outputPath, size, from, r)
+  const from = readFrom(r, path)
+  const start = await appendStart($, path, size, from, r)
   if (start === from && (size === r.outputSize || size <= start)) return r
   if (start !== from) r = { ...r, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
-  if (size === 0) return { ...r, outputSize: size }
+  if (size === 0) return { ...r, outputSize: sameOutput(path, outputPath) ? size : undefined }
   // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over
   // with another session. The header of the session the card has is not applied again once that session's file is
   // linked, so a model the file named since stays; the file logs a resume on another model as a turn of its own.
-  const head = codexHeader(await $.fs.read(outputPath, { offset: start, length: HEAD }))
+  const head = codexHeader(await $.fs.read(path, { offset: start, length: HEAD }))
   const card = head.session !== undefined && head.session === r.session && r.sessionPath !== undefined ? r : withHeader(r, head)
   const offset = Math.max(start, size - TAIL)
-  const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
-  return { ...card, activity, outputSize: size }
+  const activity = codexActivity(await $.fs.read(path, { offset, length: size - offset })) ?? r.activity
+  return { ...card, activity, outputSize: sameOutput(path, outputPath) ? size : undefined }
 }
 
 // A running run's session file: its model, effort and latest step from the file's end, read when it grew.
@@ -452,15 +478,15 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
   try {
     const output = readPath(r)
     if (r.session === undefined && r.family === 'codex' && !r.outputShared && output !== undefined) {
-      const { size, mtimeMs } = await $.fs.stat(output)
+      const { path, size, mtimeMs } = await outputStat($, r, output)
       if (mtimeMs < r.startedAt - SKEW) {
         settled.add(v)
         return done
       }
-      const from = readFrom(r)
-      const start = await appendStart($, output, size, from, r)
+      const from = readFrom(r, path)
+      const start = await appendStart($, path, size, from, r)
       if (start !== from) done = { ...done, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
-      done = withHeader(done, codexHeader(await $.fs.read(output, { offset: start, length: HEAD })))
+      done = withHeader(done, codexHeader(await $.fs.read(path, { offset: start, length: HEAD })))
     }
     if (done.session === undefined || done.resumable === false || done.shared) {
       settled.add(v)
@@ -768,7 +794,17 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('ui.fault', ($, e, next) => {
-    if (e.requestId === PANE) faulted.add(e.element)
+    if (e.requestId === PANE) {
+      faulted.add(e.element)
+      const retries = drawingRetries.get(e.element) ?? 0
+      if (retries < 3) {
+        drawingRetries.set(e.element, retries + 1)
+        $.clock.after(60_000, () => {
+          faulted.delete(e.element)
+          $.ui.invalidate('ui.render')
+        })
+      }
+    }
     return next(e)
   })
 
@@ -792,11 +828,7 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={2}>
         {cache && (
           <Box flexDirection="row" gap={1}>
-            {/* One glyph for both parts, the empty part dim: a Mac font draws ▱ taller than ▰. */}
-            <Text>
-              <Text color={cache.tone}>{'▰'.repeat(filled(cache.share))}</Text>
-              <Text dimColor>{'▰'.repeat(8 - filled(cache.share))}</Text>
-            </Text>
+            {glyphBar(Text, cache.share, 8, cache.tone)}
             <Text dimColor>{cache.short}</Text>
             {isOn && (willPing ? <Text color={cache.tone}>↻ warm</Text> : <Text dimColor>↻ warm</Text>)}
           </Box>
@@ -823,7 +855,8 @@ export const register: Register = on => {
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
     const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
-    const { shown, folded, foldable } = mapRows(all, await read($, opened), await read($, showFinished))
+    const { shown, folded, foldable } = mapRows(all, await read($, opened), await read($, finishedShown))
+    const beyond = foldable - folded
     const summary = mapSummary(all)
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
@@ -845,11 +878,7 @@ export const register: Register = on => {
     const asText = () =>
       sessionBody(els, [...(kept ? [cacheRow(kept, now, renewal)] : []), ...figures.rows], figures.wakes, {
         shareOf: r => r.share,
-        bar: (r, share) => (
-          <Text color={r.tone} wrap="clip" maxLines={1}>
-            {bar(share, across)}
-          </Text>
-        ),
+        bar: (r, share) => glyphBar(Text, share, across, r.tone === 'error' && e.surface === 'desktop' ? COLORS.full : r.tone),
         rule: () => (
           <Text color={COLORS.rule} wrap="clip" maxLines={1}>
             {'─'.repeat(across)}
@@ -911,7 +940,7 @@ export const register: Register = on => {
                   <Box flexDirection="row">
                     {toggle(r)}
                     <Text dimColor>{r.prefix}</Text>
-                    <Text color={isDone ? (a.status === 'completed' ? 'success' : 'inactive') : COLOR[a.family]}>
+                    <Text color={isDone ? (a.status === 'completed' ? 'success' : a.status === 'failed' ? 'error' : 'inactive') : COLOR[a.family]}>
                       {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
                     </Text>
                     <Text wrap="truncate-end">
@@ -939,9 +968,14 @@ export const register: Register = on => {
             })}
           </Box>
         )}
-        {foldable > 0 && (
-          <Button key="finished" dimColor onPress={() => update($, showFinished, isOn => !isOn)}>
-            {folded > 0 ? `Show ${folded} more finished` : 'Hide older finished'}
+        {folded > 0 && (
+          <Button key="finished-more" dimColor onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}>
+            {`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
+          </Button>
+        )}
+        {beyond > 0 && (
+          <Button key="finished-hide" dimColor onPress={() => update($, finishedShown, () => 0)}>
+            Hide older finished
           </Button>
         )}
       </Box>
@@ -951,7 +985,7 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {/* The Keep warm setting: its name and what it does, the switch at the right. One preference for every
               session on this computer. The desktop draws the switch and the figures live, in modules of their own;
-              one that fails is drawn as text from then on. */}
+              one that fails is drawn as text until its retry, up to three times. */}
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
             <Box flexDirection="column" flexShrink={1}>
               <Text>Keep warm</Text>

@@ -310,7 +310,7 @@ test('each agent row is its own drawing: its card, the tree lines through it, it
       agent('bad', { family: 'codex', type: 'Codex', status: 'failed', exitCode: 1, startedAt: NOW - 8 * MIN, endedAt: NOW - MIN }),
     ],
     {},
-    false,
+    0,
   )
   const drawn = shown.map(r => rowSvg(r, NOW, 560))
   const of = (id: string) => {
@@ -367,14 +367,14 @@ test('the map opens what runs and closes what finished, folds the older finished
   ]
   const ids = (m: ReturnType<typeof mapRows>) => m.shown.map(r => `${'  '.repeat(r.depth)}${r.agent.id}${r.isOpen ? ' open' : ''}`)
   // A finished agent stays open while one below it runs; of the five finished leaves the three that ended last stay.
-  const docked = mapRows(agents, {}, false)
+  const docked = mapRows(agents, {}, 0)
   expect([docked.folded, docked.foldable]).toEqual([2, 2])
   expect(ids(docked)).toEqual(['p open', '  c open', 'd1', 'd2', 'd3', 'run open'])
-  expect(mapRows(agents, {}, true).shown.length).toBe(8)
+  expect(mapRows(agents, {}, 2).shown.length).toBe(8)
   // The person's choice wins: closing p hides the agent it started; opening d1 shows its details.
-  expect(ids(mapRows(agents, { p: false, d1: true }, false))).toEqual(['p', 'd1 open', 'd2', 'd3', 'run open'])
+  expect(ids(mapRows(agents, { p: false, d1: true }, 0))).toEqual(['p', 'd1 open', 'd2', 'd3', 'run open'])
   // A branch ends at its last shown agent, not at one folded away.
-  expect(mapRows(agents.slice(0, 7), {}, false).shown.at(-1)?.prefix).toBe('└─ ')
+  expect(mapRows(agents.slice(0, 7), {}, 0).shown.at(-1)?.prefix).toBe('└─ ')
 
   expect(mapSummary(agents)).toEqual({ text: '2 running · 6 finished' })
   expect(mapSummary(agents.filter(a => a.id === 'p' || a.id === 'd1'))).toEqual({ text: 'All 2 finished ✓', tone: 'success' })
@@ -391,6 +391,17 @@ test('the map opens what runs and closes what finished, folds the older finished
   expect([run.match(/height="12"/g)?.length, run.match(/class="tick"/g)?.length, run.includes('width="496"')]).toEqual([1, 6, true])
 
   expect([viewWidth(70), viewWidth(300), viewWidth(10)]).toEqual([560, 2000, 340])
+})
+
+test('finished agents are revealed in pages of twenty', async () => {
+  const agents = Array.from({ length: 30 }, (_, i) => agent(`f${i}`, {
+    status: 'completed', startedAt: NOW - 60 * MIN, endedAt: NOW - i * MIN,
+  }))
+  const counts = (shownBeyond: number) => {
+    const { shown, folded } = mapRows(agents, {}, shownBeyond)
+    return [shown.length, folded]
+  }
+  expect([counts(0), counts(20), counts(27)]).toEqual([[3, 27], [23, 7], [30, 0]])
 })
 
 test('finished agents stay for the session, up to the ones that ended last; running ones always stay', async () => {
@@ -413,10 +424,10 @@ test('finished agents stay for the session, up to the ones that ended last; runn
   const labels = [...rootSvg('Opus 5.5', 1200, true, tl).source.matchAll(/y="38" text-anchor="middle">([^<]+)</g)].map(m => m[1])
   expect([labels.length >= 7, new Set(labels).size === labels.length, labels.every(l => l === 'now' || /^\d{1,2} [A-Z][a-z]{2}$/.test(l ?? ''))]).toEqual([true, true, true])
   // Beside its bar, a guessed end's duration reads ~ as on its card.
-  const took = (a: typeof week) => rowSvg(mapRows([a], {}, false).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
+  const took = (a: typeof week) => rowSvg(mapRows([a], {}, 0).shown[0]!, NOW, 1200, tl).source.match(/<rect [^>]*\/><text class="s" [^>]*>([^<]+)</)?.[1]
   expect([took(week), took({ ...week, guessed: true })]).toEqual(['24h 00m', '~24h 00m'])
   // A finished bar keeps its family's colour, faded; a failed one turns red.
-  const fill = (a: typeof week) => rowSvg(mapRows([a], {}, false).shown[0]!, NOW, 1200, tl).source.match(/<rect x="[^"]*" y="[^"]*" width="[^"]*" height="12" rx="3" fill="([^"]+)"(?: opacity="([^"]+)")?/)?.slice(1)
+  const fill = (a: typeof week) => rowSvg(mapRows([a], {}, 0).shown[0]!, NOW, 1200, tl).source.match(/<rect x="[^"]*" y="[^"]*" width="[^"]*" height="12" rx="3" fill="([^"]+)"(?: opacity="([^"]+)")?/)?.slice(1)
   expect([fill(week), fill({ ...week, family: 'codex', type: 'Codex' }), fill({ ...week, status: 'failed' }), fill({ ...week, status: 'running', endedAt: undefined })]).toEqual([
     ['#D85A30', '.4'],
     ['#378ADD', '.4'],

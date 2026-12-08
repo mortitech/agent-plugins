@@ -1,5 +1,6 @@
 import type { BoxProps, ElementConstructor, RenderChildren, TextProps } from 'claude-code'
 
+import { filled } from './view'
 import type { GaugeRow, WakeRow } from './view'
 
 // The Session section's colours, as theme names that follow light and dark: the app's accent fill (its own switches'
@@ -22,6 +23,18 @@ export function square(Box: ElementConstructor<BoxProps>, px: number, color: str
   let box = level()
   for (let i = 1; i < px / 2; i++) box = level(box)
   return box
+}
+
+// A bar in block glyphs, where no drawing is: the filled part in its colour, the rest the same glyph dim. One glyph for
+// both, as a Mac font draws ▱ taller than ▰; one colour for both would hide how far the bar is.
+export function glyphBar(Text: ElementConstructor<TextProps>, share: number, width: number, color: TextProps['color']) {
+  const n = filled(share, width)
+  return (
+    <Text wrap="clip" maxLines={1}>
+      <Text color={color}>{'▰'.repeat(n)}</Text>
+      <Text dimColor>{'▰'.repeat(width - n)}</Text>
+    </Text>
+  )
 }
 
 // The elements the Session section is drawn with: the desktop's live module and every other surface share them.

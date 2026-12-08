@@ -581,9 +581,16 @@ function forwardedOutput(next: { part: string; pipe: Pipe } | undefined, ctx: Ct
   let file: Argument | undefined
   let append = false
   if (ctx.shell === 'PowerShell') {
-    const at = args.findIndex(a => /^-FilePath$/i.test(a.value))
+    if (args.some(a => /^-Variable$/i.test(a.value))) return stdout
+    const at = args.findIndex(a => /^-(?:FilePath|LiteralPath)$/i.test(a.value))
     if (at !== -1) file = args[at + 1]
-    else if (args[0] && !args[0].value.startsWith('-')) file = args[0]
+    else for (let i = 0; i < args.length; i++) {
+      const arg = args[i]
+      if (!arg) continue
+      // Only separate-valued parameters consume the next word; -Name:value already carries its value.
+      if (/^-(?:Encoding|ErrorAction|WarningAction|InformationAction|ErrorVariable|WarningVariable|InformationVariable|OutVariable|OutBuffer|PipelineVariable|InputObject|ea|wa|infa|ev|wv|iv|ov|ob|pv)$/i.test(arg.value)) i++
+      else if (!arg.value.startsWith('-')) { file = arg; break }
+    }
     append = args.some(a => /^-Append$/i.test(a.value))
   } else {
     const at = args.findIndex(a => a.value === '--')
@@ -734,7 +741,10 @@ function unwrap(raw: string[], ctx: Ctx): { raw: string[]; cwd: Ctx['cwd']; env:
       if (packageArgs.length !== 1) return null
       const pkg = packageArgs[0]?.value ?? ''
       const m = /^(@openai\/codex|@anthropic-ai\/claude-code)(?:@[\w.+-]+)?$/.exec(pkg)
-      if (!m) return null
+      if (!m) {
+        if (pkg.startsWith('@')) return null
+        break
+      }
       return { raw: [m[1] === '@openai/codex' ? 'codex' : 'claude', ...raw.slice(at + 1)], cwd, env, vars: { ...inherited, ...env }, skipped: at, packageWord: raw[at] === pkg ? pkg : undefined }
     }
   }

@@ -23,9 +23,8 @@ const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n /
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export const firstLine = (s: string) => (s.split('\n', 1)[0] ?? '').trim()
 
-// A gauge in block glyphs: the filled share first.
+// How many of a glyph bar's cells are filled.
 export const filled = (share: number, width = 8) => Math.round(Math.min(1, Math.max(0, share)) * width)
-export const bar = (share: number, width = 8) => '▰'.repeat(filled(share, width)) + '▱'.repeat(width - filled(share, width))
 
 // What keep warm will do for the cache: renew it at `at`, or why it will not while the switch is on.
 export type Renewal = { isOn: boolean; at?: number; why?: string }
@@ -448,6 +447,8 @@ const spans = (parts: Part[], px: number, glyph: number) => {
 }
 // Past this many finished agents the map folds the older ones into a count, until the person shows them.
 export const FOLD_AFTER = 3
+// How many folded finished agents to reveal at a time.
+export const FINISHED_PAGE = 20
 // Finished agents stay on the map for the session: the ones that ended last, up to this many in each list (subagents,
 // shell-started runs), so a session that runs for days stays light. Running agents always stay.
 export const KEEP_FINISHED = 500
@@ -467,8 +468,8 @@ export const TIMELINE_FROM = 960
 export type Shown = Row & { isOpen: boolean; showsKids: boolean }
 // What the map draws. An agent is open, with its details and the agents it started, while the person opened it or,
 // until they choose, while it or one below it runs. Agents under a closed one are left out, and finished agents with
-// none below them past the FOLD_AFTER that ended last fold into a count unless showAll.
-export function mapRows(agents: Agent[], opened: Record<string, boolean>, showAll: boolean) {
+// none below them past the FOLD_AFTER that ended last fold into a count unless shownBeyond includes them.
+export function mapRows(agents: Agent[], opened: Record<string, boolean>, shownBeyond: number) {
   const all = treeRows(agents)
   const kids = new Map<string | undefined, Row[]>()
   for (const r of all) kids.set(r.parentId, [...(kids.get(r.parentId) ?? []), r])
@@ -484,7 +485,7 @@ export function mapRows(agents: Agent[], opened: Record<string, boolean>, showAl
     .filter(r => reached.has(r.agent.id) && isEnded(r.agent) && !kids.has(r.agent.id))
     .sort((a, b) => (b.agent.endedAt ?? 0) - (a.agent.endedAt ?? 0))
     .slice(FOLD_AFTER)
-  const hide = new Set(showAll ? [] : foldable.map(r => r.agent.id))
+  const hide = new Set(foldable.slice(Math.max(0, shownBeyond)).map(r => r.agent.id))
   // Drawn again from what stays, so each branch ends where its last shown agent is.
   const rows = treeRows(agents.filter(a => reached.has(a.id) && !hide.has(a.id)))
   const parents = new Set(rows.map(r => r.parentId))
