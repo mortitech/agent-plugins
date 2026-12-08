@@ -917,6 +917,9 @@ test('Antigravity reads its prompt from standard input when no -p is given, as a
   expect(await findRuns('agy --model gemini-4-neon-high < brief.md', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-high', output: undefined }])
   // A value that looks like a flag is a value: the run still reads standard input.
   expect((await findRuns('agy --settings -p --agent --print', 'D:/repo', read)).map(r => r.family)).toEqual(['antigravity'])
+  // The prompt flags take no option as their prompt; this run read its prompt from standard input with this model.
+  expect(await findRuns('timeout 580 "C:/Users/me/.gemini/bin/agy.exe" --print --model gemini-4-neon-medium --settings s.json --log-file join.log < prompt.txt > join.out', 'D:/repo', read))
+    .toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'medium', launchModel: 'gemini-4-neon-medium', log: 'D:/repo/join.log', output: 'D:/repo/join.out' }])
 })
 
 
@@ -924,12 +927,12 @@ test('Antigravity only treats known subcommands at the first operand and certain
   for (const subcommand of ['acp', 'agent', 'agents', 'changelog', 'conversations', 'help', 'install', 'mcp', 'mic-serve', 'models', 'plugin', 'plugins', 'remote-control', 'update', 'usage']) {
     expect(await findRuns(`agy --model demo ${subcommand}`, 'D:/repo', read)).toEqual([])
   }
-  for (const command of ['agy prompt models', 'agy $OPTS -p x --help', 'agy $OPTS --version', 'agy --future-option value --model demo', 'agy "positional prompt" --model demo', 'agy -p "-h" --model demo']) {
+  for (const command of ['agy prompt models', 'agy $OPTS -p x --help', 'agy $OPTS --version', 'agy --future-option value --model demo', 'agy "positional prompt" --model demo', 'agy -p -- --help']) {
     expect((await findRuns(command, 'D:/repo', read))[0]?.family).toBe('antigravity')
   }
   expect(await findRuns('agy --model demo --help', 'D:/repo', read)).toEqual([])
-  expect(await findRuns('agy -p "--" --help', 'D:/repo', read)).toEqual([])
-  expect(await findRuns('agy -p "--" --model demo-high', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'demo', effort: 'high', launchModel: 'demo-high', output: undefined }])
+  expect(await findRuns('agy -p "-h" --model demo', 'D:/repo', read)).toEqual([])
+  expect(await findRuns('agy -p -- --model demo-high', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: undefined, effort: undefined, output: undefined }])
   expect((await findRuns('agy -p x -- --help', 'D:/repo', read))[0]?.family).toBe('antigravity')
   // A quoted value is the plain name; an unexpanded one is no model, so the log's resolved model shows instead.
   expect(await findRuns('agy -p x --model "gemini-4-neon-xhigh" --effort \'high\'', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-xhigh', launchEffort: 'high', output: undefined }])

@@ -801,7 +801,9 @@ export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'ou
         continue
       }
       if (!VALUED_BY.antigravity.test(flag)) continue
-      const value = inline.length ? inline.join('=') : agyArgs[++k]
+      // The prompt flags take no option as their prompt: `agy --print --model m < brief.md` reads it from standard input.
+      const prompt = /^(?:-p|--print|--prompt)$/.test(flag) && agyArgs[k + 1]?.startsWith('-')
+      const value = inline.length ? inline.join('=') : prompt ? undefined : agyArgs[++k]
       if (/^(?:-i|--prompt-interactive)$/.test(flag)) return null
       else if (flag === '--model') launchModel = plain(value)
       else if (flag === '--effort') launchEffort = plain(value)
