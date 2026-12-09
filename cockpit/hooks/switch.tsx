@@ -98,8 +98,8 @@ const Switch: ClientModule<JsonValue, S> = (props, surface) => {
     <Box width="100%" height="100%" flexDirection="row" justifyContent="flex-end" alignItems="center">
       <Box position="relative" flexShrink={0}>
         <Box {...ROUND} flexDirection="row" alignItems="flex-start" borderColor={COLORS.track} backgroundColor={COLORS.track}>
-          {square(Box, HEIGHT - 2, 'transparent')}
-          {square(Box, TRACK - HEIGHT, 'transparent')}
+          {square(Box, HEIGHT - 2, COLORS.clear)}
+          {square(Box, TRACK - HEIGHT, COLORS.clear)}
         </Box>
         {filled > 0.02 && (
           <Box {...ROUND} position="absolute" top={0} left={0} width={pct(filled * TRACK)} height="100%" borderColor={COLORS.on} backgroundColor={COLORS.on} />

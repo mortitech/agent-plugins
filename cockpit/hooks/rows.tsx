@@ -6,7 +6,9 @@ import type { GaugeRow, WakeRow } from './view'
 // The Session section's colours, as theme names that follow light and dark: the app's accent fill (its own switches'
 // blue when on), the strong border for bar and switch tracks, and the plain border for rules. `full` fills a bar near
 // its limit with the app's own strong red: the desktop draws the `error` theme name as a pale pink.
-export const COLORS = { on: 'rate_limit_fill', track: 'promptBorder', rule: 'promptBorderShimmer', full: '#DC3C3D' } as const
+// `clear` paints nothing: the desktop takes a theme key, hex, rgb() or hsl(), and draws any other word, `transparent`
+// included, in the text colour.
+export const COLORS = { on: 'rate_limit_fill', track: 'promptBorder', rule: 'promptBorderShimmer', full: '#DC3C3D', clear: '#00000000' } as const
 // A bordered Box is how the desktop rounds a shape (a pill on anything thinner than about 24 px); it also pads one,
 // so every rounded shape here sets its padding to 0 and keeps the size it is given.
 export const ROUND = { borderStyle: 'round', padding: 0 } as const
