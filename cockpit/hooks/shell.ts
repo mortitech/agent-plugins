@@ -989,17 +989,19 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
       if (ctx.shell === 'PowerShell' && psAssignment(part, ctx.vars)) continue
       const w = argv.map(a => a.value)
       // A program kept in a variable set from an unknown one (`AGY="$HOME/bin/agy"`, then `"$AGY" -p …`) stays
-      // unexpanded above; the program word alone takes its value, a plain path, so the program is named by its file.
-      const programAt = w.findIndex(v => !isPrefix(v) && program(v) !== 'bunx')
-      const held = ctx.shell === 'Bash' ? /^"?\$(?:(\w+)|\{(\w+)\})"?$/.exec(argv[programAt]?.raw ?? '') : null
+      // unexpanded above. Only to name the run, a quoted program word takes its value when that is a plain path; an
+      // assignment before it is one as written, unquoted.
+      const programAt = argv.findIndex(a => !(/^\w+=/.test(a.raw) || LEAD.has(a.value)) && program(a.value) !== 'bunx')
+      const held = ctx.shell === 'Bash' ? /^"\$(?:(\w+)|\{(\w+)\})"$/.exec(argv[programAt]?.raw ?? '') : null
       const kept = held && variable(ctx.vars, held[1] ?? held[2] ?? '')
-      if (kept?.includes('$') && /^(?:[\w./~:+-]|\$\w+|\$\{\w+\})+$/.test(kept)) w[programAt] = kept
+      const runWords = [...w]
+      if (kept?.includes('$') && /^[\w./~:+-]*$/.test(kept.replace(/\$(?:\w+|\{\w+\})/g, ''))) runWords[programAt] = kept
       if (ctx.shell === 'PowerShell' && /^(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|clv|rv)$/i.test(w[0] ?? '')) {
         forgetVariable(w, ctx.vars)
         continue
       }
       // The words before the first unsure one are the same as written and expanded.
-      const run = runOf(w, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)))
+      const run = runOf(runWords, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)))
       if (run) {
         // Codex writes its header to stderr; Claude writes its answer to stdout.
         const { log, ...details } = run

@@ -432,6 +432,11 @@ test('a program kept in a variable set from an unknown one is still found; the u
   expect(await findRuns('M="$MODEL"; ./run.sh -m "$M"', 'D:/repo', forwards)).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
   expect(await run(`P='x" --model fake "$HOME'; claude -p "$P"`)).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: undefined }])
   expect(await run('P="tag=$HOME"; "$P" codex exec ok')).toEqual([])
+  // Quoted, x=y is the program; unquoted, Bash splits the value at IFS; a shell that only checks syntax runs nothing.
+  expect(await run(`P="$HOME/bin/codex"; 'x=y' "$P" exec ok`)).toEqual([])
+  expect(await run('P="$HOME/bin/codex"; IFS=/; $P exec ok')).toEqual([])
+  expect(await findRuns('S="$HOME/bin/bash"; "$S" -n run.sh', 'D:/repo', async p => (p.endsWith('run.sh') ? 'codex exec ok' : undefined))).toEqual([])
+  expect(await run(`P='$${'ab$'.repeat(40)}!'; "$P" exec ok`)).toEqual([])
   expect(await run('CODEX=$(command -v codex); "$CODEX" exec -m kept ok')).toEqual([])
   expect(await findRuns('TOOL="$HOME/bin/codex" ./job.cmd', 'D:/repo', async p => (p.endsWith('job.cmd') ? '"$TOOL" exec ok' : undefined))).toEqual([])
 })
