@@ -154,6 +154,15 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   const wide = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 150 } })
   expect(String((await wide.find({ type: 'Svg' }))?.props.source)).toContain('>Timeline</text>')
   await wide.unmount()
+  // VS Code draws a Button's label instead of its children, so there the button is the arrow alone, and it still
+  // opens and closes the run.
+  const code = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const arrow = (await code.findAll({ type: 'Button' })).find(b => b.key === runButton)
+  expect([arrow?.props.label, arrow?.text]).toEqual(['▾', '▾'])
+  await code.press({ key: runButton })
+  expect((await code.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.height).toBe(34)
+  await code.press({ key: runButton })
+  await code.unmount()
 
   // The notice ends the run at once, before any turn ends.
   await clock.advance(2 * MIN)

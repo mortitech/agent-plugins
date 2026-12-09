@@ -1008,7 +1008,9 @@ export const register: Register = on => {
       <Box width={GUTTER} flexShrink={0} paddingTop="xs">
         <Button
           key={`open:${r.agent.id}`}
-          label={`${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
+          // shortcut: VS Code (2.1.339) draws a Button's label in place of its children, on one line over the card,
+          // so there the arrow goes without its spoken name; give it back once VS Code draws the children.
+          label={e.surface === 'vscode' ? undefined : `${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
           plain
           dimColor
           onPress={() => update($, opened, m => ({ ...m, [r.agent.id]: !r.isOpen }))}
