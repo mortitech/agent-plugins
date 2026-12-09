@@ -396,7 +396,10 @@ export function expand(s: string, vars: Vars, args?: string[]): string {
       const k = braced ?? plainName ?? ''
       const positional = /^\d+$/.test(k)
       const v = positional ? args === undefined || k === '0' ? undefined : args[Number(k) - 1] ?? null : variable(vars, k)
-      if (v === undefined || (v !== null && /[$\x60\u0001]/.test(v))) return raw
+      // A value may keep references to variables unknown when it was set (`AGY="$HOME/bin/agy"`); a plain reference
+      // puts them in as text, in this one pass. Such a value may be empty, so an operator leaves it unexpanded, as do any
+      // other $, a backtick and a lifted body's mark.
+      if (v === undefined || (v !== null && (/[\x60\u0001]|\$(?!\{?\w)/.test(v) || (op && v.includes('$'))))) return raw
       const missing = v === null || (op?.startsWith(':') && v === '')
       if (!op) return v ?? ''
       if (op?.endsWith('-')) return missing ? fallback ?? raw : v ?? raw

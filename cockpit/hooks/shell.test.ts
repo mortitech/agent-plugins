@@ -415,6 +415,19 @@ test('Bash parameter expansion is the same for flags and redirect targets', asyn
   expect(await run('log=""; codex exec -m kept ok > "${log-default.log}" 2>&1')).toEqual([{ ...card, output: undefined }])
 })
 
+test('a program kept in a variable set from an unknown one is still found; the unknown parts stay unknown', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  expect(await run('AGY="$HOME/.gemini/bin/agy.exe"; MODEL=gemini-4-neon-high; "$AGY" -p x --model "$MODEL" --log-file a.log > out.md')).toEqual([
+    { family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-high', log: 'D:/repo/a.log', output: 'D:/repo/out.md' },
+  ])
+  expect(await run('CODEX="$HOME/bin/codex"; "$CODEX" exec -m kept ok 2> run.log')).toEqual([{ family: 'codex', model: 'kept', effort: undefined, output: 'D:/repo/run.log' }])
+  // What came from the unknown variable names no file and no model, and may be empty for an operator.
+  expect(await run('LOG="$TMP/a.log"; M="$MODEL"; codex exec -m "$M" ok 2> "$LOG"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('LOG="$TMP/a.log"; codex exec -m kept ok 2> "${LOG:-default.log}"')).toEqual([{ family: 'codex', model: 'kept', effort: undefined, output: undefined }])
+  // A substitution's value is not text the reader knows.
+  expect(await run('CODEX=$(command -v codex); "$CODEX" exec -m kept ok')).toEqual([])
+})
+
 test('Windows launcher bodies do not use Bash backslash continuation', async () => {
   const body = 'cd C:\\work\\\ncodex exec -m test ok'
   for (const extension of ['cmd', 'bat', 'ps1']) {
