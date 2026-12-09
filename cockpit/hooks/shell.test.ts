@@ -437,6 +437,8 @@ test('a program kept in a variable set from an unknown one is still found; the u
   expect(await run('P="$HOME/bin/codex"; IFS=/; $P exec ok')).toEqual([])
   expect(await findRuns('S="$HOME/bin/bash"; "$S" -n run.sh', 'D:/repo', async p => (p.endsWith('run.sh') ? 'codex exec ok' : undefined))).toEqual([])
   expect(await run(`P='$${'ab$'.repeat(40)}!'; "$P" exec ok`)).toEqual([])
+  // The program word is empty when it is expanded; a later argument setting P does not change it.
+  expect(await run('unset P; "$P" exec "${P:=$HOME/bin/codex}"')).toEqual([])
   expect(await run('CODEX=$(command -v codex); "$CODEX" exec -m kept ok')).toEqual([])
   expect(await findRuns('TOOL="$HOME/bin/codex" ./job.cmd', 'D:/repo', async p => (p.endsWith('job.cmd') ? '"$TOOL" exec ok' : undefined))).toEqual([])
 })

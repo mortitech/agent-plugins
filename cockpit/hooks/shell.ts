@@ -993,7 +993,8 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
       // assignment before it is one as written, unquoted.
       const programAt = argv.findIndex(a => !(/^\w+=/.test(a.raw) || LEAD.has(a.value)) && program(a.value) !== 'bunx')
       const held = ctx.shell === 'Bash' ? /^"\$(?:(\w+)|\{(\w+)\})"$/.exec(argv[programAt]?.raw ?? '') : null
-      const kept = held && variable(ctx.vars, held[1] ?? held[2] ?? '')
+      // Only while the word itself stayed unexpanded: a later ${P:=…} in the same command may have set P since.
+      const kept = held && argv[programAt]?.value === held[0].slice(1, -1) ? variable(ctx.vars, held[1] ?? held[2] ?? '') : undefined
       const runWords = [...w]
       if (kept?.includes('$') && /^[\w./~:+-]*$/.test(kept.replace(/\$(?:\w+|\{\w+\})/g, ''))) runWords[programAt] = kept
       if (ctx.shell === 'PowerShell' && /^(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|clv|rv)$/i.test(w[0] ?? '')) {
