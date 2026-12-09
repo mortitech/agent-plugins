@@ -388,10 +388,13 @@ test('the desktop draws the switch and the figures live: a press flips the switc
   const context = async () => Number((await pane.find({ type: 'Text', text: /^\d+%$/, in: 'gauges' }))?.text.replace('%', ''))
   expect(await knob()).toEqual({ left: 6, width: 44 })
   expect(await context()).toBe(25)
-  // The desktop draws a colour word it does not know, `transparent` included, in the text colour: a second circle
-  // beside the knob. The switch uses theme keys and hex only.
-  const colours = (await pane.findAll({ type: 'Box', in: 'keepWarm' })).flatMap(b => [b.props.borderColor, b.props.backgroundColor])
-  expect(colours.filter(c => c !== undefined && !/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(String(c)) && !['promptBorder', 'rate_limit_fill'].includes(String(c)))).toEqual([])
+  // The desktop draws a border in a colour word it does not know, `transparent` included, in the text colour: a second
+  // circle beside the knob. The switch uses its theme keys and hex only, off and on.
+  const unknownColours = async () =>
+    (await pane.findAll({ type: 'Box', in: 'keepWarm' }))
+      .flatMap(b => [b.props.borderColor, b.props.backgroundColor])
+      .filter(c => c !== undefined && !/^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(String(c)) && !['promptBorder', 'rate_limit_fill'].includes(String(c)))
+  expect(await unknownColours()).toEqual([])
 
   // A click flips it on and posts the new value, which every session reads; the leading edge goes first, so the
   // knob stretches on its way and settles round.
@@ -403,6 +406,7 @@ test('the desktop draws the switch and the figures live: a press flips the switc
   expect([mid.left > 6 && mid.left < 50, mid.width > 44]).toEqual([true, true])
   await pane.advance(1500)
   expect(await knob()).toEqual({ left: 50, width: 44 })
+  expect(await unknownColours()).toEqual([])
   expect((await pane.find({ type: 'Text', text: /idle session/ }))?.text).toBe("Renews an idle session's cache before it expires")
 
   // Return flips it back; under reduced motion it switches at once.
