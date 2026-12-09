@@ -1,7 +1,7 @@
 import type { ModelUsage } from 'claude-code'
 
 import type { Agent, CacheFigures, Limit, Wake, Warm } from '../types'
-import { UUID } from './shell'
+import { antigravityModel, UUID } from './shell'
 
 export type Tone = 'success' | 'warning' | 'error' | 'inactive'
 
@@ -23,11 +23,8 @@ const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n /
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export const firstLine = (s: string) => (s.split('\n', 1)[0] ?? '').trim()
 
-// A gauge in block glyphs: the filled share first.
-export const bar = (share: number, width = 8) => {
-  const full = Math.round(Math.min(1, Math.max(0, share)) * width)
-  return '▰'.repeat(full) + '▱'.repeat(width - full)
-}
+// How many of a glyph bar's cells are filled.
+export const filled = (share: number, width = 8) => Math.round(Math.min(1, Math.max(0, share)) * width)
 
 // What keep warm will do for the cache: renew it at `at`, or why it will not while the switch is on.
 export type Renewal = { isOn: boolean; at?: number; why?: string }
@@ -170,6 +167,43 @@ export function codexHeader(head: string): { model?: string; effort?: string; se
   }
 }
 
+// Which family ran, from the start of a log that a Codex branch and a Claude CLI branch of one call both write: Codex
+// opens it with its banner and header, or under --json with its thread event, perhaps after warnings; the Claude CLI
+// writes only its answer. While the call runs only Codex's header or event decides; anything else waits for the call's
+// end, when a Codex banner line says Codex started and an empty log or any other text that the Claude CLI ran.
+export function sharedLogFamily(head: string, isOver: boolean, candidates: Agent['family'][] = []): Agent['family'] | undefined {
+  if (codexHeader(head).session !== undefined || /^\{"type":"thread\.started"/m.test(head)) return 'codex'
+  if (candidates.includes('antigravity') && /^[IWEF]\d{4} [\d:.]+\s+\d+\s+\w+\.go:\d+\][^\S\r\n]*Print mode: starting\b/m.test(head)) return 'antigravity'
+  if (!isOver) return undefined
+  return /^(?:OpenAI Codex v[\w.+-]+|Reading prompt from stdin\.\.\.)[^\S\n]*$/m.test(head) ? 'codex' : 'claude'
+}
+
+// Only these fields may leave an Antigravity log; never carry the log's text into a card.
+export type AntigravityLog = { model?: string; effort?: string; resolvedModel?: string; session?: string; started?: true; sending?: true; requests: number; activity: string }
+export function antigravityLog(text: string, previous?: AntigravityLog): AntigravityLog {
+  let state: AntigravityLog = previous ? { ...previous } : { requests: 0, activity: 'starting' }
+  for (const line of text.split(/\r?\n/)) {
+    const message = /^[IWEF]\d{4} [\d:.]+\s+\d+\s+\w+\.go:\d+\]\s*(.*)$/.exec(line)?.[1]
+    if (!message) continue
+    if (/^Print mode: starting\b/.test(message)) {
+      const resolvedModel = /(?:^|[ ,(])model="([\w.:[\]-]+)"/.exec(message)?.[1]
+      const id = /(?:^|[ ,(])conversationID="([\da-f-]+)"/i.exec(message)?.[1]
+      state = { started: true, resolvedModel, ...antigravityModel(resolvedModel), session: id && UUID.test(id) ? id : undefined, requests: 0, activity: 'starting' }
+    }
+    const label = /^Propagating selected model override to backend: label="([\w.-]+(?: [\w.-]+)*)(?: \((Low|Medium|High|XHigh|Max)\))?"/i.exec(message)
+    if (label) {
+      const model = label[1]?.toLowerCase().replace(/ /g, '-')
+      if (!state.resolvedModel) { state.model = model; state.effort = label[2]?.toLowerCase() }
+      else if (state.model === model && state.effort === undefined) state.effort = label[2]?.toLowerCase()
+    }
+    const id = /^Print mode: conversation=([\da-f-]+), sending message/i.exec(message)?.[1]
+    if (id && UUID.test(id)) { state.session = id; state.sending = true; state.requests = 0 }
+    else if (state.sending && message.includes('streamGenerateContent') && message.includes('ResponseID:')) state.requests++
+  }
+  state.activity = state.sending ? `${state.requests} model request${state.requests === 1 ? '' : 's'}` : 'starting'
+  return state
+}
+
 // A Codex run with what its header says. The model its launch asked for is kept as asked while the header names
 // another, and dropped once a retry's header names it again.
 export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agent {
@@ -211,10 +245,13 @@ const MODEL = /^[\w.:-]+$/
 // A Codex file names them in `turn_context` records and logs each step; a Claude transcript names the model on each
 // answer. Only records written between `from` and `until` (the run's start and end, or now) are its own: an earlier
 // run and a later resume write in the same file. The first line of a tail may start mid-record.
-export function sessionTail(family: 'codex' | 'claude', tail: string, from: number, until: number): { model?: string; effort?: string; activity?: string } {
-  const out: { model?: string; effort?: string; activity?: string } = {}
+// The records that can name a model, effort or step; the rest are not parsed.
+const READ = { claude: /"type":"assistant"/, codex: /"type":"(?:turn_context|response_item|event_msg)"/ }
+export function sessionTail(family: 'codex' | 'claude', tail: string, from: number, until: number): { model?: string; effort?: string; activity?: string; isPastStart?: true } {
+  const out: { model?: string; effort?: string; activity?: string; isPastStart?: true } = {}
   const lines = tail.split('\n')
   for (let i = lines.length - 1; i >= 0 && (out.model === undefined || (family === 'codex' && out.activity === undefined)); i--) {
+    if (!READ[family].test(lines[i] ?? '')) continue
     let e: { timestamp?: unknown; type?: string; payload?: Record<string, unknown>; message?: { model?: unknown; role?: unknown } }
     try {
       e = JSON.parse(lines[i] ?? '')
@@ -222,7 +259,12 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
       continue
     }
     const at = Date.parse(String(e?.timestamp))
-    if (!(at >= from && at <= until)) continue
+    // The file is written in order: a record from before the run means the rest above it are too.
+    if (at < from) {
+      out.isPastStart = true
+      break
+    }
+    if (!(at <= until)) continue
     if (family === 'claude') {
       const model = e.type === 'assistant' ? e.message?.model : undefined
       if (typeof model === 'string' && MODEL.test(model)) out.model ??= model
@@ -242,8 +284,8 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
       const input = String(p.input ?? p.arguments)
       // The command an exec tool's code runs (`const r = await tools.exec_command({cmd:"ls", …})`) is the step.
       const cmd = /\bcmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1]
-      const step = firstLine(cmd === undefined ? input.replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '') : unquoted(cmd)) ?? ''
-      out.activity = p.name === 'apply_patch' ? 'editing files' : `running ${clip(step.replace(/^["'[]+/, '').trim(), 60)}`
+      const step = cmd === undefined ? (firstLine(input.replace(/^await\s+|Promise\.allSettled\(\[|^\s*\{"cmd":/g, '')) ?? '').replace(/^["'[]+/, '') : (firstLine(unquoted(cmd)) ?? '')
+      out.activity = p.name === 'apply_patch' ? 'editing files' : `running ${clip(step.trim(), 60)}`
     }
   }
   return out
@@ -324,22 +366,36 @@ export const agentDetail = (a: Agent) =>
   [a.label, isEnded(a) ? (a.exitCode === undefined ? undefined : `exit ${a.exitCode}`) : a.activity].filter(Boolean).join(' · ')
 
 // An agent's model and effort, and the model its launch asked for where another answered.
-export const agentModel = (a: Agent) => [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' ')
+export const agentModel = (a: Agent) => [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' · ')
+// Who runs an agent, first on its card: a subagent of this session, a Claude CLI run or a Codex run.
+export const familyName = (a: Agent) => (a.family === 'codex' ? 'Codex' : a.family === 'antigravity' ? 'Antigravity' : a.type === 'Claude CLI' ? 'Claude CLI' : 'Claude')
+// A subagent's type (Explore, general-purpose), drawn dim after its model; CLI runs have none.
+export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude CLI' ? a.type : '')
 
 // How long a finished agent's prompt cache stays warm: from its last model request on the tier the engine says that
 // request's cache holds, exactly; otherwise an estimate (~) from what is known, its last request or its end, on the
 // session's tier `ttl` for a Claude agent and an hour for a Codex run. With its last context size: a Claude agent's
 // figure counts all its output on top of its last input, so it is at most that (≤).
-export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): { text: string; isWarm: boolean } | undefined {
-  if (!isEnded(a)) return undefined
-  if (a.resumable === false) return { text: 'not resumable', isWarm: false }
+export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
+export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): Warmth | undefined {
+  if (!isEnded(a) || a.family === 'antigravity') return undefined
+  if (a.resumable === false) return { text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' }
   const from = a.lastAt ?? a.endedAt
   if (from === undefined) return undefined
   const isExact = a.lastAt !== undefined && a.ttl !== undefined
-  const until = from + LIFETIME[a.ttl ?? (a.family === 'codex' ? '1h' : ttl)]
+  const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
+  const until = from + LIFETIME[tier]
   const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? `≤${tokens(a.contextTokens, Math.ceil)}` : tokens(a.contextTokens)} ctx` : ''
-  return until > now ? { text: `warm until ${isExact ? '' : '~'}${clockTime(until)}${ctx}`, isWarm: true } : { text: `cold${ctx}`, isWarm: false }
+  if (until <= now) return { text: `cold${ctx}`, textWithoutContext: 'cold', state: 'cold' }
+  // Its last minutes, while a resume still finds the cache: 10 of an hour's cache, 1 of a 5-minute one.
+  const isCooling = until - now <= COOLING[tier]
+  const textWithoutContext = `${isCooling ? 'cooling' : 'warm'} until ${isExact ? '' : '~'}${clockTime(until)}`
+  return { text: `${textWithoutContext}${ctx}`, textWithoutContext, state: isCooling ? 'cooling' : 'warm' }
 }
+const COOLING = { '1h': 10 * MINUTE, '5m': MINUTE }
+// A finished agent's cache as a part of its line: warm green, cooling amber, cold plain, not resumable dim.
+export const warmPart = (w: Warmth): Part =>
+  w.state === 'warm' ? { text: w.text, tone: 'success' } : w.state === 'cooling' ? { text: w.text, tone: 'warning' } : w.state === 'cold' ? { text: w.text } : { text: w.text, dim: true }
 
 // How to continue a finished agent in its own session, on its own model and effort: a Codex or Claude CLI run by its
 // session id, a Claude subagent by SendMessage to its id. It is a command to paste, so it is given only for a session
@@ -348,23 +404,29 @@ const PLAIN = /^[\w.:[\]-]+$/
 export function resumeHint(a: Agent): string | undefined {
   if (!isEnded(a) || a.resumable === false) return undefined
   const isCodex = a.family === 'codex'
-  if (!isCodex && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
+  if (a.family === 'claude' && a.type !== 'Claude CLI') return `SendMessage to ${a.id}`
   if (a.session === undefined || !UUID.test(a.session) || ![a.model, a.effort].every(v => v === undefined || PLAIN.test(v))) return undefined
+  if (a.family === 'antigravity') {
+    const model = a.launchModel ?? a.resolvedModel
+    if (![model, a.launchEffort].every(v => v === undefined || PLAIN.test(v))) return undefined
+    return ['agy --conversation', a.session, model && `--model ${model}`, a.launchEffort && `--effort ${a.launchEffort}`].filter(Boolean).join(' ')
+  }
   return isCodex
     ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
     : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
 }
 
-// One agent's line on the map in parts: type, model and effort (the warning tone where the launch asked for another),
-// state and time, for a finished one how long its cache stays warm (dim once cold), then task and activity.
-export type Part = { text: string; tone?: 'warning' | 'success'; dim?: true }
+// One agent's line on the map in parts: family, model and effort (the warning tone where the launch asked for another),
+// a subagent's kind, state and time, for a finished one how long its cache stays warm, then task and activity.
+export type Part = { text: string; tone?: 'warning' | 'success' | Agent['family']; dim?: true }
 export function agentParts(a: Agent, now: number, ttl?: CacheFigures['ttl']): Part[] {
   const w = warmth(a, now, ttl)
   const parts: Part[] = [
-    { text: a.type },
+    { text: familyName(a), tone: a.family },
     { text: agentModel(a), ...(a.asked ? { tone: 'warning' as const } : {}) },
+    { text: kindOf(a), dim: true },
     { text: agentState(a, now) },
-    ...(w ? [w.isWarm ? { text: w.text, tone: 'success' as const } : { text: w.text, dim: true as const }] : []),
+    ...(w ? [warmPart(w)] : []),
     { text: agentDetail(a) },
   ]
   return parts.filter(p => p.text !== '')
@@ -393,7 +455,7 @@ export function treeRows(agents: Agent[]): Row[] {
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
-const HUE = { claude: '#D85A30', codex: '#378ADD', ended: '#888780', done: '#639922', failed: '#E24B4A' }
+const HUE = { claude: '#D85A30', codex: '#378ADD', antigravity: '#7F77DD', ended: '#888780', done: '#639922', failed: '#E24B4A' }
 // Rough glyph widths of the 13 px and 12 px text, to clip lines before they run past their card.
 const GLYPH = { t: 7.4, s: 6.8 }
 const fit = (s: string, px: number, glyph: number) => clip(s, Math.max(4, Math.floor(px / glyph)))
@@ -404,16 +466,22 @@ const spans = (parts: Part[], px: number, glyph: number) => {
   let left = Math.max(4, Math.floor(px / glyph))
   let out = ''
   for (const [i, p] of parts.entries()) {
-    if (left <= 0) break
-    const text = (i > 0 ? ' · ' : '') + p.text
-    const shown = esc(clip(text, left))
-    left -= text.length
+    // The separator stays plain; only the part takes its tone.
+    if (i > 0) {
+      if (left <= 3) break
+      out += ' · '
+      left -= 3
+    }
+    const shown = esc(clip(p.text, left))
+    left -= p.text.length
     out += p.tone ? `<tspan class="${p.tone}">${shown}</tspan>` : p.dim ? `<tspan class="dim">${shown}</tspan>` : shown
   }
   return out
 }
 // Past this many finished agents the map folds the older ones into a count, until the person shows them.
 export const FOLD_AFTER = 3
+// How many folded finished agents to reveal at a time.
+export const FINISHED_PAGE = 20
 // Finished agents stay on the map for the session: the ones that ended last, up to this many in each list (subagents,
 // shell-started runs), so a session that runs for days stays light. Running agents always stay.
 export const KEEP_FINISHED = 500
@@ -432,9 +500,10 @@ export const TIMELINE_FROM = 960
 
 export type Shown = Row & { isOpen: boolean; showsKids: boolean }
 // What the map draws. An agent is open, with its details and the agents it started, while the person opened it or,
-// until they choose, while it or one below it runs. Agents under a closed one are left out, and finished agents with
-// none below them past the FOLD_AFTER that ended last fold into a count unless showAll.
-export function mapRows(agents: Agent[], opened: Record<string, boolean>, showAll: boolean) {
+// until they choose, while it or one below it runs. Agents under a closed one are left out, and finished agents shown
+// closed (with what they started, all finished) past the FOLD_AFTER that ended last fold into a count unless
+// shownBeyond includes them.
+export function mapRows(agents: Agent[], opened: Record<string, boolean>, shownBeyond: number, now: number, ttl: CacheFigures['ttl'] = '1h') {
   const all = treeRows(agents)
   const kids = new Map<string | undefined, Row[]>()
   for (const r of all) kids.set(r.parentId, [...(kids.get(r.parentId) ?? []), r])
@@ -447,10 +516,13 @@ export function mapRows(agents: Agent[], opened: Record<string, boolean>, showAl
     if (parent === undefined || (reached.has(parent.id) && isOpen(parent))) reached.add(r.agent.id)
   }
   const foldable = all
-    .filter(r => reached.has(r.agent.id) && isEnded(r.agent) && !kids.has(r.agent.id))
+    .filter(r => reached.has(r.agent.id) && isEnded(r.agent) && (!kids.has(r.agent.id) || (!isOpen(r.agent) && !isBusy(r.agent.id))))
     .sort((a, b) => (b.agent.endedAt ?? 0) - (a.agent.endedAt ?? 0))
     .slice(FOLD_AFTER)
-  const hide = new Set(showAll ? [] : foldable.map(r => r.agent.id))
+  const warm = foldable.filter(r => ['warm', 'cooling'].includes(warmth(r.agent, now, ttl)?.state ?? '')).slice(0, FINISHED_PAGE - FOLD_AFTER)
+  const warmIds = new Set(warm.map(r => r.agent.id))
+  const pageable = foldable.filter(r => !warmIds.has(r.agent.id))
+  const hide = new Set(pageable.slice(Math.max(0, shownBeyond)).map(r => r.agent.id))
   // Drawn again from what stays, so each branch ends where its last shown agent is.
   const rows = treeRows(agents.filter(a => reached.has(a.id) && !hide.has(a.id)))
   const parents = new Set(rows.map(r => r.parentId))
@@ -518,14 +590,14 @@ const STYLE =
   'text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}.t{fill:#2C2C2A;font-size:13px;font-weight:500}.s{fill:#5F5E5A;font-size:12px;font-weight:400}' +
   '.card{fill:none;stroke:#D3D1C7}.card.ended{stroke-opacity:.55}.root{stroke:#B4B2A9}.rail{fill:none;stroke:#B4B2A9}' +
   `.ok{fill:none;stroke:${HUE.done};stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.no{fill:none;stroke:${HUE.ended};stroke-width:1.6;stroke-linecap:round}.no.failed{stroke:${HUE.failed}}` +
-  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}.success{fill:#3B6D11}.warning{fill:#BA7517}.dim{fill-opacity:.6}' +
+  '.tick{stroke:#D3D1C7;stroke-dasharray:2 4}.now{stroke:#D85A30}.success{fill:#3B6D11}.warning{fill:#BA7517}.claude{fill:#993C1D}.codex{fill:#185FA5}.antigravity{fill:#534AB7}.dim{fill-opacity:.6}' +
   `.ring{transform-box:fill-box;transform-origin:center;opacity:0;animation:ring 1.6s linear infinite}${RING}` +
   `.kick{transform-box:fill-box;transform-origin:center;animation:kick 1.6s linear infinite}${KICK}` +
   // motion: dash-flow. The link to a running agent streams toward it at a constant speed, two dash periods a
   // second, dash and gap in the library's 3.2 : 2.2 for a 1.5 px line.
   '.flow{fill:none;stroke-width:1.5;stroke-dasharray:4 2.75;animation:flow .5s linear infinite}@keyframes flow{to{stroke-dashoffset:-6.75}}' +
   '@media (prefers-reduced-motion:reduce){.ring{display:none}.kick,.flow{animation:none}.flow{stroke-dasharray:none}}' +
-  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}.success{fill:#97C459}.warning{fill:#EF9F27}}'
+  '@media (prefers-color-scheme:dark){.t{fill:#F1EFE8}.s{fill:#B4B2A9}.card{stroke:#5F5E5A}.root{stroke:#888780}.rail{stroke:#5F5E5A}.tick{stroke:#444441}.success{fill:#97C459}.warning{fill:#EF9F27}.claude{fill:#F0997B}.codex{fill:#85B7EB}.antigravity{fill:#AFA9EC}}'
 const svg = (width: number, height: number, body: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><style>${STYLE}</style>${body}</svg>`
 const cardX = (depth: number) => 40 + Math.min(depth, 4) * 28
@@ -559,23 +631,32 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
   const x = cardX(d)
   const w = treeWidth(width, tl) - x - 4
   const hue = HUE[a.family]
-  const model: Part = { text: [modelName(a.model), a.effort, a.asked && `asked ${a.asked}`].filter(Boolean).join(' · '), ...(a.asked ? { tone: 'warning' as const } : {}) }
+  // The title: family in its colour, model and effort, a subagent's kind dim.
+  const title: Part[] = [{ text: familyName(a), tone: a.family }, { text: agentModel(a), ...(a.asked ? { tone: 'warning' as const } : {}) }, { text: kindOf(a), dim: true as const }].filter(p => p.text !== '')
   const warm = warmth(a, now, ttl)
-  const warmPart: Part | undefined = warm && (warm.isWarm ? { text: warm.text, tone: 'success' } : { text: warm.text, dim: true })
+  const cache = warm && warmPart(warm)
   // The state at the right leaves the left at least LEFT_MIN: a closed card's line trades how long it took for the
   // warm time where both fit, and drops how long it took where even that does not; the open card gives the warm time
   // a line of its own. The timeline and the tip keep both.
   const leaves = (parts: Part[]) => w - 38 - parts.map(p => p.text).join(' · ').length * GLYPH.s >= LEFT_MIN
   const short: Part = { text: agentState(a, now, false) }
   const full: Part = { text: agentState(a, now) }
-  const right: Part[] = !isOpen && warmPart && leaves([short, warmPart]) ? [short, warmPart] : [leaves([full]) ? full : short]
+  const left = [...title, { text: agentDetail(a) }].filter(p => p.text !== '')
+  const fitsLeft = (parts: Part[]) => w - 38 - parts.map(p => p.text).join(' · ').length * GLYPH.s >= left.map(p => p.text).join(' · ').length * GLYPH.s
+  const right: Part[] = !isOpen && warm
+    ? [
+        [short, cache!],
+        [short, { ...cache!, text: warm.textWithoutContext }],
+        [{ ...cache!, text: warm.textWithoutContext }],
+      ].find(fitsLeft) ?? [{ ...cache!, text: warm.textWithoutContext }]
+    : !isOpen && cache && leaves([short, cache]) ? [short, cache] : [leaves([full]) ? full : short]
   const room = w - 38 - right.map(p => p.text).join(' · ').length * GLYPH.s
   const hint = resumeHint(a)
   const details: Part[][] = isOpen
     ? [
-        [model, { text: a.label }],
+        [{ text: a.label }],
         [{ text: ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? '') }],
-        warmPart ? [warmPart] : [],
+        cache ? [cache] : [],
         [{ text: hint ?? '' }],
         [{ text: a.outputPath ? `output ${a.outputPath}` : '' }],
       ]
@@ -600,25 +681,27 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
     ? [0, 1].map(i => `<circle class="ring" cx="${x + 14}" cy="${my}" r="16" fill="none" stroke="${hue}" stroke-width="1.2" vector-effect="non-scaling-stroke" style="animation-delay:${(0.1 + i * 0.14).toFixed(2)}s"/>`).join('') +
       (a.family === 'codex'
         ? `<rect class="kick" x="${x + 10}" y="${my - 4}" width="8" height="8" fill="${hue}"/>`
-        : `<circle class="kick" cx="${x + 14}" cy="${my}" r="4.5" fill="${hue}"/>`)
+        : a.family === 'antigravity'
+          ? `<path class="kick" d="M${x + 14} ${my - 5} l5 5 -5 5 -5 -5 Z" fill="${hue}"/>`
+          : `<circle class="kick" cx="${x + 14}" cy="${my}" r="4.5" fill="${hue}"/>`)
     : a.status === 'completed'
       ? `<path class="ok" d="M${x + 9.5} ${my} l3 3 l5.5 -6"/>`
       : `<path class="no${a.status === 'failed' ? ' failed' : ''}" d="M${x + 10.5} ${my - 3.5} l7 7 m0 -7 l-7 7"/>`
-  const tip = `<title>${esc([a.type, model.text, agentState(a, now), warm?.text, a.label, a.activity, hint, a.outputPath].filter(Boolean).join('\n'))}</title>`
+  const tip = `<title>${esc([title.map(p => p.text).join(' · '), agentState(a, now), warm?.text, a.label, a.activity, hint, a.outputPath].filter(Boolean).join('\n'))}</title>`
   const text = isOpen
-    ? `<text class="t${ended ? ' s' : ''}" x="${x + 26}" y="22">${esc(fit(a.type, room, GLYPH.t))}</text>` +
+    ? `<text class="t${ended ? ' s' : ''}" x="${x + 26}" y="22">${spans(title, room, GLYPH.t)}</text>` +
       details.map((line, i) => `<text class="s" x="${x + 26}" y="${41 + i * 18}">${spans(line, w - 38, GLYPH.s)}</text>`).join('')
-    : `<text class="s" x="${x + 26}" y="18">${spans([{ text: a.type }, model, { text: agentDetail(a) }].filter(p => p.text !== ''), room, GLYPH.s)}</text>`
+    : `<text class="s" x="${x + 26}" y="18">${spans(left, room, GLYPH.s)}</text>`
   let bar = ''
   if (tl) {
     // Drawn at the minute, an agent may have started or ended since: it is held at now.
     const bx0 = at(tl, Math.min(a.startedAt, tl.now))
     const bx1 = Math.max(bx0 + 3, at(tl, Math.min(a.endedAt ?? tl.now, tl.now)))
     const took = `${ended && a.guessed ? '~' : ''}${since((a.endedAt ?? now) - a.startedAt)}`
-    const fill = !ended ? hue : a.status === 'failed' ? HUE.failed : HUE.ended
+    const fill = a.status === 'failed' ? HUE.failed : hue
     bar =
       grid(tl, 0, height) +
-      `<rect x="${bx0}" y="${my - 6}" width="${bx1 - bx0}" height="12" rx="3" fill="${fill}"${ended ? ' opacity=".6"' : ''}/>` +
+      `<rect x="${bx0}" y="${my - 6}" width="${bx1 - bx0}" height="12" rx="3" fill="${fill}"${ended ? ` opacity="${a.status === 'failed' ? '.75' : '.4'}"` : ''}/>` +
       (tl.x1 - bx1 > 40 ? `<text class="s" x="${bx1 + 6}" y="${my + 4}">${took}</text>` : '')
   }
   const body =
@@ -639,7 +722,8 @@ export function groups(agents: Agent[]): Group[] {
   }
   return out
 }
-export const glyphs = (g: Group) => (g.family === 'codex' ? '■' : '●').repeat(Math.min(g.count, 4)) + (g.count > 4 ? `+${g.count - 4}` : '')
+export const familyGlyph = (family: Agent['family']) => family === 'codex' ? '■' : family === 'antigravity' ? '◆' : '●'
+export const glyphs = (g: Group) => familyGlyph(g.family).repeat(Math.min(g.count, 4)) + (g.count > 4 ? `+${g.count - 4}` : '')
 
 // A plan usage window as a figure: its name, its share used, and when it resets.
 export function limitRow(l: Limit, now: number): GaugeRow {

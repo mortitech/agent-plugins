@@ -81,7 +81,7 @@ const Gauges: ClientModule<JsonValue, S> = (raw, surface) => {
         <Box height="20%" />
         <Box position="relative" flexDirection="column">
           <Box {...ROUND} borderColor={COLORS.track} backgroundColor={COLORS.track}>
-            {square(Box, BAR - 2, COLORS.track)}
+            {square(Box, BAR - 2, COLORS.clear)}
           </Box>
           {share > 0.004 && (
             <Box
@@ -92,8 +92,8 @@ const Gauges: ClientModule<JsonValue, S> = (raw, surface) => {
               left={0}
               width={across(share)}
               height="100%"
-              borderColor={r.tone}
-              backgroundColor={r.tone}
+              borderColor={r.tone === 'error' ? COLORS.full : r.tone}
+              backgroundColor={r.tone === 'error' ? COLORS.full : r.tone}
             />
           )}
           {r.tick !== undefined && (

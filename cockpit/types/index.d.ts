@@ -31,7 +31,7 @@ export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil
 export type Agent = {
   id: string
   parentId?: string
-  family: 'claude' | 'codex'
+  family: 'claude' | 'codex' | 'antigravity'
   type: string
   model?: string
   effort?: string
@@ -42,8 +42,32 @@ export type Agent = {
   samples: number[]
   // A background Codex run: its task, its output file, what it is doing now, how it ended.
   taskId?: string
+  // An Antigravity run reads only its named log and keeps no raw log text.
+  logPath?: string
+  launchModel?: string
+  launchEffort?: string
+  launchSession?: string
+  resolvedModel?: string
+  logShared?: true
   outputPath?: string
+  // A tee also writes to the task's own output; keep its named file for writer comparisons.
+  callOutputPath?: string
+  // A tee's named file has another writer; its separate call output can still be read.
+  outputFileShared?: true
   outputSize?: number
+  // An appended file's size before the call (or when a new launcher is first read).
+  outputFrom?: number
+  // The fingerprint of the last (up to 64) bytes preceding that offset, to detect a rewritten log.
+  outputMark?: string
+  // The fingerprint of the first (up to 512) bytes, bounded by that offset, including the previous header.
+  outputHeadMark?: string
+  // The run's stream reaches the call's own output.
+  toCall?: true
+  // More than one run writes this stream: do not read its header or activity.
+  outputShared?: true
+  // A run in a branch of the command that may not run (an if/else, a case arm): hidden until its output file is
+  // written during the call, and dropped if the call ends without that.
+  conditional?: true
   activity?: string
   exitCode?: number
   // Its end is a guess, shown with ~: a run's from a turn's close, which no longer listed its task (the task's own
@@ -84,8 +108,8 @@ declare module 'claude-code' {
       keepWarm: boolean
       // The map's agents the person opened (true) or closed (false); one not here is open while it or one below it runs.
       opened: Record<string, boolean>
-      // Whether the map shows the finished agents it otherwise folds into a count.
-      showFinished: boolean
+      // How many finished agents beyond the three newest the map shows.
+      finishedShown: number
     }
   }
 }

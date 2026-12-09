@@ -1,6 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { expand, findRuns, resolve, statements, words } from './shell'
+import { expand, findRuns as readRuns, resolve, statements, words } from './shell'
+
+// Earlier reader tests compare the original fields exactly; the destination metadata is tested separately below.
+const findRuns = async (...args: Parameters<typeof readRuns>) =>
+  (await readRuns(...args)).map(({ append: _append, toCall: _toCall, ...run }) => run)
 
 // The launcher chain one project uses: a batch script, two wrappers, and the one runner that calls codex.
 const S = '/d/code/shop/.runs'
@@ -235,7 +239,7 @@ test('a call for help or the version, and a shell that only checks syntax, start
   // Nor does a word that could still be an option end them, as a variable.
   expect(await families('opt=--exec; zsh -n "$opt" launch.sh')).toEqual(['codex'])
   expect(await families('bash --rcfile cfg -n launch.sh')).toEqual(['codex'])
-  // The -c text is still read with this level's folder and variables, as before.
+  // The -c text starts in this level's folder, with its own shell state.
   const nested: Record<string, string> = { ...launch, 'D:/repo/sub/nested.sh': 'codex exec go\n' }
   expect((await findRuns("dir=sub; bash -c 'cd sub; dir=.'; bash \"$dir/nested.sh\"", 'D:/repo', async path => nested[path])).map(f => f.family)).toEqual(['codex'])
   expect(await families("claude.exe -p --append-system-prompt '' --help review")).toEqual(['claude'])
@@ -302,7 +306,7 @@ test('run cards follow the ordered redirects of the stream the CLI writes', asyn
   expect(await run('claude -p ok > answer.log 2> header.log')).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/answer.log' }])
 })
 
-test('a single run inherits its group redirects in the outer folder', async () => {
+test('runs inherit their group redirects in the outer folder', async () => {
   const run = (command: string) => findRuns(command, 'D:/repo', read)
   const codex = (output?: string) => ({ family: 'codex', model: undefined, effort: undefined, output })
   expect(await run('( cd D:/repo/sub && codex exec ok ) > d.log 2>&1')).toEqual([codex('D:/repo/d.log')])
@@ -310,7 +314,7 @@ test('a single run inherits its group redirects in the outer folder', async () =
   expect(await run('( codex exec ok 2>&1 > answer.log ) > d.log')).toEqual([codex('D:/repo/d.log')])
   expect(await run('( codex exec ok 2> "$UNKNOWN/run.log" ) > d.log 2>&1')).toEqual([codex()])
   expect(await run('echo $(codex exec ok) > outer.log')).toEqual([codex()])
-  expect(await run('( codex exec ok; codex exec again ) > d.log 2>&1')).toEqual([codex(), codex()])
+  expect(await run('( codex exec ok; codex exec again ) > d.log 2>&1')).toEqual([codex('D:/repo/d.log'), codex('D:/repo/d.log')])
 })
 
 test('PowerShell uses literal assignments and case-insensitive variables in log paths', async () => {
@@ -351,13 +355,13 @@ test('PowerShell merges errors into the final success stream', async () => {
   const codex = { family: 'codex', model: undefined, effort: undefined }
   expect(await findRuns(command, 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
   expect(await findRuns(command, 'D:/repo', read)).toEqual([{ ...codex, output: undefined }])
-  expect(await findRuns('codex exec ok 2>&1 | tee current.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: undefined }])
+  expect(await findRuns('codex exec ok 2>&1 | tee current.log', 'D:/repo', read, 'PowerShell')).toEqual([{ ...codex, output: 'D:/repo/current.log' }])
 })
 
 test('Bash pipe-and merges stderr after the stage redirects', async () => {
   const run = (command: string) => findRuns(command, 'D:/repo', read)
   const codex = { family: 'codex', model: undefined, effort: undefined }
-  expect(await run('codex exec ok 2>> stale.log |& tee current.log')).toEqual([{ ...codex, output: undefined }])
+  expect(await run('codex exec ok 2>> stale.log |& tee current.log')).toEqual([{ ...codex, output: 'D:/repo/current.log' }])
   expect(await run('codex exec ok > both.log 2> stale.log |& tee current.log')).toEqual([{ ...codex, output: 'D:/repo/both.log' }])
   expect(await run('codex exec ok 2>> stale.log | tee current.log')).toEqual([{ ...codex, output: 'D:/repo/stale.log' }])
 })
@@ -409,6 +413,34 @@ test('Bash parameter expansion is the same for flags and redirect targets', asyn
   expect(await run('log=$UNKNOWN; codex exec -m kept ok 2> "${log:+default.log}"')).toEqual([{ ...card, output: undefined }])
   expect(await run('log=""; codex exec -m kept ok > "${log:-default.log}" 2>&1')).toEqual([{ ...card, output: 'D:/repo/default.log' }])
   expect(await run('log=""; codex exec -m kept ok > "${log-default.log}" 2>&1')).toEqual([{ ...card, output: undefined }])
+})
+
+test('a program kept in a variable set from an unknown one is still found; the unknown parts stay unknown', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  expect(await run('AGY="$HOME/.gemini/bin/agy.exe"; MODEL=gemini-4-neon-high; "$AGY" -p x --model "$MODEL" --log-file a.log > out.md')).toEqual([
+    { family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-high', log: 'D:/repo/a.log', output: 'D:/repo/out.md' },
+  ])
+  expect(await run('CODEX="$HOME/bin/codex"; "$CODEX" exec -m kept ok 2> run.log')).toEqual([{ family: 'codex', model: 'kept', effort: undefined, output: 'D:/repo/run.log' }])
+  // What came from the unknown variable names no file and no model, and may be empty for an operator.
+  expect(await run('LOG="$TMP/a.log"; M="$MODEL"; codex exec -m "$M" ok 2> "$LOG"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('LOG="$TMP/a.log"; codex exec -m kept ok 2> "${LOG:-default.log}"')).toEqual([{ family: 'codex', model: 'kept', effort: undefined, output: undefined }])
+  // Only the program word takes such a value: never another word, a child shell's text, a value with quotes, spaces
+  // or an =, a substitution's value, or a batch file's text.
+  expect(await run('M="$HOME"; export HOME=wrong; bash -c "codex exec -m $M ok"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('M="$MODEL"; bash -c "MODEL=wrong; codex exec -m $M ok"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  const forwards = async (path: string) => (path.endsWith('run.sh') ? 'MODEL=wrong; codex exec "$@" ok' : undefined)
+  expect(await findRuns('M="$MODEL"; ./run.sh -m "$M"', 'D:/repo', forwards)).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run(`P='x" --model fake "$HOME'; claude -p "$P"`)).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('P="tag=$HOME"; "$P" codex exec ok')).toEqual([])
+  // Quoted, x=y is the program; unquoted, Bash splits the value at IFS; a shell that only checks syntax runs nothing.
+  expect(await run(`P="$HOME/bin/codex"; 'x=y' "$P" exec ok`)).toEqual([])
+  expect(await run('P="$HOME/bin/codex"; IFS=/; $P exec ok')).toEqual([])
+  expect(await findRuns('S="$HOME/bin/bash"; "$S" -n run.sh', 'D:/repo', async p => (p.endsWith('run.sh') ? 'codex exec ok' : undefined))).toEqual([])
+  expect(await run(`P='$${'ab$'.repeat(40)}!'; "$P" exec ok`)).toEqual([])
+  // The program word is empty when it is expanded; a later argument setting P does not change it.
+  expect(await run('unset P; "$P" exec "${P:=$HOME/bin/codex}"')).toEqual([])
+  expect(await run('CODEX=$(command -v codex); "$CODEX" exec -m kept ok')).toEqual([])
+  expect(await findRuns('TOOL="$HOME/bin/codex" ./job.cmd', 'D:/repo', async p => (p.endsWith('job.cmd') ? '"$TOOL" exec ok' : undefined))).toEqual([])
 })
 
 test('Windows launcher bodies do not use Bash backslash continuation', async () => {
@@ -492,4 +524,445 @@ test('path-qualified commands are not PowerShell aliases', async () => {
   const card = { family: 'codex', model: undefined, effort: undefined, name: undefined, output: undefined }
   expect(await findRuns('.\\sv.cmd; ./rv', 'D:/repo', reader, 'PowerShell')).toEqual([card, card])
   expect(paths).toEqual(['D:/repo/sv.cmd', 'D:/repo/rv'])
+})
+
+test('unknown Bash if and elif branches are marked but conditions, later launches and chains are not', async () => {
+  const command = 'if check "$MODE"; then codex exec go 2> a.log; elif check other; then (claude -p go > b.log); else bash launch.sh; fi; codex exec final 2> final.log; cmd && codex exec chained; cmd || claude -p fallback'
+  const runs = await findRuns(command, 'D:/repo', async path => path === 'D:/repo/launch.sh' ? 'claude -p go > c.log' : undefined)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['claude', 'D:/repo/b.log', true], ['claude', 'D:/repo/c.log', true],
+    ['codex', 'D:/repo/final.log', undefined], ['codex', undefined, undefined], ['claude', undefined, undefined],
+  ])
+  expect((await findRuns('if (claude -p check); then codex exec go; fi', 'D:/repo', read)).map(r => r.conditional)).toEqual([undefined, true])
+  // The mark alone cannot distinguish two possible launches that write the very same file.
+  const shared = await findRuns('if check; then codex exec go 2> shared.log; else claude -p go > shared.log; fi', 'D:/repo', read)
+  expect(shared.map(r => [r.output, r.conditional])).toEqual([['D:/repo/shared.log', true], ['D:/repo/shared.log', true]])
+})
+
+test('Bash case marks each arm, including alternatives and optional parentheses, not the following command', async () => {
+  const runs = await findRuns('case "$MODE" in\n (codex|other) codex exec go 2> a.log;;\n claude) claude -p go > b.log;; esac; codex exec final', 'D:/repo', read)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['claude', 'D:/repo/b.log', true], ['codex', undefined, undefined],
+  ])
+  expect((await findRuns('case $(claude -p check) in yes) codex exec go;; esac', 'D:/repo', read)).map(r => r.conditional)).toEqual([undefined, true])
+})
+
+test('PowerShell if, elseif, else and switch arms mark runs even on the same line', async () => {
+  const command = 'if ($mode -eq "codex") { codex exec go *> a.log } elseif ($mode -eq "other") { codex exec other } else { claude -p go > b.log }; switch ($mode) { "codex" { codex exec go }; default { claude -p go } }; codex exec final'
+  const runs = await findRuns(command, 'D:/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', 'D:/repo/a.log', true], ['codex', undefined, true], ['claude', 'D:/repo/b.log', true],
+    ['codex', undefined, true], ['claude', undefined, true], ['codex', undefined, undefined],
+  ])
+})
+
+test('timeout follows the program after its duration and known options, not an unknown option', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  const codex = { family: 'codex', model: 'test-model', effort: undefined, output: 'D:/repo/header.log' }
+  for (const options of ['', '-s TERM -k 5s --preserve-status --foreground -v', '--signal=TERM --kill-after=5s']) {
+    expect(await run(`timeout ${options} 30s codex exec -m test-model go 2> header.log`)).toEqual([codex])
+  }
+  expect(await run('timeout --unknown 30s codex exec go')).toEqual([])
+  expect(await run('timeout 30s codex exec --help')).toEqual([])
+})
+
+test('env handles options and assignments in the child folder without changing the shell folder', async () => {
+  const paths: string[] = []
+  const reader = async (path: string) => (paths.push(path), 'claude -p --model "${MODEL:-fallback}" go > answer.log')
+  const run = (command: string) => findRuns(command, 'D:/repo', reader)
+  const claude = { family: 'claude', model: 'test-model', effort: undefined, name: undefined, output: 'D:/repo/sub/answer.log' }
+  expect(await run('env -i -u UNUSED -C sub MODEL=test-model bash launch.sh; claude -p go > outer.log')).toEqual([
+    claude, { family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/outer.log' },
+  ])
+  expect(await run('MODEL=old env --unset=MODEL --chdir=sub bash launch.sh')).toEqual([{ ...claude, model: 'fallback' }])
+  expect(await run('MODEL=old env -i -C sub bash launch.sh')).toEqual([{ ...claude, model: 'fallback' }])
+  expect(await run('env -C sub claude -p go > outer.log')).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: 'D:/repo/outer.log' }])
+  expect(await run('env --unknown bash launch.sh')).toEqual([])
+  expect(await run('env -i bash -n launch.sh')).toEqual([])
+  expect(paths).toEqual(['D:/repo/sub/launch.sh', 'D:/repo/sub/launch.sh', 'D:/repo/sub/launch.sh'])
+})
+
+test('npx recognizes only the supported CLI packages, with or without versions and yes flags', async () => {
+  const run = (command: string) => findRuns(command, 'D:/repo', read)
+  for (const flags of ['', '-y', '--yes']) for (const version of ['', '@latest', '@1.2.3']) {
+    expect(await run(`npx ${flags} @openai/codex${version} exec -m test-model go 2> header.log`)).toEqual([{ family: 'codex', model: 'test-model', effort: undefined, output: 'D:/repo/header.log' }])
+    expect(await run(`npx ${flags} @anthropic-ai/claude-code${version} -p --model opus go > answer.log`)).toEqual([{ family: 'claude', model: 'opus', effort: undefined, output: 'D:/repo/answer.log' }])
+  }
+  expect(await run('npx --unknown @openai/codex exec go')).toEqual([])
+  expect(await run('npx @other/codex exec go')).toEqual([])
+  expect(await run('npx -y @openai/codex@latest exec --help')).toEqual([])
+  expect(await run('npx --yes @anthropic-ai/claude-code -p --help')).toEqual([])
+})
+
+test('Bash if alternatives do not inherit another arm’s folder', async () => {
+  const runs = await findRuns('if use_codex; then cd backend && codex exec review 2>run.log; else claude -p review >run.log; fi', '/repo', read)
+  expect(runs.map(r => [r.family, r.output, r.conditional])).toEqual([
+    ['codex', '/repo/backend/run.log', true], ['claude', '/repo/run.log', true],
+  ])
+})
+
+test('Bash if alternatives do not inherit another arm’s variables', async () => {
+  const runs = await findRuns('if x; then model=gpt-6-luna; codex exec -m "$model" >a.log 2>&1; else claude -p --model "$model" >b.log; fi', '/repo', read)
+  expect(runs.map(r => [r.family, r.model, r.output, r.conditional])).toEqual([
+    ['codex', 'gpt-6-luna', '/repo/a.log', true], ['claude', undefined, '/repo/b.log', true],
+  ])
+})
+
+test('after a Bash branch only untouched state is known, including nested changes', async () => {
+  const runs = await findRuns('model=old; keep=kept; unset log; if x; then cd backend; if y; then export model=new; log=new.log; fi; else unset model; fi; codex exec -m "$model" 2> "${log:-fallback.log}"; claude -p --model "$keep" >outer.log; codex exec final 2> /repo/absolute.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    [undefined, undefined, undefined], ['kept', undefined, undefined], [undefined, '/repo/absolute.log', undefined],
+  ])
+  const vars = await findRuns('log=old.log; keep=kept.log; if x; then unset log; fi; codex exec final 2> "${log:-fallback.log}"; codex exec final 2> "$keep"', '/repo', read)
+  expect(vars.map(r => r.output)).toEqual([undefined, '/repo/kept.log'])
+})
+
+test('Bash elif restores the preceding arm but keeps condition effects', async () => {
+  const runs = await findRuns('if cd base; then cd first; codex exec go 2>run.log; elif model=other; then claude -p --model "$model" >run.log; else codex exec -m "$model" 2>run.log; fi; claude -p --model "$model" >run.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    [undefined, '/repo/base/first/run.log', true], ['other', '/repo/base/run.log', true], ['other', '/repo/base/run.log', true], ['other', undefined, undefined],
+  ])
+})
+
+test('Bash case arms start from the same state and forget their changes afterwards', async () => {
+  const runs = await findRuns('model=old; case "$MODE" in first) cd backend; model=new; codex exec -m "$model" 2>run.log;; second) claude -p --model "$model" >run.log;; esac; codex exec -m "$model" 2>run.log', '/repo', read)
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    ['new', '/repo/backend/run.log', true], ['old', '/repo/run.log', true], [undefined, undefined, undefined],
+  ])
+})
+
+test('PowerShell if, elseif and else forget changed state after the whole chain', async () => {
+  const runs = await findRuns("$model='old'; $keep='kept'; if ($x) { Set-Location backend; $model='new'; codex exec -m $model 2>run.log } elseif ($y) { Set-Variable -Name model -Value other; claude -p --model $model > run.log } else { claude -p --model $model > run.log }; codex exec -m $model 2>run.log; claude -p --model $keep >run.log", '/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.model, r.output, r.conditional])).toEqual([
+    ['new', '/repo/backend/run.log', true], [undefined, '/repo/run.log', true], ['old', '/repo/run.log', true],
+    [undefined, undefined, undefined], ['kept', undefined, undefined],
+  ])
+})
+
+test('PowerShell switch isolates each arm, including nested branches', async () => {
+  const runs = await findRuns('switch ($x) { first { if ($y) { Set-Location backend }; codex exec go 2>run.log } default { claude -p go > run.log } }; codex exec go 2>run.log', '/repo', read, 'PowerShell')
+  expect(runs.map(r => [r.output, r.conditional])).toEqual([
+    [undefined, true], ['/repo/run.log', true], [undefined, undefined],
+  ])
+})
+
+test('timeout passes known shell variables to a shell command', async () => {
+  const reader = async (path: string) => path === '/repo/jobs/review.sh' ? 'claude -p review >run.log' : undefined
+  const runs = await findRuns('export RUN_DIR=jobs; timeout 60 bash -c \'bash "$RUN_DIR/review.sh"\'', '/repo', reader)
+  expect(runs.map(r => [r.family, r.output])).toEqual([['claude', '/repo/run.log']])
+})
+
+test('env -i clears inherited shell variables in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old; env -i bash -c \'claude -p --model "${MODEL:-fallback}" >run.log\'', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['fallback'])
+})
+
+test('env -u removes only the named variable in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old LOG=run.log; env -u MODEL bash -c \'claude -p --model "${MODEL:-fallback}" >"$LOG"\'', '/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['fallback', '/repo/run.log']])
+})
+
+test('env assignments override inherited shell variables in bash -c', async () => {
+  const runs = await findRuns('export MODEL=old LOG=run.log; env MODEL=new bash -c \'claude -p --model "$MODEL" >"$LOG"\'', '/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['new', '/repo/run.log']])
+})
+
+for (const wrapper of ['', 'timeout 60 ']) {
+  test(`a local assignment after unset is not inherited by ${wrapper}bash -c`, async () => {
+    const runs = await findRuns(`unset REVIEW_MODEL; REVIEW_MODEL=opus; ${wrapper}bash -c 'claude -p --model "\${REVIEW_MODEL:-sonnet}" review >run.log'`, '/repo', read)
+    expect(runs.map(r => [r.model, r.output])).toEqual([['sonnet', '/repo/run.log']])
+  })
+}
+
+test('local variables stay unknown to children but expand in the outer shell', async () => {
+  const runs = await findRuns('MODEL=opus; timeout 60 bash -c \'claude -p --model "$MODEL" review\'; bash -c "claude -p --model $MODEL review"; timeout 60 claude -p --model "$MODEL" review', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual([undefined, 'opus', 'opus'])
+})
+
+test('export marks survive later assignments and export without a value', async () => {
+  for (const declarations of ['export MODEL; MODEL=opus', 'MODEL=opus; export MODEL', 'export MODEL=old; MODEL=opus']) {
+    for (const wrapper of ['', 'timeout 60 ']) {
+      const runs = await findRuns(`${declarations}; ${wrapper}bash -c 'claude -p --model "$MODEL" review'`, '/repo', read)
+      expect(runs.map(r => r.model)).toEqual(['opus'])
+    }
+  }
+})
+
+test('prefix assignments are exported to the child without changing the parent', async () => {
+  for (const wrapper of ['', 'timeout 60 ']) {
+    const runs = await findRuns(`MODEL=old; MODEL=new ${wrapper}bash -c 'claude -p --model "$MODEL" review'; claude -p --model "$MODEL" review`, '/repo', read)
+    expect(runs.map(r => r.model)).toEqual(['new', 'old'])
+  }
+})
+
+test('unset removes the export mark, including for a subsequent assignment', async () => {
+  const runs = await findRuns('export MODEL=opus; unset MODEL; bash -c \'claude -p --model "${MODEL:-sonnet}" review\'; MODEL=opus; timeout 60 bash -c \'claude -p --model "${MODEL:-sonnet}" review\'', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['sonnet', 'sonnet'])
+})
+
+test('set -a exports the assignments made while it is on', async () => {
+  const reader = async (path: string) => path === '/repo/jobs/review.sh' ? 'claude -p review >run.log' : undefined
+  const launcher = await findRuns('set -a; RUN_DIR=jobs; set +a; timeout 60 bash -c \'bash "$RUN_DIR/review.sh"\'', '/repo', reader)
+  expect(launcher.map(r => r.output)).toEqual(['/repo/run.log'])
+  const child = ' bash -c \'claude -p --model "${MODEL:-none}" review\';'
+  // A child shell starts with set -a off: its own assignment stays local.
+  const grandchild = ' set -o allexport; bash -c "MODEL=fast; timeout 60 bash -c \'claude -p --model \\"\\${MODEL:-none}\\" review\'"'
+  const runs = await findRuns('set -euo pipefail -a; MODEL=opus;' + child + ' set +o allexport; MODEL=sonnet;' + child + ' unset MODEL; MODEL=haiku;' + child + grandchild, '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['opus', 'sonnet', 'none', 'none'])
+})
+
+test('set -a in a branch holds only in that branch, and is unknown after it', async () => {
+  const child = 'bash -c \'claude -p --model "${MODEL:-none}" review\''
+  const arms = await findRuns(`if x; then set -a; MODEL=opus; ${child}; else MODEL=opus; ${child}; fi`, '/repo', read)
+  expect(arms.map(r => r.model)).toEqual(['opus', undefined])
+  // Bash runs sonnet when .env is absent; the reader cannot tell, so it names no model rather than opus.
+  const after = await findRuns('unset REVIEW_MODEL; if [ -f .env ]; then set -a; source .env; fi; REVIEW_MODEL=opus; timeout 60 bash -c \'claude -p --model "${REVIEW_MODEL:-sonnet}" review\'', '/repo', read)
+  expect(after.map(r => r.model)).toEqual([undefined])
+})
+
+test('conditional export marks and subshell exports do not leak', async () => {
+  const runs = await findRuns('MODEL=opus; if x; then export MODEL; bash -c \'claude -p --model "$MODEL" review\'; else bash -c \'claude -p --model "$MODEL" review\'; fi; (export MODEL); bash -c \'claude -p --model "$MODEL" review\'; claude -p --model "$MODEL" review', '/repo', read)
+  expect(runs.map(r => r.model)).toEqual(['opus', undefined, undefined, 'opus'])
+})
+
+test('append follows the run stream through redirects and child shells', async () => {
+  for (const [command, shell] of [
+    ['codex exec go 2>> run.log', 'Bash'],
+    [': > run.log; codex exec go 2>> run.log', 'Bash'],
+    ['mkdir -p D:/repo && : > run.log && codex exec go 2>> run.log', 'Bash'],
+    ['if test -f READY; then : >run.log && codex exec go 2>>run.log; fi', 'Bash'],
+    ['codex exec go &>> run.log', 'Bash'],
+    ['codex exec go >> run.log 2>&1', 'Bash'],
+    ['claude -p go >> run.log', 'Bash'],
+    ['claude -p go 2>> run.log >&2', 'Bash'],
+    ['{ codex exec go; } 2>> run.log', 'Bash'],
+    ['( codex exec go ) 2>> run.log', 'Bash'],
+    ["bash -c 'codex exec go' 2>> run.log", 'Bash'],
+    ['codex exec go 2>> run.log', 'PowerShell'],
+    ['codex exec go *>> run.log', 'PowerShell'],
+    ['codex exec go 2>&1 >> run.log', 'PowerShell'],
+    ['claude -p go >> run.log', 'PowerShell'],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+})
+
+test('only streams inherited to the call are toCall', async () => {
+  for (const command of ['codex exec go', 'codex exec go 2>&1 >> run.log', 'claude -p go >&2', '( codex exec go )', "bash -c 'codex exec go'"]) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.append, run?.toCall]).toEqual([undefined, undefined, true])
+  }
+  for (const command of ['codex exec go 2>/dev/null', 'codex exec go |& grep x', 'claude -p go | grep x', 'codex exec go 2> "$UNKNOWN/run.log"', 'codex exec go 2> run.log']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.append, run?.toCall]).toEqual([undefined, undefined])
+  }
+})
+
+test('all runs in a group or child shell keep their inherited destination', async () => {
+  for (const command of ['(codex exec a; codex exec b)', '{ codex exec a; codex exec b; }', "bash -c 'codex exec a; codex exec b'", 'bash launch.sh']) {
+    const reader = async () => 'codex exec a; codex exec b'
+    const call = await readRuns(command, 'D:/repo', reader)
+    expect(call.map(r => r.toCall)).toEqual([true, true])
+    const file = await readRuns(command + ' 2>> run.log', 'D:/repo', reader)
+    expect(file.map(r => [r.output, r.append])).toEqual([['D:/repo/run.log', true], ['D:/repo/run.log', true]])
+  }
+})
+
+test('a piped stream follows tee file output and stdout', async () => {
+  for (const [command, shell, output, append, toCall] of [
+    ['codex exec go 2>&1 | tee run.log', 'Bash', 'D:/repo/run.log', undefined, true],
+    ['codex exec go |& tee -a x.log', 'Bash', 'D:/repo/x.log', true, true],
+    ['codex exec go 2>> stale.log |& tee -ip x.log y.log', 'Bash', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | Tee-Object -FilePath x.log', 'PowerShell', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | tee x.log', 'PowerShell', 'D:/repo/x.log', undefined, true],
+    ['codex exec go 2>&1 | tee run.log > /dev/null', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | grep x', 'Bash', undefined, undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log | cat', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log > actual.log', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee run.log >> actual.log', 'Bash', 'D:/repo/run.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee > actual.log', 'Bash', 'D:/repo/actual.log', undefined, undefined],
+    ['codex exec go 2>&1 | tee >> actual.log', 'Bash', 'D:/repo/actual.log', true, undefined],
+    ['codex exec go 2>&1 | Tee-Object -FilePath x.log > $null', 'PowerShell', 'D:/repo/x.log', undefined, undefined],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual([output, append, toCall])
+  }
+})
+
+test('substitutions capture stdout but inherit the enclosing stderr', async () => {
+  for (const command of ['answer=$(codex exec first)', 'cat <(codex exec first)', 'cat >(codex exec first)']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.toCall]).toEqual([undefined, true])
+  }
+  expect((await readRuns('answer=$(codex exec first); codex exec second', 'D:/repo', read)).map(r => r.toCall)).toEqual([true, true])
+  const [file] = await readRuns('answer=$(codex exec first) 2>> run.log', 'D:/repo', read)
+  expect([file?.output, file?.append, file?.toCall]).toEqual([undefined, undefined, true])
+  expect((await readRuns('answer=$(claude -p first)', 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('only cat without file operands forwards a pipeline', async () => {
+  for (const suffix of ['cat', 'cat -', 'cat -- -', 'cat -u']) {
+    const [run] = await readRuns('codex exec first 2>&1 | ' + suffix, 'D:/repo', read)
+    expect(run?.toCall).toBe(true)
+  }
+  for (const suffix of ['cat earlier.log', 'cat - earlier.log', 'cat > /dev/null', 'cat | grep x']) {
+    const [run] = await readRuns('codex exec first 2>&1 | ' + suffix, 'D:/repo', read)
+    expect(run?.toCall).toBe(undefined)
+  }
+})
+
+test('a background or piped brace group does not change the parent folder or variables', async () => {
+  const reader = async (path: string) => path === 'D:/repo/launch.sh' ? 'codex exec go' : undefined
+  for (const command of ['{ cd sub; } & wait; bash launch.sh', 'cat input | { cd sub; cat; }; bash launch.sh', '{ cd sub; } | cat; bash launch.sh']) {
+    expect((await readRuns(command, 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  }
+  for (const group of ['{ model=changed; } & wait', 'cat input | { model=changed; cat; }', '{ model=changed; } | cat']) {
+    expect((await readRuns('model=kept; ' + group + '; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+  }
+  expect((await readRuns('{ cd sub; model=changed; }; codex exec -m "$model" 2> run.log', 'D:/repo', read)).map(r => [r.model, r.output])).toEqual([['changed', 'D:/repo/sub/run.log']])
+})
+
+test('tee names its first file and also whether its stdout reaches the call', async () => {
+  for (const [command, shell, append] of [
+    ['codex exec first 2>&1 | tee -a run.log other.log', 'Bash', true],
+    ['codex exec first 2>&1 | tee run.log -a other.log', 'Bash', true],
+    ['codex exec first |& tee -ip run.log', 'Bash', undefined],
+    ['codex exec first 2>&1 | Tee-Object -FilePath run.log -Append', 'PowerShell', true],
+    ['codex exec first 2>&1 | Tee-Object -FilePath run.log', 'PowerShell', undefined],
+  ] as const) {
+    const [run] = await readRuns(command, 'D:/repo', read, shell)
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', append, true])
+  }
+  expect((await readRuns("(codex exec first 2>&1 | tee -a run.log) 1>/dev/null", 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('B: a background and-or list isolates every brace group in that list', async () => {
+  const reader = async (path: string) => path === 'D:/repo/launch.sh' ? 'codex exec go' : undefined
+  expect((await readRuns('{ cd sub; make; } && echo built & wait; bash launch.sh', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  expect((await readRuns('model=kept; { model=changed; } || echo failed & wait; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+  expect((await readRuns('{ model=kept; }; { model=changed; } && echo built & wait; codex exec -m "$model" go', 'D:/repo', read))[0]?.model).toBe('kept')
+})
+
+test('F: Bash expands substitutions before the simple command redirects', async () => {
+  for (const command of ['answer=$(codex exec A) 2>/dev/null', 'x=$(codex exec A) true 2>/dev/null', 'x=$(codex exec A) true |& cat']) {
+    const [run] = await readRuns(command, 'D:/repo', read)
+    expect([run?.output, run?.toCall]).toEqual([undefined, true])
+  }
+  expect((await readRuns('{ x=$(codex exec A); } 2>/dev/null', 'D:/repo', read))[0]?.toCall).toBe(undefined)
+})
+
+test('a background and-or list shares its own folder and variables, not the parent shell', async () => {
+  const reader = async (path: string) => path === 'D:/repo/sub/launch.sh' ? 'codex exec go' : undefined
+  expect((await readRuns('{ echo Building; cd sub && make; } && bash launch.sh & wait', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  const runs = await readRuns('model=outer; { cd sub; model=inner; } && codex exec -m "$model" first 2> run.log & wait; codex exec -m "$model" second 2> run.log', 'D:/repo', read)
+  expect(runs.map(r => [r.model, r.output])).toEqual([['inner', 'D:/repo/sub/run.log'], ['outer', 'D:/repo/run.log']])
+})
+
+
+test('an OR fallback can select the launcher, folder and exported variables used later', async () => {
+  const reader = async (path: string) => path === 'D:/repo/review.sh' ? 'codex exec review' : undefined
+  expect((await readRuns('launcher=local.sh; test -f "$launcher" || launcher=review.sh; bash "$launcher"', 'D:/repo', reader)).map(r => r.family)).toEqual(['codex'])
+  const command = `export MODEL=kept; true || { cd backup; export MODEL=backup; codex exec -m "$MODEL" fallback 2>fallback.log; }; bash -c 'codex exec -m "$MODEL" later 2>later.log'`
+  expect((await readRuns(command, 'D:/repo', read)).map(r => [r.model, r.output])).toEqual([['backup', 'D:/repo/backup/fallback.log'], ['backup', 'D:/repo/backup/later.log']])
+})
+
+test('unscoped npx passes through the program after its options', async () => {
+  expect(await findRuns('npx codex exec -m gpt-6-luna "review" 2> run.log', 'D:/repo', read)).toEqual([{ family: 'codex', model: 'gpt-6-luna', effort: undefined, output: 'D:/repo/run.log' }])
+  expect(await findRuns('npx -y claude -p --model opus "review" > run.log', 'D:/repo', read)).toEqual([{ family: 'claude', model: 'opus', effort: undefined, output: 'D:/repo/run.log' }])
+  expect(await findRuns('MODEL=opus; env -C sub npx --yes claude -p --model "$MODEL" --effort high "review" > run.log', 'D:/repo', read)).toEqual([{ family: 'claude', model: 'opus', effort: 'high', output: 'D:/repo/run.log' }])
+})
+
+test('PowerShell tee accepts positional files after switches and skips their values', async () => {
+  for (const tee of ['tee -Append run.log', 'Tee-Object -Append run.log', 'tee -Encoding utf8 -Append run.log', 'Tee-Object -Append -FilePath run.log']) {
+    const [run] = await readRuns(`codex exec "review" 2>&1 | ${tee} > $null`, 'D:/repo', read, 'PowerShell')
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+  const [run] = await readRuns('codex exec "review" 2>&1 | tee -Variable result > $null', 'D:/repo', read, 'PowerShell')
+  expect([run?.output, run?.append, run?.toCall]).toEqual([undefined, undefined, undefined])
+})
+
+test('PowerShell tee skips common valued parameters and accepts LiteralPath', async () => {
+  for (const flag of ['ErrorAction', 'WarningAction', 'InformationAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutVariable', 'OutBuffer', 'PipelineVariable', 'InputObject']) {
+    const [run] = await readRuns(`codex exec review 2>&1 | Tee-Object -${flag} Stop -Append run.log > $null`, 'D:/repo', read, 'PowerShell')
+    expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+  }
+  const [run] = await readRuns('codex exec review 2>&1 | Tee-Object -ErrorAction Stop -LiteralPath run.log -Append > $null', 'D:/repo', read, 'PowerShell')
+  expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+})
+
+test('PowerShell tee skips common parameter aliases and leaves the path after inline values', async () => {
+  for (const [name, alias, value] of [
+    ['ErrorAction', 'ea', 'Stop'], ['WarningAction', 'wa', 'Stop'], ['InformationAction', 'infa', 'Stop'],
+    ['ErrorVariable', 'ev', 'errors'], ['WarningVariable', 'wv', 'warnings'], ['InformationVariable', 'iv', 'info'],
+    ['OutVariable', 'ov', 'output'], ['OutBuffer', 'ob', '1'], ['PipelineVariable', 'pv', 'item'],
+  ]) {
+    for (const option of [`-${alias} ${value}`, `-${alias}:${value}`, `-${name}:${value}`]) {
+      const [run] = await readRuns(`codex exec review 2>&1 | Tee-Object ${option} -Append run.log > $null`, 'D:/repo', read, 'PowerShell')
+      expect([run?.output, run?.append, run?.toCall]).toEqual(['D:/repo/run.log', true, undefined])
+    }
+  }
+})
+
+
+test('Antigravity print runs use stdout and their named log, through the same shell reader', async () => {
+  const bash = '~/.gemini/bin/agy.exe -p "$(cat brief.md)" --model gemini-4-neon-xhigh --mode plan --sandbox --settings s.json --add-dir "D:/x" --output-format text --log-file a.log > out.md 2> err.txt'
+  const expected = { family: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', launchModel: 'gemini-4-neon-xhigh', log: 'D:/repo/a.log', output: 'D:/repo/out.md' }
+  expect(await findRuns(bash, 'D:/repo', read)).toEqual([expected])
+  expect(await findRuns('& "$env:USERPROFILE\\.gemini\\bin\\agy.exe" --prompt "review" --model gemini-4-neon-xhigh --log-file a.log > out.md', 'D:/repo', read, 'PowerShell')).toEqual([expected])
+  expect(await findRuns('bash launch.sh', 'D:/repo', async path => path.endsWith('launch.sh') ? 'if true; then timeout 60 env X=1 agy --print "review" --model gemini-4-neon-xhigh --log-file a.log > out.md & fi' : undefined)).toEqual([{ ...expected, conditional: true }])
+})
+
+test('Antigravity print aliases, effort and conversation options are read as options, not values', async () => {
+  const session = '5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f'
+  for (const flag of ['-r', '--resume', '--conversation']) {
+    expect(await findRuns(`agy ${flag} ${session} --model gemini-4-neon --effort high -p "review"`, 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon', launchEffort: 'high', session, output: undefined }])
+  }
+  for (const flag of ['-c', '--continue']) {
+    expect(await findRuns(`agy ${flag} --print=x --model=gemini-4-neon-preview --log-file="a b.log"`, 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon-preview', effort: undefined, launchModel: 'gemini-4-neon-preview', log: 'D:/repo/a b.log', output: undefined }])
+  }
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    expect((await findRuns(`agy --prompt "x" --model gemini-4-neon-${effort}`, 'D:/repo', read))[0]?.effort).toBe(effort)
+  }
+  expect((await findRuns('agy -p x --model gemini-4-neon-low --effort high', 'D:/repo', read))[0]?.effort).toBe('high')
+  for (const format of ['json', 'stream-json']) {
+    const [run] = await findRuns(`agy -p x --output-format ${format} --log-file out.log > answer.json 2> errors.log`, 'D:/repo', read)
+    expect([run?.output, run?.log]).toEqual(['D:/repo/answer.json', 'D:/repo/out.log'])
+  }
+})
+
+test('Antigravity help, subcommands, interactive prompts and flag-like option values start no run', async () => {
+  for (const command of ['agy -h', 'agy --help', 'agy --version', 'agy help', 'agy models', 'agy conversations list', 'agy usage', 'agy models -p x', 'agy -i "x"', 'agy --prompt-interactive "x"', 'agy -i x -p y', 'agy -p x --help', '~/.gemini/bin/agy.exe --help 2>&1 | grep model', 'timeout 60 ~/.gemini/bin/agy.exe --version', '~/bin/codex exec --help']) {
+    expect(await findRuns(command, 'D:/repo', read)).toEqual([])
+  }
+  expect((await findRuns('agy --settings --help -p x --project --model --model gemini-4-neon', 'D:/repo', read))[0]?.model).toBe('gemini-4-neon')
+})
+
+test('Antigravity reads its prompt from standard input when no -p is given, as a shell call has no terminal', async () => {
+  const session = '6715836f-18ea-41a0-85bd-ed1ee1c6fada'
+  expect(await findRuns(`~/.gemini/bin/agy.exe --conversation ${session} --model gemini-4-neon-xhigh --mode plan --sandbox --settings s.json --add-dir d:/x --output-format text --log-file n.log < brief.md > answer.md`, 'D:/repo', read))
+    .toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', launchModel: 'gemini-4-neon-xhigh', session, log: 'D:/repo/n.log', output: 'D:/repo/answer.md' }])
+  expect(await findRuns('agy --model gemini-4-neon-high < brief.md', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-high', output: undefined }])
+  // A value that looks like a flag is a value: the run still reads standard input.
+  expect((await findRuns('agy --settings -p --agent --print', 'D:/repo', read)).map(r => r.family)).toEqual(['antigravity'])
+  // The prompt flags take no option as their prompt; this run read its prompt from standard input with this model.
+  expect(await findRuns('timeout 580 "C:/Users/me/.gemini/bin/agy.exe" --print --model gemini-4-neon-medium --settings s.json --log-file join.log < prompt.txt > join.out', 'D:/repo', read))
+    .toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'medium', launchModel: 'gemini-4-neon-medium', log: 'D:/repo/join.log', output: 'D:/repo/join.out' }])
+})
+
+
+test('Antigravity only treats known subcommands at the first operand and certain help flags as non-runs', async () => {
+  for (const subcommand of ['acp', 'agent', 'agents', 'changelog', 'conversations', 'help', 'install', 'mcp', 'mic-serve', 'models', 'plugin', 'plugins', 'remote-control', 'update', 'usage']) {
+    expect(await findRuns(`agy --model demo ${subcommand}`, 'D:/repo', read)).toEqual([])
+  }
+  for (const command of ['agy prompt models', 'agy $OPTS -p x --help', 'agy $OPTS --version', 'agy --future-option value --model demo', 'agy "positional prompt" --model demo', 'agy -p -- --help']) {
+    expect((await findRuns(command, 'D:/repo', read))[0]?.family).toBe('antigravity')
+  }
+  expect(await findRuns('agy --model demo --help', 'D:/repo', read)).toEqual([])
+  expect(await findRuns('agy -p "-h" --model demo', 'D:/repo', read)).toEqual([])
+  expect(await findRuns('agy -p -- --model demo-high', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: undefined, effort: undefined, output: undefined }])
+  expect((await findRuns('agy -p x -- --help', 'D:/repo', read))[0]?.family).toBe('antigravity')
+  // A quoted value is the plain name; an unexpanded one is no model, so the log's resolved model shows instead.
+  expect(await findRuns('agy -p x --model "gemini-4-neon-xhigh" --effort \'high\'', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: 'gemini-4-neon', effort: 'high', launchModel: 'gemini-4-neon-xhigh', launchEffort: 'high', output: undefined }])
+  expect(await findRuns('agy -p x --model "$MODEL" --effort $EFFORT', 'D:/repo', read)).toEqual([{ family: 'antigravity', model: undefined, effort: undefined, output: undefined }])
 })

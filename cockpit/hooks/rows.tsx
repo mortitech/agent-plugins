@@ -1,10 +1,14 @@
 import type { BoxProps, ElementConstructor, RenderChildren, TextProps } from 'claude-code'
 
+import { filled } from './view'
 import type { GaugeRow, WakeRow } from './view'
 
 // The Session section's colours, as theme names that follow light and dark: the app's accent fill (its own switches'
-// blue when on), the strong border for bar and switch tracks, and the plain border for rules.
-export const COLORS = { on: 'rate_limit_fill', track: 'promptBorder', rule: 'promptBorderShimmer' } as const
+// blue when on), the strong border for bar and switch tracks, and the plain border for rules. `full` fills a bar near
+// its limit with the app's own strong red: the desktop draws the `error` theme name as a pale pink.
+// `clear` paints nothing. The desktop reads a colour as a theme key, an ANSI name, hex, rgb() or hsl(); a border in any
+// other colour, `transparent` included, takes the text colour.
+export const COLORS = { on: 'rate_limit_fill', track: 'promptBorder', rule: 'promptBorderShimmer', full: '#DC3C3D', clear: '#00000000' } as const
 // A bordered Box is how the desktop rounds a shape (a pill on anything thinner than about 24 px); it also pads one,
 // so every rounded shape here sets its padding to 0 and keeps the size it is given.
 export const ROUND = { borderStyle: 'round', padding: 0 } as const
@@ -21,6 +25,18 @@ export function square(Box: ElementConstructor<BoxProps>, px: number, color: str
   let box = level()
   for (let i = 1; i < px / 2; i++) box = level(box)
   return box
+}
+
+// A bar in block glyphs, where no drawing is: the filled part in its colour, the rest the same glyph dim. One glyph for
+// both, as a Mac font draws ▱ taller than ▰; one colour for both would hide how far the bar is.
+export function glyphBar(Text: ElementConstructor<TextProps>, share: number, width: number, color: TextProps['color']) {
+  const n = filled(share, width)
+  return (
+    <Text wrap="clip" maxLines={1}>
+      <Text color={color}>{'▰'.repeat(n)}</Text>
+      <Text dimColor>{'▰'.repeat(width - n)}</Text>
+    </Text>
+  )
 }
 
 // The elements the Session section is drawn with: the desktop's live module and every other surface share them.

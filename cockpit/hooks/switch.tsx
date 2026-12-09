@@ -92,13 +92,14 @@ const Switch: ClientModule<JsonValue, S> = (props, surface) => {
 
   const filled = Math.min(1, Math.max(0, (s.l.x - INSET) / SPAN))
   // The track's 1 px border round two invisible squares (18 and 16 px) makes it 36 × 20; over it the blue fill, and a
-  // layer that centres the knob (1 px border round a 14 px square) after a spacer as wide as its left edge.
+  // layer that centres the knob (1 px border round a 14 px square) after a spacer as wide as its left edge. The squares
+  // paint nothing: a theme whose track colour has an alpha would stack it once per nested box and draw two circles.
   return (
     <Box width="100%" height="100%" flexDirection="row" justifyContent="flex-end" alignItems="center">
       <Box position="relative" flexShrink={0}>
         <Box {...ROUND} flexDirection="row" alignItems="flex-start" borderColor={COLORS.track} backgroundColor={COLORS.track}>
-          {square(Box, HEIGHT - 2, COLORS.track)}
-          {square(Box, TRACK - HEIGHT, COLORS.track)}
+          {square(Box, HEIGHT - 2, COLORS.clear)}
+          {square(Box, TRACK - HEIGHT, COLORS.clear)}
         </Box>
         {filled > 0.02 && (
           <Box {...ROUND} position="absolute" top={0} left={0} width={pct(filled * TRACK)} height="100%" borderColor={COLORS.on} backgroundColor={COLORS.on} />

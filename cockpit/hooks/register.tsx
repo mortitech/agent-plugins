@@ -2,12 +2,13 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Agent, Gauges, Warm } from '../types'
-import { COLORS, sessionBody } from './rows'
-import { findRuns, stem, UUID } from './shell'
+import { COLORS, glyphBar, sessionBody } from './rows'
+import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
 import {
   agentParts,
-  bar,
+  antigravityLog,
+  familyGlyph,
   cacheRow,
   cacheView,
   clockTime,
@@ -19,6 +20,7 @@ import {
   glyphs,
   groups,
   GUTTER,
+  FINISHED_PAGE,
   hitsRow,
   isEnded,
   KEEP_ALIVE,
@@ -39,6 +41,7 @@ import {
   rowSvg,
   sessionStart,
   sessionTail,
+  sharedLogFamily,
   spark,
   timeline,
   toastDue,
@@ -47,7 +50,7 @@ import {
   warmPlan,
   withHeader,
 } from './view'
-import type { Renewal, SessionProps, Shown } from './view'
+import type { AntigravityLog, Renewal, SessionProps, Shown } from './view'
 
 const gauges = atom({ plugin: 'cockpit', key: 'gauges' } as const, null)
 const effort = atom({ plugin: 'cockpit', key: 'effort' } as const, null)
@@ -61,14 +64,16 @@ const IDLE: Warm = { busy: false, pings: 0 }
 const warm = atom({ plugin: 'cockpit', key: 'warm' } as const, IDLE)
 const keepWarm = atom({ plugin: 'cockpit', key: 'keepWarm' } as const, false)
 const opened = atom({ plugin: 'cockpit', key: 'opened' } as const, {})
-const showFinished = atom({ plugin: 'cockpit', key: 'showFinished' } as const, false)
+const finishedShown = atom({ plugin: 'cockpit', key: 'finishedShown' } as const, 0)
 // The switch is one preference for the computer: every session reads it from the store shared across sessions.
 const SWITCH = 'keepWarm'
 
 const PANE = 'cockpit'
 const TICK = 5_000
+// How far a file's time may sit before a call's start and still be its write: the two clocks round differently.
+const SKEW = 1_000
 const ENDED = new Set(['completed', 'failed', 'killed'])
-const COLOR = { claude: 'claude', codex: 'suggestion' } as const
+const COLOR = { claude: 'claude', codex: 'suggestion', antigravity: 'merged' } as const
 // How much of a Codex run's output file is read on each tick it changed: its header, and its end.
 const HEAD = 4096
 // A command's output can run to tens of kilobytes between two steps.
@@ -114,6 +119,7 @@ const last = { gauges: '', agents: '' }
 let windowReadAt = 0
 // The desktop modules that failed in this pane: the engine draws it again, and those parts are drawn as text instead.
 const faulted = new Set<string>()
+const drawingRetries = new Map<string, number>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
@@ -133,8 +139,11 @@ async function recheck($: EngineInterface, w: Watch) {
       return w.texts.get(path)
     }, w.tool)
     if (JSON.stringify(found) === JSON.stringify(w.found)) return
-    w.found = found
     const ofThis = ofCall(w.id)
+    const previous = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+    // A newly discovered append may already have written its header; starting now leaves it unknown, not the old run's.
+    const nextCards = await cards($, found, w, previous)
+    w.found = found
     // Its task and end are read as the cards go in: the call may have returned, or its notice come, during the read.
     await update($, runs, list => {
       if (w.isDenied) return list
@@ -142,8 +151,8 @@ async function recheck($: EngineInterface, w: Watch) {
       const end = w.ended
         ? { status: w.ended.status, endedAt: w.ended.at, exitCode: w.ended.exitCode }
         : was && { status: was.status, endedAt: was.endedAt, exitCode: was.exitCode, ...(was.guessed ? { guessed: true as const } : {}) }
-      const next = cards(found, w).map(r => ({ ...r, taskId: w.taskId, outputPath: r.outputPath ?? w.outputPath, ...end }))
-      return [...list.filter(r => !ofThis(r)), ...next]
+      const next = nextCards.map(r => ({ ...taskOutput(r, w.outputPath), taskId: w.taskId, ...end }))
+      return addCards(list.filter(r => !ofThis(r)), next)
     })
   } finally {
     w.isReading = false
@@ -153,26 +162,122 @@ const reread = ($: EngineInterface, w: Watch) => (w.reading = w.reading.then(() 
 
 // One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
 type Call = { id: string; agentId?: string; description?: string; startedAt: number }
-const cards = (found: Found[], call: Call): Agent[] =>
-  found.map((f, i) => {
-    const type = f.family === 'codex' ? 'Codex' : 'Claude CLI'
+const sameOutput = (a?: string, b?: string) => a !== undefined && b !== undefined && outputKey(a) === outputKey(b)
+const taskOutput = (r: Agent, path?: string): Agent =>
+  !r.toCall || path === undefined || (r.family === 'codex' && r.shared) ? r : r.outputPath === undefined ? { ...r, outputPath: path } : { ...r, callOutputPath: path }
+const readPath = (r: Agent) => (r.outputFileShared ? undefined : r.outputPath) ?? r.callOutputPath
+const readFrom = (r: Agent, path: string) => sameOutput(path, r.outputPath) ? r.outputFrom ?? 0 : 0
+async function outputStat($: EngineInterface, r: Agent, path: string) {
+  try {
+    return { path, ...await $.fs.stat(path) }
+  } catch (e) {
+    // A tee whose named file is absent can still have its separate captured output.
+    if (r.callOutputPath === undefined || sameOutput(path, r.callOutputPath)) throw e
+    return { path: r.callOutputPath, ...await $.fs.stat(r.callOutputPath) }
+  }
+}
+// Keep fingerprints only: these windows may contain private text from another CLI's log.
+const fingerprint = async (bytes: Uint8Array) =>
+  'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('')
+const readBytes = async ($: EngineInterface, path: string, offset: number, length: number) =>
+  Uint8Array.from(atob((await $.fs.read(path, { as: 'bytes', offset, length })).base64), c => c.charCodeAt(0))
+const readMark = ($: EngineInterface, path: string, from: number, window: 'head' | 'tail') => {
+  const length = Math.min(window === 'head' ? 512 : 64, from)
+  return readBytes($, path, window === 'head' ? 0 : from - length, length).then(fingerprint).catch(() => undefined)
+}
+async function appendStart($: EngineInterface, path: string, size: number, from: number, marks: Pick<Agent, 'outputMark' | 'outputHeadMark'>): Promise<number> {
+  if (size < from) return 0
+  if (from > 0) {
+    const [tail, head] = await Promise.all([
+      marks.outputMark === undefined ? undefined : readMark($, path, from, 'tail'),
+      marks.outputHeadMark === undefined ? undefined : readMark($, path, from, 'head'),
+    ])
+    if ((tail !== undefined && tail !== marks.outputMark) || (head !== undefined && head !== marks.outputHeadMark)) return 0
+  }
+  return from
+}
+
+// Overlapping writers of one file cannot safely read that file again.
+function addCards(list: Agent[], next: Agent[]): Agent[] {
+  const shared = new Set<string>()
+  const logShared = new Set<string>()
+  for (const r of next) {
+    if (r.endedAt !== undefined) continue
+    for (const other of list) {
+      if (other.endedAt === undefined && (sameOutput(r.logPath, other.logPath) || sameOutput(r.logPath, other.outputPath) || sameOutput(r.outputPath, other.logPath))) {
+        logShared.add(r.id)
+        logShared.add(other.id)
+      }
+      if (other.endedAt === undefined && sameOutput(r.outputPath, other.outputPath)) {
+        shared.add(r.id)
+        shared.add(other.id)
+      }
+    }
+  }
+  // A tee can still read its separate call output; suppress its shared named file while that output is not available.
+  return protectLogOutputs([...list, ...next].map(r => shared.has(r.id)
+    ? r.toCall ? { ...r, outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : { ...r, outputShared: true as const }
+    : r).map(r => logShared.has(r.id) ? { ...r, logShared: true as const } : r))
+}
+// A named Antigravity log is not another run's output, even if it was discovered after that run.
+function protectLogOutputs(list: Agent[]): Agent[] {
+  const logs = list.filter(r => r.logPath !== undefined)
+  const overlaps = (r: Agent, o: Agent) => r.id !== o.id && (ofCall(r.id.replace(/:\d+$/, ''))(o) || (r.endedAt === undefined && o.endedAt === undefined))
+  return list.map(r => {
+    // Another run's card marked as sharing an Antigravity log keeps that protection after the log's run ends.
+    const named = (r.logPath === undefined && r.logShared === true) || logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.outputPath))
+    const captured = logs.some(o => overlaps(r, o) && sameOutput(o.logPath, r.callOutputPath))
+    const logShared = r.logPath !== undefined && list.some(o => overlaps(r, o) && sameOutput(o.callOutputPath, r.logPath))
+    if (!named && !captured && !logShared) return r
+    const shares = captured || (named && !r.toCall)
+    const own = shares ? { outputShared: true as const } : named ? { outputFileShared: true as const, outputSize: r.outputFileShared ? r.outputSize : undefined } : {}
+    // A step read before the protection may hold the log's text.
+    const fresh = (shares && !r.outputShared) || (!shares && named && !r.outputFileShared) ? { activity: undefined } : {}
+    return { ...r, ...own, ...fresh, ...(logShared ? { logShared: true as const } : {}) }
+  })
+}
+const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[] = []): Promise<Agent[]> =>
+  Promise.all(found.map(async (f, i) => {
+    const type = f.family === 'codex' ? 'Codex' : f.family === 'antigravity' ? 'Antigravity' : 'Claude CLI'
+    const id = found.length === 1 ? call.id : `${call.id}:${i + 1}`
+    const was = previous.find(r => r.id === id && sameOutput(r.outputPath, f.output))
+    const wasLog = previous.find(r => r.id === id && sameOutput(r.logPath, f.log))
+    const outputFrom = f.append && f.output !== undefined && !found.some(g => sameOutput(g.log, f.output))
+      ? was?.outputFrom ?? (await $.fs.stat(f.output).then(s => s.size, () => 0))
+      : undefined
+    const [outputMark, outputHeadMark] = outputFrom !== undefined && outputFrom > 0 && f.output !== undefined
+      ? was?.outputFrom !== undefined
+        ? [was.outputMark, was.outputHeadMark]
+        : await Promise.all([readMark($, f.output, outputFrom, 'tail'), readMark($, f.output, outputFrom, 'head')])
+      : []
     return {
-      id: found.length === 1 ? call.id : `${call.id}:${i + 1}`,
+      id,
       parentId: call.agentId,
       family: f.family,
       type,
       model: f.model,
       effort: f.effort,
+      ...(f.family === 'antigravity' ? { launchModel: f.launchModel, launchEffort: f.launchEffort, launchSession: f.session } : {}),
       label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
+      ...(f.log ? { logPath: f.log } : {}),
+      ...(wasLog?.logShared || (f.log && found.some(g => g !== f && (sameOutput(f.log, g.log) || (sameOutput(f.log, g.output) && !(f.conditional && g.conditional))))) ? { logShared: true as const } : {}),
+      ...(f.family === 'antigravity' && f.log ? { activity: 'starting' } : {}),
+      ...(outputFrom !== undefined ? { outputFrom } : {}),
+      ...(outputMark !== undefined ? { outputMark } : {}),
+      ...(outputHeadMark !== undefined ? { outputHeadMark } : {}),
+      ...(f.toCall ? { toCall: true as const } : {}),
+      ...(was?.outputFileShared && f.toCall ? { outputFileShared: true as const } : {}),
+      ...(was?.outputShared || (was?.outputFileShared && !f.toCall) || (f.family === 'codex' && found.some(g => g !== f && g.family === 'codex' && sameOutput(f.output, g.output))) ? { outputShared: true as const } : {}),
       status: 'running',
       startedAt: call.startedAt,
       samples: [],
       ...(f.session ? { session: f.session } : {}),
       ...(f.resumable === false ? { resumable: false as const } : {}),
+      ...(f.conditional && (f.output !== undefined || f.log !== undefined) ? { conditional: true as const } : {}),
       ...(found.filter(g => g.family === f.family).length > 1 ? { shared: true as const } : {}),
     }
-  })
+  }))
 
 // A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
 // watched, as it may write them itself.
@@ -194,7 +299,10 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
       }
   if (found.length === 0 && texts.size === 0) return undefined
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
-  if (found.length > 0) await update($, runs, list => [...list, ...cards(found, call)])
+  if (found.length > 0) {
+    const next = await cards($, found, call)
+    await update($, runs, list => addCards(list, next))
+  }
   if (texts.size === 0) return { call }
   const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
@@ -217,37 +325,130 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
   if (out?.backgroundTaskId) {
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
     if (watch) Object.assign(watch, { taskId, outputPath: backgroundOutputPath })
-    // A run's own output file, where the command names one, says more than the task's.
-    return update($, runs, list => list.map(r => (ofThis(r) ? { ...r, taskId, outputPath: r.outputPath ?? backgroundOutputPath } : r)))
+    // Only a sole Codex card may take the task output; multiple runs keep their own named files.
+    return update($, runs, list => protectLogOutputs(list.map(r => (ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r))))
   }
   if (watch) {
     unwatch(watch)
     await reread($, watch)
   }
-  // A foreground Codex run that wrote its header to the call's own output, as the call's only Codex run: what it names.
+  // Only a call with one Codex run may attribute its shown header. A named, unshared file written by that run
+  // takes precedence when it has a session header; the combined output can contain other commands' headers.
   const shown = [out?.stderr, out?.stdout].filter((s): s is string => typeof s === 'string').join('\n')
   const head = shown.includes('session id:') ? codexHeader(shown) : {}
+  const mine = ((await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []).filter(r => ofThis(r) && r.family === 'codex')
+  const candidate = mine.length === 1 && mine[0]?.toCall ? mine[0] : undefined
+  let own: ReturnType<typeof codexHeader> | undefined
+  if (candidate?.outputPath !== undefined && !candidate.outputFileShared && !candidate.outputShared) {
+    const path = candidate.outputPath
+    const stat = await $.fs.stat(path).catch(() => undefined)
+    if (stat && stat.mtimeMs >= candidate.startedAt && stat.mtimeMs <= now + SKEW) {
+      const offset = await appendStart($, path, stat.size, candidate.outputFrom ?? 0, candidate)
+      own = codexHeader(await $.fs.read(path, { offset, length: HEAD }).catch(() => ''))
+    }
+  }
   await update($, runs, list => {
     const mine = list.filter(r => ofThis(r) && r.family === 'codex')
-    const only = mine.length === 1 && mine[0]?.outputPath === undefined && mine[0]?.session === undefined && head.session !== undefined ? mine[0] : undefined
-    return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => (r === only ? withHeader(r, head) : r)))
+    const only = mine.length === 1 && mine[0]?.toCall ? mine[0] : undefined
+    return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => {
+      if (r !== only) return r
+      // The read may have overlapped a new writer: a now-shared file no longer belongs to this run alone.
+      const preferred = own?.session !== undefined && candidate !== undefined && r.id === candidate.id && sameOutput(r.outputPath, candidate.outputPath) && !r.outputFileShared && !r.outputShared ? own : head
+      if (preferred.session === undefined) return r
+      // A session file linked by an earlier header belongs to that session, not the one the selected header names.
+      return withHeader(r.session === preferred.session ? r : { ...r, sessionPath: undefined, sessionSize: undefined }, preferred)
+    }))
   })
+  await confirm($)
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.outputPath, r.model, r.effort, r.session].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.launchModel, r.launchEffort, r.launchSession, r.resolvedModel, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
+
+// A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
+// without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
+// which ran. Each file is read once a pass, so runs that share it are decided alike; branches of one family there both
+// show. A call's end decides its runs at once, before a later call can write the same file.
+async function confirm($: EngineInterface) {
+  const list = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  const decided = new Map<string, { same: string; ran: boolean }>()
+  const times = new Map<string, Promise<{ mtimeMs: number; size: number } | undefined>>()
+  const heads = new Map<string, Promise<string | undefined>>()
+  const checked = new Map<string, { same: string; from: number; offset: number }>()
+  const startOf = async (r: Agent, path: string, size: number) => {
+    const previous = checked.get(r.id)
+    if (previous !== undefined) return previous.offset
+    const from = sameOutput(r.outputPath, path) ? r.outputFrom ?? 0 : 0
+    const offset = await appendStart($, path, size, from, r)
+    checked.set(r.id, { same: sameRun(r), from, offset })
+    return offset
+  }
+  const branchPath = (r: Agent) => r.logPath ?? r.outputPath
+  for (const r of list.filter(r => r.conditional)) {
+    const path = branchPath(r) ?? ''
+    const file = outputKey(path)
+    if (!times.has(file)) times.set(file, $.fs.stat(path).catch(() => undefined))
+    const stat = await times.get(file)
+    const at = stat?.mtimeMs
+    const written = at !== undefined && at >= r.startedAt - SKEW && (r.endedAt === undefined || at <= r.endedAt + SKEW)
+    const call = ofCall(r.id.replace(/:\d+$/, ''))
+    const writers = list.filter(o => sameOutput(branchPath(o), path) && call(o))
+    // An appended fallback cannot be classified by the preceding, unconditional writer's header.
+    const outsideAppend = sameOutput(r.outputPath, path) && r.outputFrom !== undefined && writers.some(o => !o.conditional && o.family !== r.family)
+    if (!written || stat === undefined || outsideAppend || !writers.some(o => o.family !== r.family)) {
+      if (written || r.endedAt !== undefined) decided.set(r.id, { same: sameRun(r), ran: written })
+      continue
+    }
+    // A truncate arm cannot claim an old header if an append arm's original marks are still present. Both arms
+    // classify the bytes written during this call; distinct observed append offsets must agree to classify a truncate arm.
+    const sources = sameOutput(r.outputPath, path) && r.outputFrom !== undefined ? [r] : writers.filter(o => sameOutput(o.outputPath, path) && (o.outputFrom === 0 || o.outputMark !== undefined || o.outputHeadMark !== undefined))
+    const offsets = new Set(await Promise.all(sources.map(o => startOf(o, path, stat.size))))
+    if (offsets.size > 1) continue
+    const offset = offsets.values().next().value ?? 0
+    const key = JSON.stringify([file, offset])
+    if (!heads.has(key)) heads.set(key, $.fs.read(path, { offset, length: HEAD }).catch(() => undefined))
+    const head = await heads.get(key)
+    const family = head === undefined ? undefined : sharedLogFamily(head, r.endedAt !== undefined, writers.map(o => o.family))
+    // The other family's text from a run outside the branches says nothing of this one, which may still run after it
+    // (a fallback): it waits for the call's end, when the log holds the last writer's text.
+    const isOutside = r.endedAt === undefined && list.some(o => !o.conditional && o.family === family && sameOutput(branchPath(o), path) && call(o))
+    if (family !== undefined && (family === r.family || !isOutside)) decided.set(r.id, { same: sameRun(r), ran: family === r.family })
+  }
+  if (decided.size === 0 && ![...checked.values()].some(c => c.offset !== c.from)) return
+  // A card replaced meanwhile (another run, file, model or effort under the same id) waits for the next pass.
+  await update($, runs, now =>
+    now.flatMap(r => {
+      const same = sameRun(r)
+      const c = checked.get(r.id)
+      const card = c?.same === same && c.offset !== c.from ? { ...r, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined } : r
+      const d = decided.get(r.id)
+      if (!r.conditional || d === undefined || d.same !== same) return [card]
+      const { conditional: _, ...sure } = card
+      return d.ran ? [sure] : []
+    }),
+  )
+}
 
 // A running run: a background Codex run's output file first, for the model, effort and session its header names and
 // its latest step, read again if a retry started it over; then, once its session is known, its own session file (not
 // for a run that shares its call with another of its family). A Claude CLI run without a known session writes its
 // answer only at the end, so its file says nothing while it runs.
 async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
+  const output = readPath(r)
+  if (r.family === 'antigravity') {
+    if (!r.logPath || r.logShared || readingLogs.has(logKey(r))) return r
+    if (r.endedAt !== undefined) {
+      const v = version(r)
+      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, r, r.endedAt)
+    }
+    return watchAntigravity($, r, r.logPath)
+  }
   if (r.endedAt !== undefined) {
     const v = version(r)
-    const readable = r.session !== undefined || (r.family === 'codex' && r.outputPath !== undefined)
+    const readable = r.session !== undefined || (r.family === 'codex' && !r.outputShared && output !== undefined)
     return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, r, r.endedAt)
   }
-  const card = r.family === 'codex' && r.outputPath !== undefined ? await watchOutput($, r, r.outputPath) : r
+  const card = r.family === 'codex' && !r.outputShared && output !== undefined ? await watchOutput($, r, output) : r
   if (card.session === undefined || card.resumable === false || card.shared) return card
   // A retry whose header names another session leaves the file of the session before. A session file that cannot be
   // found or read yet leaves what the output said; the next tick tries again.
@@ -257,17 +458,64 @@ async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
   const linked = path === was ? card : { ...rest, sessionPath: path }
   return watchSession($, linked, path).catch(() => linked)
 }
+// Per-card read cursors stay in memory, not in rendered state. The incomplete last record is reread, not stored.
+type LogCursor = { size: number; mtime: number; offset: number; head: string; parsed: AntigravityLog }
+const logCursors = new Map<string, LogCursor>()
+const readingLogs = new Set<string>()
+const logKey = (r: Agent) => JSON.stringify([r.id, r.startedAt, r.logPath, r.launchModel, r.launchEffort, r.launchSession])
+async function watchAntigravity($: EngineInterface, r: Agent, path: string): Promise<Agent> {
+  const key = logKey(r)
+  readingLogs.add(key)
+  try {
+    const { size, mtimeMs } = await $.fs.stat(path)
+    if (mtimeMs < r.startedAt - SKEW || mtimeMs > (r.endedAt ?? Infinity) + SKEW) return r
+    let cursor = logCursors.get(key)
+    if (!cursor || size !== cursor.size || mtimeMs !== cursor.mtime || (r.endedAt !== undefined && cursor.offset < size)) {
+      const head = await readBytes($, path, 0, Math.min(512, size))
+      // A log that shrank, was rewritten at its size, or changed its first bytes is read again from the start.
+      if (cursor && (size < cursor.size || (size === cursor.size && mtimeMs !== cursor.mtime) || await fingerprint(head.subarray(0, Math.min(512, cursor.size))) !== cursor.head)) cursor = undefined
+      const from = cursor?.offset ?? 0
+      const added: Uint8Array[] = []
+      let length = 0
+      for (let at = from; at < size;) {
+        const bytes = await readBytes($, path, at, Math.min(1_048_576, size - at))
+        if (bytes.length === 0) break
+        added.push(bytes)
+        length += bytes.length
+        at += bytes.length
+      }
+      const bytes = new Uint8Array(length)
+      let at = 0
+      for (const part of added) { bytes.set(part, at); at += part.length }
+      const complete = r.endedAt === undefined ? bytes.lastIndexOf(10) + 1 : bytes.length
+      const parsed = antigravityLog(new TextDecoder().decode(bytes.subarray(0, complete)), cursor?.parsed)
+      cursor = { size, mtime: mtimeMs, offset: from + complete, head: await fingerprint(head), parsed }
+      logCursors.set(key, cursor)
+    }
+    const { model, effort } = antigravityModel(r.launchModel, r.launchEffort)
+    const parsed = cursor.parsed
+    const next = { model: model ?? parsed.model, effort: effort ?? parsed.effort, session: parsed.session ?? r.launchSession, resolvedModel: r.launchModel === undefined ? parsed.resolvedModel : undefined, activity: parsed.activity }
+    return (Object.keys(next) as (keyof typeof next)[]).every(k => r[k] === next[k]) ? r : { ...r, ...next }
+  } finally {
+    readingLogs.delete(key)
+  }
+}
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
-  const { size } = await $.fs.stat(outputPath)
-  if (size === r.outputSize) return r
+  const { path, size, mtimeMs } = await outputStat($, r, outputPath)
+  if (mtimeMs < r.startedAt - SKEW) return r
+  const from = readFrom(r, path)
+  const start = await appendStart($, path, size, from, r)
+  if (start === from && (size === r.outputSize || size <= start)) return r
+  if (start !== from) r = { ...r, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
+  if (size === 0) return { ...r, outputSize: sameOutput(path, outputPath) ? size : undefined }
   // The header is in the first few hundred bytes, read whenever the file changed: a retry may have started it over
   // with another session. The header of the session the card has is not applied again once that session's file is
   // linked, so a model the file named since stays; the file logs a resume on another model as a turn of its own.
-  const head = codexHeader(await $.fs.read(outputPath, { length: HEAD }))
+  const head = codexHeader(await $.fs.read(path, { offset: start, length: HEAD }))
   const card = head.session !== undefined && head.session === r.session && r.sessionPath !== undefined ? r : withHeader(r, head)
-  const offset = Math.max(0, size - TAIL)
-  const activity = codexActivity(await $.fs.read(outputPath, { offset, length: size - offset })) ?? r.activity
-  return { ...card, activity, outputSize: size }
+  const offset = Math.max(start, size - TAIL)
+  const activity = codexActivity(await $.fs.read(path, { offset, length: size - offset })) ?? r.activity
+  return { ...card, activity, outputSize: sameOutput(path, outputPath) ? size : undefined }
 }
 
 // A running run's session file: its model, effort and latest step from the file's end, read when it grew.
@@ -286,8 +534,8 @@ async function readSession($: EngineInterface, r: Agent, path: string, size: num
   for (let length = ROLLOUT; ; length *= 4) {
     const offset = Math.max(0, size - length)
     const text = await $.fs.read(path, { offset, length: size - offset })
-    const { model, effort, activity } = sessionTail(r.family, text, r.startedAt, r.endedAt ?? Infinity)
-    if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK) continue
+    const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, r.endedAt ?? Infinity)
+    if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
     const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
     return { card, activity, text }
@@ -312,7 +560,23 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
   settling.add(v)
   let done = r
   try {
-    if (r.session === undefined && r.family === 'codex' && r.outputPath !== undefined) done = withHeader(r, codexHeader(await $.fs.read(r.outputPath, { length: HEAD })))
+    if (r.family === 'antigravity') {
+      const card = await watchAntigravity($, r, r.logPath!)
+      if (card === r) settled.add(v)
+      return card
+    }
+    const output = readPath(r)
+    if (r.session === undefined && r.family === 'codex' && !r.outputShared && output !== undefined) {
+      const { path, size, mtimeMs } = await outputStat($, r, output)
+      if (mtimeMs < r.startedAt - SKEW) {
+        settled.add(v)
+        return done
+      }
+      const from = readFrom(r, path)
+      const start = await appendStart($, path, size, from, r)
+      if (start !== from) done = { ...done, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
+      done = withHeader(done, codexHeader(await $.fs.read(path, { offset: start, length: HEAD })))
+    }
     if (done.session === undefined || done.resumable === false || done.shared) {
       settled.add(v)
       return done
@@ -346,7 +610,7 @@ const dayDir = (root: string, d: Date) => `${root}/sessions/${d.getFullYear()}/$
 // the folder of the local day it started, which its id (a UUIDv7) carries: a resumed session goes on in the file it
 // started. The Claude CLI writes <config>/projects/<the folder it ran in>/<id>.jsonl.
 async function sessionFile($: EngineInterface, family: Agent['family'], id: string): Promise<string | undefined> {
-  if (!UUID.test(id)) return undefined
+  if (!UUID.test(id) || family === 'antigravity') return undefined
   if (family === 'codex') {
     const started = sessionStart(id)
     if (started === undefined) return undefined
@@ -435,19 +699,30 @@ async function refresh($: EngineInterface, readPct?: number) {
     await reread($, w)
   }
 
-  const held: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  await confirm($)
+  const allRuns: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  const held = allRuns.filter(r => !r.conditional)
+  const logKeys = new Set(held.filter(r => r.family === 'antigravity' && r.logPath && !r.logShared && (r.endedAt === undefined || (r.endedAt >= loadedAt && !settled.has(version(r))))).map(logKey))
+  for (const key of logCursors.keys()) if (!logKeys.has(key) && !readingLogs.has(key)) logCursors.delete(key)
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
-  await update($, runs, list => {
+  if (seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length) await update($, runs, list => {
     const kept = keepFinished(
       list.map(r => {
         const w = seen.get(r.id)
         if (w?.from !== sameRun(r)) return r
+        if (r.family === 'antigravity') {
+          if (r.endedAt !== undefined && !w.isFinal) return r
+          const { model, effort, session, resolvedModel, activity } = w.read
+          const card = { ...r, model, effort, session, resolvedModel, activity }
+          if (r.endedAt !== undefined) settled.add(version(r)).add(version(card))
+          return card
+        }
         const { model, effort, session, asked, lastAt, contextTokens } = w.read
         const { asked: _, sessionPath: _linked, ...was } = r
-        const heard = { ...was, model, effort, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
+        const heard = { ...was, model, effort, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
         // its finished read, bounded by that end.
@@ -525,6 +800,16 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
     loadedAt = await $.clock.now()
+    const prior = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+    const oldMarks = new Map<string, string>()
+    for (const r of prior) for (const mark of [r.outputMark, r.outputHeadMark])
+      if (mark !== undefined && !/^sha256:[0-9a-f]{64}$/.test(mark) && !oldMarks.has(mark)) oldMarks.set(mark, await fingerprint(new TextEncoder().encode(mark)))
+    const mark = (m?: string) => (m === undefined ? m : oldMarks.get(m) ?? m)
+    // Cards saved by an earlier version keep no log text and never read an Antigravity run's log as their output. A card
+    // whose output reader is off drops the step it kept: it may hold another run's log, and nothing would refresh it.
+    const readerOff = (r: Agent) => r.logPath === undefined && (r.logShared || r.outputShared || r.outputFileShared) === true
+    if (oldMarks.size || prior.some(r => r.logPath !== undefined || readerOff(r)))
+      await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) }))).map(r => (readerOff(r) ? { ...r, activity: undefined } : r)))
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))
@@ -587,6 +872,7 @@ export const register: Register = on => {
           else await w.reading
         }
         await update($, runs, endRun(isIt, n.status, now, n.exitCode))
+        await confirm($)
       }
     }
     return next(e)
@@ -617,16 +903,26 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('ui.fault', ($, e, next) => {
-    if (e.requestId === PANE) faulted.add(e.element)
+    if (e.requestId === PANE) {
+      faulted.add(e.element)
+      const retries = drawingRetries.get(e.element) ?? 0
+      if (retries < 3) {
+        drawingRetries.set(e.element, retries + 1)
+        $.clock.after(60_000, () => {
+          faulted.delete(e.element)
+          $.ui.invalidate('ui.render')
+        })
+      }
+    }
     return next(e)
   })
 
-  // The row above the prompt: the cache draining, the main model and effort, running agents by model, and the Map button.
+  // The row above the prompt: the cache draining, the main model and effort, running agents by model, and the Cockpit button.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const g = await read($, gauges)
     if (e.props.hasSurvey || g === null) return next(e)
     await read($, minute)
-    const all = [...(await read($, agents)), ...(await read($, runs))]
+    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
     const level = await read($, effort)
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
@@ -641,7 +937,7 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={2}>
         {cache && (
           <Box flexDirection="row" gap={1}>
-            <Text color={cache.tone}>{bar(cache.share)}</Text>
+            {glyphBar(Text, cache.share, 8, cache.tone)}
             <Text dimColor>{cache.short}</Text>
             {isOn && (willPing ? <Text color={cache.tone}>↻ warm</Text> : <Text dimColor>↻ warm</Text>)}
           </Box>
@@ -652,7 +948,7 @@ export const register: Register = on => {
             {glyphs(grp)} {grp.name}
           </Text>
         ))}
-        <Button key="map" label="Map" onPress={() => void openPane($)} />
+        <Button key="map" label="Cockpit" onPress={() => void openPane($)} />
       </Box>
     )
   }).catch(($, e, next) => next(e))
@@ -667,8 +963,14 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
-    const all = [...(await read($, agents)), ...(await read($, runs))]
-    const { shown, folded, foldable } = mapRows(all, await read($, opened), await read($, showFinished))
+    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
+    const finishedCount = await read($, finishedShown)
+    // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
+    // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion. Which finished
+    // agents stay warm on the map is judged at the time the cards are drawn with, so a card never says cold while it stays.
+    const drawnAt = Math.floor(now / MINUTE) * MINUTE
+    const drawsSvg = e.surface !== 'terminal' && 'Svg' in els
+    const { shown, folded } = mapRows(all, await read($, opened), finishedCount, drawsSvg ? drawnAt : now, g?.cache?.ttl)
     const summary = mapSummary(all)
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
@@ -690,11 +992,7 @@ export const register: Register = on => {
     const asText = () =>
       sessionBody(els, [...(kept ? [cacheRow(kept, now, renewal)] : []), ...figures.rows], figures.wakes, {
         shareOf: r => r.share,
-        bar: (r, share) => (
-          <Text color={r.tone} wrap="clip" maxLines={1}>
-            {bar(share, across)}
-          </Text>
-        ),
+        bar: (r, share) => glyphBar(Text, share, across, r.tone === 'error' && e.surface === 'desktop' ? COLORS.full : r.tone),
         rule: () => (
           <Text color={COLORS.rule} wrap="clip" maxLines={1}>
             {'─'.repeat(across)}
@@ -704,15 +1002,15 @@ export const register: Register = on => {
     // Each drawn row is its own drawing beside its button, since a press inside a drawing never reaches the plugin.
     // Sizes are given: left out, the desktop's sandboxed frame shrinks a drawing to a sliver.
     const width = viewWidth(e.props.bodyColumns - GUTTER - 1)
-    // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
-    // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion.
-    const drawnAt = Math.floor(now / MINUTE) * MINUTE
     const tl = timeline(shown.map(r => r.agent), drawnAt, width)
+    // At the top of its row, beside the card's first line, whether the card is open or closed.
     const toggle = (r: Shown) => (
-      <Box width={GUTTER} flexShrink={0}>
+      <Box width={GUTTER} flexShrink={0} paddingTop="xs">
         <Button
           key={`open:${r.agent.id}`}
-          label={`${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
+          // shortcut: VS Code (2.1.339) draws a Button's label in place of its children, on one line over the card,
+          // so there the arrow goes without its spoken name; give it back once VS Code draws the children.
+          label={e.surface === 'vscode' ? undefined : `${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
           plain
           dimColor
           onPress={() => update($, opened, m => ({ ...m, [r.agent.id]: !r.isOpen }))}
@@ -729,14 +1027,14 @@ export const register: Register = on => {
             {summary.text}
           </Text>
         </Box>
-        {e.surface !== 'terminal' && 'Svg' in els ? (
+        {drawsSvg && 'Svg' in els ? (
           <Box flexDirection="column">
             <Box flexDirection="row">
               <Box width={GUTTER} flexShrink={0} />
               <els.Svg {...rootSvg(session, width, shown.length > 0, tl)} isInteractive />
             </Box>
             {shown.map(r => (
-              <Box flexDirection="row">
+              <Box flexDirection="row" alignItems="flex-start">
                 {toggle(r)}
                 <els.Svg {...rowSvg(r, drawnAt, width, tl, g?.cache?.ttl)} isInteractive />
               </Box>
@@ -755,15 +1053,17 @@ export const register: Register = on => {
                   <Box flexDirection="row">
                     {toggle(r)}
                     <Text dimColor>{r.prefix}</Text>
-                    <Text color={isDone ? (a.status === 'completed' ? 'success' : 'inactive') : COLOR[a.family]}>
-                      {isDone ? (a.status === 'completed' ? '✓' : '✕') : a.family === 'codex' ? '■' : '●'}{' '}
+                    <Text color={isDone ? (a.status === 'completed' ? 'success' : a.status === 'failed' ? 'error' : 'inactive') : COLOR[a.family]}>
+                      {isDone ? (a.status === 'completed' ? '✓' : '✕') : familyGlyph(a.family)}{' '}
                     </Text>
                     <Text wrap="truncate-end">
-                      {agentParts(a, now, g?.cache?.ttl).map((p, i) => (
-                        <Text color={p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
-                          {(i > 0 ? ' · ' : '') + p.text}
-                        </Text>
-                      ))}
+                      {/* The separators stay plain; only each part takes its tone. */}
+                      {agentParts(a, now, g?.cache?.ttl).flatMap((p, i) => [
+                        ...(i > 0 ? [<Text dimColor={isDone}> · </Text>] : []),
+                        <Text color={p.tone === 'claude' || p.tone === 'codex' || p.tone === 'antigravity' ? COLOR[p.tone] : p.tone} dimColor={p.dim === true || (isDone && p.tone === undefined)}>
+                          {p.text}
+                        </Text>,
+                      ])}
                       {isDone ? '' : `  ${spark(a.samples)}`}
                     </Text>
                   </Box>
@@ -781,10 +1081,28 @@ export const register: Register = on => {
             })}
           </Box>
         )}
-        {foldable > 0 && (
-          <Button key="finished" dimColor onPress={() => update($, showFinished, isOn => !isOn)}>
-            {folded > 0 ? `Show ${folded} more finished` : 'Hide older finished'}
-          </Button>
+        {/* One quiet line under the last card: how many are folded, then plain text buttons, as the cards' arrows. */}
+        {(folded > 0 || finishedCount > 0) && (
+          <Box flexDirection="row" gap={1}>
+            {folded > 0 && <Text dimColor>{`${folded} older finished ·`}</Text>}
+            {folded > 0 && (
+              <Button
+                key="finished-more"
+                label={`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
+                plain
+                dimColor
+                onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}
+              >
+                {`Show ${Math.min(FINISHED_PAGE, folded)} more`}
+              </Button>
+            )}
+            {folded > 0 && finishedCount > 0 && <Text dimColor>·</Text>}
+            {finishedCount > 0 && (
+              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={() => update($, finishedShown, () => 0)}>
+                {folded > 0 ? 'Hide' : 'Hide older finished'}
+              </Button>
+            )}
+          </Box>
         )}
       </Box>
     )
@@ -793,7 +1111,7 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {/* The Keep warm setting: its name and what it does, the switch at the right. One preference for every
               session on this computer. The desktop draws the switch and the figures live, in modules of their own;
-              one that fails is drawn as text from then on. */}
+              one that fails is drawn as text until its retry, up to three times. */}
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={2}>
             <Box flexDirection="column" flexShrink={1}>
               <Text>Keep warm</Text>
