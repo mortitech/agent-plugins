@@ -424,8 +424,16 @@ test('a program kept in a variable set from an unknown one is still found; the u
   // What came from the unknown variable names no file and no model, and may be empty for an operator.
   expect(await run('LOG="$TMP/a.log"; M="$MODEL"; codex exec -m "$M" ok 2> "$LOG"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
   expect(await run('LOG="$TMP/a.log"; codex exec -m kept ok 2> "${LOG:-default.log}"')).toEqual([{ family: 'codex', model: 'kept', effort: undefined, output: undefined }])
-  // A substitution's value is not text the reader knows.
+  // Only the program word takes such a value: never another word, a child shell's text, a value with quotes, spaces
+  // or an =, a substitution's value, or a batch file's text.
+  expect(await run('M="$HOME"; export HOME=wrong; bash -c "codex exec -m $M ok"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('M="$MODEL"; bash -c "MODEL=wrong; codex exec -m $M ok"')).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  const forwards = async (path: string) => (path.endsWith('run.sh') ? 'MODEL=wrong; codex exec "$@" ok' : undefined)
+  expect(await findRuns('M="$MODEL"; ./run.sh -m "$M"', 'D:/repo', forwards)).toEqual([{ family: 'codex', model: undefined, effort: undefined, output: undefined }])
+  expect(await run(`P='x" --model fake "$HOME'; claude -p "$P"`)).toEqual([{ family: 'claude', model: undefined, effort: undefined, output: undefined }])
+  expect(await run('P="tag=$HOME"; "$P" codex exec ok')).toEqual([])
   expect(await run('CODEX=$(command -v codex); "$CODEX" exec -m kept ok')).toEqual([])
+  expect(await findRuns('TOOL="$HOME/bin/codex" ./job.cmd', 'D:/repo', async p => (p.endsWith('job.cmd') ? '"$TOOL" exec ok' : undefined))).toEqual([])
 })
 
 test('Windows launcher bodies do not use Bash backslash continuation', async () => {

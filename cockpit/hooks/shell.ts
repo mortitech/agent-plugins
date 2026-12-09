@@ -396,10 +396,7 @@ export function expand(s: string, vars: Vars, args?: string[]): string {
       const k = braced ?? plainName ?? ''
       const positional = /^\d+$/.test(k)
       const v = positional ? args === undefined || k === '0' ? undefined : args[Number(k) - 1] ?? null : variable(vars, k)
-      // A value may keep references to variables unknown when it was set (`AGY="$HOME/bin/agy"`); a plain reference
-      // puts them in as text, in this one pass. Such a value may be empty, so an operator leaves it unexpanded, as do any
-      // other $, a backtick and a lifted body's mark.
-      if (v === undefined || (v !== null && (/[\x60\u0001]|\$(?!\{?\w)/.test(v) || (op && v.includes('$'))))) return raw
+      if (v === undefined || (v !== null && /[$\x60\u0001]/.test(v))) return raw
       const missing = v === null || (op?.startsWith(':') && v === '')
       if (!op) return v ?? ''
       if (op?.endsWith('-')) return missing ? fallback ?? raw : v ?? raw
@@ -991,6 +988,12 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
       }
       if (ctx.shell === 'PowerShell' && psAssignment(part, ctx.vars)) continue
       const w = argv.map(a => a.value)
+      // A program kept in a variable set from an unknown one (`AGY="$HOME/bin/agy"`, then `"$AGY" -p …`) stays
+      // unexpanded above; the program word alone takes its value, a plain path, so the program is named by its file.
+      const programAt = w.findIndex(v => !isPrefix(v) && program(v) !== 'bunx')
+      const held = ctx.shell === 'Bash' ? /^"?\$(?:(\w+)|\{(\w+)\})"?$/.exec(argv[programAt]?.raw ?? '') : null
+      const kept = held && variable(ctx.vars, held[1] ?? held[2] ?? '')
+      if (kept?.includes('$') && /^(?:[\w./~:+-]|\$\w+|\$\{\w+\})+$/.test(kept)) w[programAt] = kept
       if (ctx.shell === 'PowerShell' && /^(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|clv|rv)$/i.test(w[0] ?? '')) {
         forgetVariable(w, ctx.vars)
         continue
