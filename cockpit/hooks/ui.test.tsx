@@ -160,8 +160,10 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
   const arrow = (await code.findAll({ type: 'Button' })).find(b => b.key === runButton)
   expect([arrow?.props.label, arrow?.text]).toEqual(['▾', '▾'])
   await code.press({ key: runButton })
-  expect((await code.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.height).toBe(34)
+  const codexHeight = async () => (await code.findAll({ type: 'Svg' })).find(s => String(s.props.alt).startsWith('Codex'))?.props.height
+  expect(await codexHeight()).toBe(34)
   await code.press({ key: runButton })
+  expect(await codexHeight()).toBe(96)
   await code.unmount()
 
   // The notice ends the run at once, before any turn ends.
