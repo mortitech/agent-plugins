@@ -1,5 +1,6 @@
 import type { AgentInfo, EngineInterface, RenderElement, RenderInput } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { Mounted } from 'claude-code/testing'
 import { register } from './register'
 import type { Agent } from '../types'
 
@@ -21,6 +22,174 @@ const PANE = {
   props: { title: 'Cockpit', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 const OUTPUT = 'model: gpt-6.2-sol\nreasoning effort: high\n--------\nuser\nfix\nexec\npwsh -Command \'npm test\' in D:\\repo\n'
+
+const restartStart = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+const finishedRun = {
+  id: 'toolu_finished', family: 'codex', type: 'Codex', label: 'Review imports', status: 'completed',
+  startedAt: NOW - 10 * MIN, endedAt: NOW - 2 * MIN, lastAt: NOW - 3 * MIN,
+  session: '01a24b4d-dd22-7000-8000-000000000002', exitCode: 0,
+} as const
+const foundButton = async (pane: Mounted<'terminal', 'Pane'>, label: string) =>
+  (await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)
+
+test('the map keeps recent cards and fold choices within the transcript cap', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const runs: Agent[] = Array.from({ length: 400 }, (_, i) => ({
+    ...finishedRun, id: `run-${i}`, label: '\u2603'.repeat(800), endedAt: finishedRun.endedAt + i,
+    outputPath: '/private/output', samples: [1, 2, 3], ...(i === 399 ? { label: 'Latest review' } : {}),
+  }))
+  let written: unknown
+  let replay: { entries: { id: string; open?: boolean }[]; finishedShown: number } | undefined
+  const reset = new Map<string, unknown>([['opened', {}], ['finishedShown', 0]])
+  on('state.get', async (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') return { value: { value: replay ? [] : runs, version: 1 } }
+    if (e.plugin === 'cockpit' && e.key === 'keptMap' && replay) return { value: { version: (await next(e)).value?.version ?? 0, value: replay } }
+    if (e.plugin === 'cockpit' && replay && reset.has(e.key)) return { value: { version: (await next(e)).value?.version ?? 0, value: reset.get(e.key) } }
+    return next(e)
+  })
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'keptMap' && e.lasts === 'transcript') written = e.value
+    if (e.plugin === 'cockpit' && replay) reset.delete(e.key)
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'finished-more' })
+  await pane.press({ key: String((await foundButton(pane, 'Open Codex Latest review'))?.key) })
+  await pane.unmount()
+  expect(written).toBeDefined()
+  const held = written as { entries: { id: string; open?: boolean }[]; finishedShown: number }
+  const json = JSON.stringify(held)
+  expect(new TextEncoder().encode(json).length < 100_000).toBe(true)
+  expect(json).not.toMatch(/samples|\/private\/output/)
+  expect(held.entries.length < runs.length).toBe(true)
+  expect(held.entries.map(r => r.id)).toEqual(runs.slice(-held.entries.length).reverse().map(r => r.id))
+  expect(held.entries[0]?.open).toBe(true)
+  expect(held.finishedShown).toBe(20)
+
+  // Replay what the engine stored, with the previous process's live map gone.
+  replay = held
+  await $.session.start(restartStart)
+  const resumed = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await foundButton(resumed, 'Close Codex Latest review')).toBeDefined()
+  expect(await resumed.find({ key: 'finished-hide' })).toBeDefined()
+  expect(await resumed.find({ type: 'Text', text: /codex exec resume/ })).toBeDefined()
+  await resumed.unmount()
+})
+
+test('a restored map ends interrupted cards, drops malformed cards and stays unread', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('agent.list', () => ({ value: [] }))
+  const reads: string[] = []
+  on('fs.read', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.stat', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.list', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.exists', (_, e, next) => { reads.push(e.path); return next(e) })
+  const interrupted = {
+    ...finishedRun, id: 'toolu_interrupted', label: 'Interrupted review', status: 'running', endedAt: undefined, exitCode: undefined,
+    startedAt: NOW - MIN, lastAt: NOW, open: true,
+    outputPath: '/private/output', logPath: '/private/log', sessionPath: '/private/session', taskId: 'old-task',
+  }
+  let kept: unknown = {
+    entries: [interrupted, { ...finishedRun, id: 'bad1', label: 'Bad family', family: 'other' },
+      { ...finishedRun, id: 'bad2', label: 'Bad time', startedAt: 'yesterday' },
+      { ...finishedRun, id: 'bad3', label: 'Bad model', model: {} }],
+    finishedShown: 20,
+  }
+  on('state.get', async (_, e, next) => e.plugin === 'cockpit' && e.key === 'keptMap'
+    ? { value: { version: (await next(e)).value?.version ?? 0, value: kept } } : next(e))
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') kept = e.value
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  await $.prompt.submit({ text: '<task-id>old-task</task-id><tool-use-id>toolu_interrupted</tool-use-id><status>completed</status>', origin: { kind: 'task-notification' }, wait: false })
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await foundButton(pane, 'Close Codex Interrupted review')).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /stopped ~<1m ago/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Bad family|Bad time|Bad model|\/private/ })).toBe(undefined)
+  expect(reads).toEqual([])
+  await pane.unmount()
+})
+
+test('a hot reload keeps the live map instead of replaying the kept cards', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  const live = { ...finishedRun, label: 'Live review', status: 'running', endedAt: undefined, samples: [10, 20] }
+  let reload: unknown = { entries: [{ ...finishedRun, label: 'Saved review' }], finishedShown: 20 }
+  on('state.get', async (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') return { value: { value: [live], version: 1 } }
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') return { value: { version: (await next(e)).value?.version ?? 0, value: reload } }
+    return next(e)
+  })
+  const writes: unknown[] = []
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && ['history', 'runs', 'opened', 'finishedShown'].includes(e.key)) writes.push(e.key)
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') reload = e.value
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  expect(writes).toEqual([])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /Live review/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Saved review|stopped ~/ })).toBe(undefined)
+  await pane.unmount()
+})
+
+for (const keepWarm of [false, true]) {
+  test(keepWarm ? 'a kept expiry plans one ping and a miss stops it' : 'the row shows the kept expiry until the engine reports a cache', async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.model', () => ({ value: 'main' }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: keepWarm }))
+    let live = false
+    const expiresAt = NOW + 4 * MIN
+    const liveExpiry = NOW + 6 * MIN + 5_000
+    on('session.usage', () => ({ value: {
+      startedAt: NOW, context: { window: 100_000, tokens: 0, percent: 0 }, rateLimits: [],
+      ...(live ? { promptCache: { isWarm: true, expiresAt: liveExpiry, ttl: '5m' as const } } : {}),
+    } }))
+    const pings: number[] = []
+    on('model.fork', () => {
+      pings.push(clock.now())
+      return { value: { isAnswered: true as const, text: 'ok', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 25_000, cache_read_input_tokens: 0 } } }
+    })
+    let kept: unknown = { ttl: '1h', expiresAt, requestAt: expiresAt - 60 * MIN, tokens: 25_000 }
+    on('state.get', async (_, e, next) => e.plugin === 'cockpit' && e.key === 'keptCache'
+      ? { value: { version: (await next(e)).value?.version ?? 0, value: kept } } : next(e))
+    on('state.set', (_, e, next) => {
+      if (e.plugin === 'cockpit' && e.key === 'keptCache' && e.lasts === 'transcript') kept = e.value
+      return next(e)
+    })
+    await $.session.start(restartStart)
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    if (!keepWarm) expect(await band.find({ type: 'Text', text: '4m' })).toBeDefined()
+    expect(pings).toEqual([])
+    await clock.advance(MIN)
+    expect(pings).toEqual(keepWarm ? [NOW + MIN] : [])
+    for (let i = 0; i < 3; i++) await clock.advance(MIN)
+    expect(await band.find({ type: 'Text', text: 'cold' })).toBeDefined()
+    expect(pings).toEqual(keepWarm ? [NOW + MIN] : [])
+    live = true
+    await clock.advance(5_000)
+    expect(await band.find({ type: 'Text', text: '2m' })).toBeDefined()
+    expect(kept).toMatchObject({ ttl: '5m', expiresAt: liveExpiry, requestAt: liveExpiry - 5 * MIN })
+    await band.unmount()
+  })
+}
 
 test('the row and the map show a Claude agent and a Codex run, its live step and its end', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })

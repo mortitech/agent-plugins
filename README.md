@@ -77,6 +77,8 @@ Every agent Claude runs is drawn as a tree under the session: its own subagents,
 - **Timeline:** a pane about 1000 px wide or more (for example after ⤢) draws a timeline beside the tree, with a bar per agent from its start to its end or to now: in its family's colour while it runs, faded once it finishes, and red if it failed.
 - **Details:** hover a card for its full step, and for a run's output file. In the terminal the map is a text tree with the same open and close buttons.
 
+The live map stays through a plugin reload. When you return to a conversation after a restart, the cockpit brings back its recent cards and what you chose to open or fold. It keeps the running cards first, then the newest finished ones that fit in the conversation. A card that was still running reads `stopped`, with a `~` at its last known time. Those cards show the details the cockpit already had. `/clear` starts with an empty map.
+
 </details>
 
 <details>
@@ -104,6 +106,8 @@ The prompt cache lapses when a session sits idle past its lifetime (1 hour or 5 
 - **When it pings:** only while Claude is idle, and only for a conversation of 20k tokens or more.
 - **When it stops:** after 8 idle hours (1 idle hour for a 5-minute cache), or once a ping fails to read the cache. Past that point the pings would cost more than the re-cache they save.
 - **Cost:** each ping is billed as a cache read of the conversation, a small share of what caching it again costs, plus a one-word reply.
+
+When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits and stop rules.
 
 </details>
 

@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Agent, Gauges, Warm } from '../types'
+import type { Agent, CacheFigures, Gauges, KeptCache, Warm } from '../types'
+import { restoreCache, restoreMap, snapshot } from './history'
 import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
@@ -65,6 +66,9 @@ const warm = atom({ plugin: 'cockpit', key: 'warm' } as const, IDLE)
 const keepWarm = atom({ plugin: 'cockpit', key: 'keepWarm' } as const, false)
 const opened = atom({ plugin: 'cockpit', key: 'opened' } as const, {})
 const finishedShown = atom({ plugin: 'cockpit', key: 'finishedShown' } as const, 0)
+const history = atom({ plugin: 'cockpit', key: 'history' } as const, [])
+const mapRef = { plugin: 'cockpit', key: 'keptMap' } as const
+const cacheRef = { plugin: 'cockpit', key: 'keptCache' } as const
 // The switch is one preference for the computer: every session reads it from the store shared across sessions.
 const SWITCH = 'keepWarm'
 
@@ -113,7 +117,7 @@ const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
-const last = { gauges: '', agents: '' }
+const last = { gauges: '', agents: '', runsVersion: -1 }
 // When the context breakdown was last asked for: it names the window auto-compact empties, which moves only with the
 // model or the settings, so a minute's ticks share one local estimate.
 let windowReadAt = 0
@@ -122,6 +126,53 @@ const faulted = new Set<string>()
 const drawingRetries = new Map<string, number>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
+
+function withHistory(live: Agent[], past: Agent[]) {
+  const ids = new Set(live.map(a => a.id))
+  return [...live, ...past.filter(a => !ids.has(a.id))]
+}
+
+async function saveMap($: EngineInterface) {
+  // Read the live map again after a competing save, so a late writer cannot put back an earlier snapshot.
+  while (true) {
+    const held = await $.state.get(mapRef)
+    const [listed, shell, past, choices, folded] = await Promise.all([
+      read($, agents), read($, runs), read($, history), read($, opened), read($, finishedShown),
+    ])
+    const kept = snapshot(withHistory([...listed, ...shell.filter(r => !r.conditional)], past), choices, folded)
+    if (JSON.stringify(held.value) === JSON.stringify(kept) || (held.value === undefined && kept.entries.length === 0)) return
+    if ((await $.state.set(mapRef, kept, { lasts: 'transcript', ifVersion: held.version })).isSet) return
+  }
+}
+
+async function loadMap($: EngineInterface, value: unknown) {
+  if (value === undefined) return
+  const [listed, shell, past] = await Promise.all([read($, agents), read($, runs), read($, history)])
+  if (listed.length || shell.length || past.length) return
+  const kept = restoreMap(value)
+  if (!kept?.agents.length) return
+  // History is drawn on the map but never enters the live lists that readers and task notices follow.
+  await update($, opened, () => kept.opened)
+  await update($, finishedShown, () => kept.finishedShown)
+  await update($, history, () => kept.agents)
+}
+
+async function saveCache($: EngineInterface, cache: CacheFigures, tokens: number | undefined, now: number) {
+  const held = await $.state.get(cacheRef)
+  const { expiresAt, ttl } = cache
+  const requestAt = expiresAt === undefined
+    ? (held.value?.expiresAt === undefined ? restoreCache(held.value, now)?.requestAt ?? now : now)
+    : expiresAt - LIFETIME[ttl]
+  const kept: KeptCache = { expiresAt, ttl, requestAt, tokens: cache.recacheTokens ?? tokens }
+  if (JSON.stringify(held.value) !== JSON.stringify(kept))
+    await $.state.set(cacheRef, kept, { lasts: 'transcript', ifVersion: held.version })
+}
+
+function planWarm(g: Gauges | null, w: Warm, now: number) {
+  const kept = g?.keptCache
+  return warmPlan(g?.cache ?? null, { ...w, idleSince: w.idleSince ?? kept?.requestAt },
+    kept?.tokens ?? g?.contextTokens, now)
+}
 
 // Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
 // ones, which keep the call's task and its end. A script that went missing keeps what it held.
@@ -634,9 +685,12 @@ async function refresh($: EngineInterface, readPct?: number) {
   const usage = await $.session.usage(isWindowDue ? { breakdown: 'summary' } : undefined).catch(() => undefined)
   const b = usage?.context.breakdown
   const old = (await $.state.get({ plugin: 'cockpit', key: 'gauges' })).value ?? null
+  const liveCache = usage?.promptCache
+  const kept = liveCache || (old?.cache && !old.keptCache) ? undefined : restoreCache((await $.state.get(cacheRef)).value, now)
   const g: Gauges = {
     model: await $.session.model().catch(() => old?.model ?? ''),
-    cache: usage?.promptCache ?? old?.cache ?? null,
+    cache: liveCache ?? (kept ? { ttl: kept.ttl, expiresAt: kept.expiresAt, isWarm: (kept.expiresAt ?? 0) > now } : old?.keptCache ? null : old?.cache ?? null),
+    keptCache: kept,
     readPct: readPct ?? old?.readPct,
     contextTokens: usage?.context.tokens ?? old?.contextTokens,
     contextWindow: b?.rawMaxTokens ?? old?.contextWindow ?? usage?.context.window,
@@ -647,6 +701,9 @@ async function refresh($: EngineInterface, readPct?: number) {
     last.gauges = JSON.stringify(g)
     await update($, gauges, () => g)
   }
+  if (liveCache && (old?.keptCache || liveCache.expiresAt !== old?.cache?.expiresAt || liveCache.ttl !== old?.cache?.ttl ||
+      (liveCache.recacheTokens ?? g.contextTokens) !== (old.cache?.recacheTokens ?? old.contextTokens)))
+    await saveCache($, liveCache, g.contextTokens, now).catch(() => undefined)
   const m = Math.floor(now / MINUTE)
   if ((await $.state.get({ plugin: 'cockpit', key: 'minute' })).value !== m) await update($, minute, () => m)
 
@@ -681,8 +738,10 @@ async function refresh($: EngineInterface, readPct?: number) {
     .filter(p => !listed.some(a => a.id === p.id))
     .map(p => ({ ...p, endedAt: p.endedAt ?? now, status: ENDED.has(p.status) ? p.status : 'completed' }))
   const next = keepFinished([...fresh, ...gone])
-  if (JSON.stringify(next) !== last.agents) {
-    last.agents = JSON.stringify(next)
+  const agentsJson = JSON.stringify(next)
+  const changedAgents = agentsJson !== last.agents
+  if (changedAgents) {
+    last.agents = agentsJson
     await update($, agents, () => next)
   }
 
@@ -700,7 +759,7 @@ async function refresh($: EngineInterface, readPct?: number) {
   }
 
   await confirm($)
-  const allRuns: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  const { value: allRuns = [], version: runVersion } = await $.state.get({ plugin: 'cockpit', key: 'runs' })
   const held = allRuns.filter(r => !r.conditional)
   const logKeys = new Set(held.filter(r => r.family === 'antigravity' && r.logPath && !r.logShared && (r.endedAt === undefined || (r.endedAt >= loadedAt && !settled.has(version(r))))).map(logKey))
   for (const key of logCursors.keys()) if (!logKeys.has(key) && !readingLogs.has(key)) logCursors.delete(key)
@@ -708,7 +767,8 @@ async function refresh($: EngineInterface, readPct?: number) {
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
-  if (seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length) await update($, runs, list => {
+  const changedRuns = seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length
+  if (changedRuns) await update($, runs, list => {
     const kept = keepFinished(
       list.map(r => {
         const w = seen.get(r.id)
@@ -735,12 +795,15 @@ async function refresh($: EngineInterface, readPct?: number) {
     )
     return seen.size === 0 && kept.length === list.length ? list : kept
   })
+  if (changedAgents || changedRuns || runVersion !== last.runsVersion) {
+    await saveMap($).then(() => { last.runsVersion = runVersion }).catch(() => { last.runsVersion = -1 })
+  }
 
   // Keep warm: follow the computer's switch (another session may have flipped it), and ping when one is due.
   const isOn = (await $.store.get(SWITCH)) === true
   if (((await $.state.get({ plugin: 'cockpit', key: 'keepWarm' })).value ?? false) !== isOn) await update($, keepWarm, () => isOn)
   const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
-  const plan = warmPlan(g.cache, w, g.contextTokens, now)
+  const plan = planWarm(g, w, now)
   if (isOn && g.cache !== null && pingDue(plan, w, now) && 'expiry' in plan) void ping($, plan.expiry, g.cache.ttl).catch(() => undefined)
 
   // The toast warns of an expiry nothing will prevent; a planned ping prevents it.
@@ -796,6 +859,12 @@ const noteEffort = async ($: EngineInterface, e: { agent_id?: string; effort?: {
 }
 
 export const register: Register = on => {
+  on('state.set', { plugin: 'cockpit', key: 'keptMap' }, async ($, e, next) => {
+    const result = await next(e)
+    if (next.origin.plugin === 'engine' && result.value?.isSet) await loadMap($, (await $.state.get(mapRef)).value)
+    return result
+  }).catch(($, e, next) => next(e))
+
   // A reload stops `every` and runs session.start again, which starts the tick anew.
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
@@ -810,6 +879,7 @@ export const register: Register = on => {
     const readerOff = (r: Agent) => r.logPath === undefined && (r.logShared || r.outputShared || r.outputFileShared) === true
     if (oldMarks.size || prior.some(r => r.logPath !== undefined || readerOff(r)))
       await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) }))).map(r => (readerOff(r) ? { ...r, activity: undefined } : r)))
+    await loadMap($, (await $.state.get(mapRef)).value).catch(() => undefined)
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))
@@ -851,8 +921,12 @@ export const register: Register = on => {
   on('tool.run', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
     const start = await begin($, e).catch(() => undefined)
+    if (start) await saveMap($).catch(() => undefined)
     const result = await next(e)
-    if (start) await finish($, start, result).catch(() => undefined)
+    if (start) {
+      await finish($, start, result).catch(() => undefined)
+      await saveMap($).catch(() => undefined)
+    }
     return result
   }).catch(($, e, next) => next(e))
 
@@ -873,6 +947,7 @@ export const register: Register = on => {
         }
         await update($, runs, endRun(isIt, n.status, now, n.exitCode))
         await confirm($)
+        await saveMap($).catch(() => undefined)
       }
     }
     return next(e)
@@ -891,6 +966,7 @@ export const register: Register = on => {
     await update($, runs, endRun(r => r.taskId !== undefined && !inFlight.has(r.taskId), 'completed', now, undefined, true))
     const held = (e.session_crons ?? []).map(({ id, schedule, recurring, prompt }) => ({ id, schedule, recurring, prompt }))
     await update($, wakes, () => held)
+    await saveMap($).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -931,7 +1007,7 @@ export const register: Register = on => {
     const kept = keptCache(g.cache, w)
     const cache = kept ? cacheView(kept, now) : null
     // While keep warm is on: ↻ in the cache's colour when a ping is planned, dim when it waits or stopped.
-    const willPing = isOn && 'at' in warmPlan(g.cache, w, g.contextTokens, now)
+    const willPing = isOn && 'at' in planWarm(g, w, now)
     // The band gives each plugin a row of its own; this is the cockpit's.
     return (
       <Box flexDirection="row" gap={2}>
@@ -963,7 +1039,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
-    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
+    const all = withHistory([...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)], await read($, history))
     const finishedCount = await read($, finishedShown)
     // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
     // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion. Which finished
@@ -975,7 +1051,7 @@ export const register: Register = on => {
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
     const kept = keptCache(g?.cache ?? null, w)
-    const plan = warmPlan(g?.cache ?? null, w, g?.contextTokens, now)
+    const plan = planWarm(g, w, now)
     const renewal: Renewal = { isOn, ...(isOn && 'at' in plan ? { at: plan.at } : {}), ...(isOn && 'why' in plan ? { why: plan.why } : {}) }
     const figures: SessionProps = {
       now,
@@ -1013,7 +1089,10 @@ export const register: Register = on => {
           label={e.surface === 'vscode' ? undefined : `${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
           plain
           dimColor
-          onPress={() => update($, opened, m => ({ ...m, [r.agent.id]: !r.isOpen }))}
+          onPress={async () => {
+            await update($, opened, m => ({ ...m, [r.agent.id]: !r.isOpen }))
+            await saveMap($).catch(() => undefined)
+          }}
         >
           {r.isOpen ? '▾' : '▸'}
         </Button>
@@ -1091,14 +1170,20 @@ export const register: Register = on => {
                 label={`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
                 plain
                 dimColor
-                onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}
+                onPress={async () => {
+                  await update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))
+                  await saveMap($).catch(() => undefined)
+                }}
               >
                 {`Show ${Math.min(FINISHED_PAGE, folded)} more`}
               </Button>
             )}
             {folded > 0 && finishedCount > 0 && <Text dimColor>·</Text>}
             {finishedCount > 0 && (
-              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={() => update($, finishedShown, () => 0)}>
+              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={async () => {
+                await update($, finishedShown, () => 0)
+                await saveMap($).catch(() => undefined)
+              }}>
                 {folded > 0 ? 'Hide' : 'Hide older finished'}
               </Button>
             )}

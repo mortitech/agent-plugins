@@ -349,7 +349,7 @@ export function since(ms: number): string {
 }
 
 export const isActive = (a: Agent) => a.endedAt === undefined && !ENDED.has(a.status) && a.status !== 'idle'
-export const isEnded = (a: Agent) => a.endedAt !== undefined || ENDED.has(a.status)
+export const isEnded = (a: Pick<Agent, 'endedAt' | 'status'>) => a.endedAt !== undefined || ENDED.has(a.status)
 
 // An agent's state and time: running · 3m, waiting · 1m, done 2m ago · took 11m (without took where room is short).
 export function agentState(a: Agent, now: number, withTook = true): string {

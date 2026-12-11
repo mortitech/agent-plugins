@@ -7,6 +7,8 @@ export type CacheFigures = {
   recacheTokens?: number
 }
 
+export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number }
+
 // One plan usage window (the engine's SessionRateLimit).
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 
@@ -16,6 +18,7 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 export type Gauges = {
   model: string
   cache: CacheFigures | null
+  keptCache?: KeptCache
   readPct?: number
   contextTokens?: number
   contextWindow?: number
@@ -89,6 +92,11 @@ export type Agent = {
   asked?: string
 }
 
+export type KeptCard = Pick<Agent, 'id' | 'parentId' | 'family' | 'type' | 'model' | 'effort' | 'label' | 'status'
+  | 'startedAt' | 'endedAt' | 'guessed' | 'lastAt' | 'ttl' | 'contextTokens' | 'session' | 'resumable'
+  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel'> & { open?: boolean }
+export type KeptMap = { entries: KeptCard[]; finishedShown: number }
+
 // A scheduled wake of this session: a cron task or a one-shot wakeup.
 export type Wake = { id: string; schedule: string; recurring: boolean; prompt: string }
 
@@ -110,6 +118,9 @@ declare module 'claude-code' {
       opened: Record<string, boolean>
       // How many finished agents beyond the three newest the map shows.
       finishedShown: number
+      keptMap: KeptMap
+      keptCache: KeptCache
+      history: Agent[]
     }
   }
 }
