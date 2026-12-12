@@ -33,9 +33,11 @@ const foundButton = async (pane: Mounted<'terminal', 'Pane'>, label: string) =>
   (await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)
 
 // Mimic the host discarding its state values while leaving the plugin module loaded.
-function mockConversationState(on: On) {
+function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
   let replacement: Map<string, unknown> | undefined
   on('state.get', async (_, e, next) => {
+    const wait = e.plugin === 'cockpit' ? beforeRead?.(e.key) : undefined
+    if (wait) await wait
     const result = await next(e)
     if (e.plugin !== 'cockpit' || !replacement || result.value === undefined) return result
     return { value: { ...result.value, value: replacement.get(e.key) } }
@@ -117,6 +119,92 @@ for (const reason of ['clear', 'resume'] as const) {
     await pane.unmount()
   })
 }
+
+for (const [source, reason] of [['notification', 'clear'], ['foreground completion', 'clear'], ['notification', 'resume']] as const) {
+  test(`a final script read from a ${source} cannot add cards after ${reason}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const replace = mockConversationState(on)
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+    on('session.cwd', () => ({ value: '/' }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: false }))
+    on('prompt.submit', (_, e) => ({ text: e.text }))
+    const background = source === 'notification'
+    on('tool.run', () => ({ result: {
+      stdout: '', stderr: '', interrupted: false, ...(background ? { backgroundTaskId: 'launcher' } : {}),
+    } }))
+    let started: () => void = () => {}
+    let release: () => void = () => {}
+    const finalRead = new Promise<void>(r => { started = r })
+    const gate = new Promise<void>(r => { release = r })
+    let reads = 0
+    on('fs.read', async () => {
+      if (++reads === 1) return { value: '# launcher is being prepared\n' }
+      started()
+      await gate
+      return { value: 'codex exec "check the imports"\n' }
+    })
+    await $.session.start(restartStart)
+    const call = $.tool.call({ tool: 'Bash', command: 'bash ./launch.sh', description: 'Previous launcher', run_in_background: background })
+    const ending = background ? call.then(() => $.prompt.submit({
+      text: '<task-notification><task-id>launcher</task-id><status>completed</status></task-notification>',
+      wait: false, origin: { kind: 'task-notification' },
+    })) : call
+    const kept = reason === 'resume' ? { entries: [{ ...finishedRun, label: 'Destination card' }], finishedShown: 0 } : undefined
+    const destination = new Map<string, unknown>(kept ? [['keptMap', kept], ['history', [{ ...kept.entries[0], samples: [] }]]] : [])
+    try {
+      await finalRead
+      await $.session.end({ reason, sessionId: 'previous', resume: { id: 'previous' } })
+      replace(destination)
+    } finally {
+      release()
+    }
+    await ending
+    const cards = () => ({ runs: destination.get('runs') ?? [], keptMap: destination.get('keptMap') })
+    expect(cards()).toEqual({ runs: [], keptMap: kept })
+    await clock.advance(5_000)
+    expect(cards()).toEqual({ runs: [], keptMap: kept })
+  })
+}
+
+test('an atom update that began before clear leaves the destination run untouched', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('classic.Stop', () => ({}))
+  let started: () => void = () => {}
+  let release: () => void = () => {}
+  const reading = new Promise<void>(r => { started = r })
+  const gate = new Promise<void>(r => { release = r })
+  let hold = false
+  const replace = mockConversationState(on, key => {
+    if (hold && key === 'runs') {
+      hold = false
+      started()
+      return gate
+    }
+  })
+  await $.session.start(restartStart)
+  hold = true
+  const stop = $.classic.Stop({ stop_hook_active: false, background_tasks: [] })
+  const run = { ...finishedRun, id: 'destination', status: 'running', endedAt: undefined, taskId: 'live', samples: [] }
+  const destination = new Map<string, unknown>([['runs', [run]]])
+  try {
+    await reading
+    await $.session.end({ reason: 'clear', sessionId: 'previous', resume: { id: 'previous' } })
+    replace(destination)
+  } finally {
+    release()
+  }
+  await stop
+  expect(destination.get('runs')).toEqual([run])
+  expect(destination.has('keptMap')).toBe(false)
+})
 
 test('Keep warm waits for a main turn after nothing to fork and then rearms', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
