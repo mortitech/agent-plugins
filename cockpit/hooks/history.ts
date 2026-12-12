@@ -10,8 +10,11 @@ const integer = (value: unknown): value is number => typeof value === 'number' &
 const count = (value: unknown): value is number => integer(value) && value >= 0
 const time = (value: unknown): value is number => count(value) && value <= 8.64e15
 const ttl = (value: unknown): value is KeptCache['ttl'] => value === '5m' || value === '1h'
-const text = (value: unknown): value is string => typeof value === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(value)
-const id = (value: unknown): value is string => typeof value === 'string' && /^[\w.:-]+$/.test(value) && !(value in Object.prototype)
+const CONTROLS = /[\x00-\x1f\x7f-\x9f]+/g
+const text = (value: unknown): value is string => typeof value === 'string' && value.search(CONTROLS) === -1
+const clean = (value: unknown) =>
+  typeof value === 'string' && value.search(CONTROLS) !== -1 ? value.replace(CONTROLS, ' ').trim() : value
+const id = (value: unknown): value is string => typeof value === 'string' && /^[\w.:-]+(?:@[\w.:-]+)?$/.test(value) && !(value in Object.prototype)
 const bool = (value: unknown): value is boolean => typeof value === 'boolean'
 const guessed = (value: unknown): value is true => value === true
 const noResume = (value: unknown): value is false => value === false
@@ -39,7 +42,11 @@ const recent = (entry: KeptCard) => entry.endedAt ?? entry.lastAt ?? entry.start
 export function snapshot(agents: Agent[], opened: Record<string, boolean>, finishedShown: number): KeptMap {
   const result: KeptMap = { entries: [], finishedShown }
   const entries = agents.flatMap(agent => {
-    const entry = card({ ...agent, open: Object.hasOwn(opened, agent.id) ? opened[agent.id] : undefined })
+    const entry = card({
+      ...agent, open: Object.hasOwn(opened, agent.id) ? opened[agent.id] : undefined,
+      type: clean(agent.type), label: clean(agent.label), model: clean(agent.model), effort: clean(agent.effort),
+      asked: clean(agent.asked), launchModel: clean(agent.launchModel), launchEffort: clean(agent.launchEffort), resolvedModel: clean(agent.resolvedModel),
+    })
     return entry === undefined ? [] : [entry]
   }).sort((a, b) => Number(isEnded(a)) - Number(isEnded(b)) || recent(b) - recent(a))
   const header = bytes(result)
@@ -90,8 +97,9 @@ export function restoreMap(value: unknown) {
 
 export function restoreCache(value: unknown, now: number): KeptCache | undefined {
   if (!record(value)) return undefined
-  const { ttl: tier, expiresAt, requestAt, tokens } = value
+  const { ttl: tier, expiresAt, requestAt, tokens, idleSince } = value
   if (!ttl(tier) || !time(requestAt) || requestAt > now || !optional(expiresAt, time) || !optional(tokens, count)) return undefined
+  if (!optional(idleSince, time) || (idleSince !== undefined && idleSince > requestAt)) return undefined
   if (expiresAt !== undefined && expiresAt !== requestAt + LIFETIME[tier]) return undefined
-  return { ttl: tier, expiresAt, requestAt, tokens }
+  return { ttl: tier, expiresAt, requestAt, tokens, idleSince }
 }

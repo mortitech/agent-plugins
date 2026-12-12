@@ -1,8 +1,8 @@
-import type { AgentInfo, EngineInterface, RenderElement, RenderInput } from 'claude-code'
+import type { AgentInfo, EngineInterface, Next, On, RenderElement, RenderInput, StateSetEvent } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Mounted } from 'claude-code/testing'
 import { register } from './register'
-import type { Agent } from '../types'
+import type { Agent, KeptCache } from '../types'
 
 const fileRead = (e: { as?: string }, text: string) => ({
   value: e.as === 'bytes' ? { base64: btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('')) } : text,
@@ -31,6 +31,188 @@ const finishedRun = {
 } as const
 const foundButton = async (pane: Mounted<'terminal', 'Pane'>, label: string) =>
   (await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)
+
+// Mimic the host discarding its state values while leaving the plugin module loaded.
+function mockConversationState(on: On) {
+  let replacement: Map<string, unknown> | undefined
+  on('state.get', async (_, e, next) => {
+    const result = await next(e)
+    if (e.plugin !== 'cockpit' || !replacement || result.value === undefined) return result
+    return { value: { ...result.value, value: replacement.get(e.key) } }
+  })
+  on('state.set', async (_, e, next) => {
+    const result = await next(e)
+    if (e.plugin === 'cockpit' && result.value?.isSet) replacement?.set(e.key, e.value)
+    return result
+  })
+  return (state: Map<string, unknown>) => { replacement = state }
+}
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`an in-process ${reason} starts with the destination conversation's state`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const replace = mockConversationState(on)
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: false }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+    on('session.model', () => ({ value: 'main' }))
+    const seen: (string | undefined)[] = []
+    on('session.usage', (_, e) => {
+      seen.push(e.breakdown)
+      return { value: { startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [] } }
+    })
+    const old = {
+      entries: [{ ...finishedRun, label: 'Previous conversation' }],
+      finishedShown: 0,
+    }
+    replace(new Map<string, unknown>([
+      ['keptMap', old], ['keptCache', { ttl: '1h', expiresAt: NOW + 20 * MIN, requestAt: NOW - 40 * MIN }],
+    ]))
+    await $.session.start(restartStart)
+    const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await before.find({ type: 'Text', text: /Previous conversation/ })).toBeDefined()
+    await before.unmount()
+
+    await $.session.end({ reason, sessionId: 'previous', resume: { id: 'previous' } })
+    const destination = new Map<string, unknown>()
+    replace(destination)
+    if (reason === 'resume') {
+      const keptMap = { entries: [{ ...finishedRun, label: 'Resumed conversation' }], finishedShown: 0 }
+      // The kit does not expose a state replay call. Invoke the registered replay hook as the host does.
+      type Replay = ($: EngineInterface, e: StateSetEvent, next: Next<'state.set'>) => Promise<unknown>
+      let replay: Replay | undefined
+      const capture = (event: string, matcher: { key?: string }, hook: Replay) => {
+        if (event === 'state.set' && matcher.key === 'keptMap') replay = hook
+        return { catch: () => undefined }
+      }
+      register(capture as unknown as Parameters<typeof register>[0], {})
+      const engine = { state: {
+        get: async ({ key }: { key: string }) => ({ value: destination.get(key), version: 0 }),
+        set: async ({ key }: { key: string }, value: unknown) => { destination.set(key, value); return { isSet: true, version: 1 } },
+      } } as unknown as EngineInterface
+      const next = Object.assign(async () => {
+        destination.set('keptMap', keptMap)
+        return { value: { isSet: true, version: 1 } }
+      }, { origin: { plugin: 'engine', tier: 'core' } }) as unknown as Next<'state.set'>
+      await replay?.(engine, { plugin: 'cockpit', key: 'keptMap', value: keptMap, previous: undefined, lasts: 'transcript' }, next)
+      destination.set('keptCache', { ttl: '1h', expiresAt: NOW + 20 * MIN, requestAt: NOW - 40 * MIN })
+    }
+
+    await clock.advance(5_000)
+    expect(seen).toEqual(['summary', 'summary'])
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await pane.find({ type: 'Text', text: /Previous conversation/ })).toBe(undefined)
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    if (reason === 'clear') {
+      expect(await pane.find({ type: 'Text', text: 'No agents running yet.' })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: '20m' })).toBe(undefined)
+      expect(destination.has('keptMap')).toBe(false)
+    } else {
+      expect(await pane.find({ type: 'Text', text: /Resumed conversation/ })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: '20m' })).toBeDefined()
+    }
+    await band.unmount()
+    await pane.unmount()
+  })
+}
+
+test('Keep warm waits for a main turn after nothing to fork and then rearms', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  replace(new Map([['keptCache', { ttl: '1h', expiresAt: NOW + 3 * MIN + 5_000, requestAt: NOW - 57 * MIN + 5_000, tokens: 25_000 }]]))
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('store.get', () => ({ value: true }))
+  on('agent.list', () => ({ value: [] }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.toast', () => ({ value: undefined }))
+  let expiresAt: number | undefined
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [],
+    ...(expiresAt ? { promptCache: { isWarm: true, expiresAt, ttl: '5m' as const } } : {}),
+  } }))
+  const forks: number[] = []
+  on('model.fork', () => {
+    forks.push(clock.now())
+    return forks.length === 1 ? { value: { isAnswered: false, reason: 'nothing-to-fork' } }
+      : { value: { isAnswered: true, text: 'ok', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 25_000 } } }
+  })
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /starts after .* replies/ })).toBeDefined()
+  expect((await pane.find({ key: 'keepWarm' }))?.props.label).toBe('Keep warm: on')
+  expiresAt = clock.now() + 5 * MIN
+  await clock.advance(4 * MIN)
+  expect(forks).toEqual([NOW + 5_000])
+  await $.turn.start({ text: 'go', turnId: 'first' })
+  expiresAt = clock.now() + 5 * MIN
+  await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId: 'first', reason: 'answer' })
+  const nextPing = expiresAt - MIN
+  await clock.advance(4 * MIN)
+  expect(forks).toEqual([NOW + 5_000, nextPing])
+  await pane.unmount()
+})
+
+test('a successful renewal survives restart with the original idle limit', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  const idleSince = NOW - 440 * MIN
+  const original: KeptCache = { ttl: '1h', expiresAt: NOW + 3 * MIN + 5_000, requestAt: NOW - 57 * MIN + 5_000, tokens: 25_000 }
+  const saved = new Map<string, unknown>([['keptCache', original], ['warm', { busy: false, pings: 0, idleSince }]])
+  replace(saved)
+  let live = true
+  let tokens = 25_000
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens, percent: 25 }, rateLimits: [],
+    ...(live ? { promptCache: { isWarm: true, expiresAt: original.expiresAt, ttl: '1h' as const } } : {}),
+  } }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: true }))
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: {
+    input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 25_000,
+  } } }))
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const renewed = saved.get('keptCache')
+  expect(renewed).toMatchObject({ expiresAt: NOW + 5_000 + 60 * MIN, requestAt: NOW + 5_000, idleSince, tokens: 25_000 })
+  tokens = 26_000
+  await clock.advance(5_000)
+  expect(saved.get('keptCache')).toMatchObject({ expiresAt: NOW + 5_000 + 60 * MIN, idleSince, tokens: 26_000 })
+  // Only the transcript record is available on restart.
+  live = false
+  replace(new Map([['keptCache', saved.get('keptCache')]]))
+  await $.session.start(restartStart)
+  await clock.advance(4 * MIN)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: '56m' })).toBeDefined()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /stopped after 8 idle hours/ })).toBeDefined()
+  await pane.unmount()
+  await band.unmount()
+})
+
+test('an upgrade seeds unchanged live cache figures from the previous gauges', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const cache = { isWarm: true, expiresAt: NOW + 20 * MIN, ttl: '1h' as const }
+  const saved = new Map<string, unknown>([['gauges', { model: 'main', cache, contextTokens: 25_000, contextWindow: 100_000, limits: [] }]])
+  mockConversationState(on)(saved)
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('session.model', () => ({ value: 'main' }))
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [], promptCache: cache,
+  } }))
+  await $.session.start(restartStart)
+  expect(saved.get('keptCache')).toMatchObject({ expiresAt: cache.expiresAt, requestAt: NOW - 40 * MIN, tokens: 25_000 })
+})
 
 test('the map keeps recent cards and fold choices within the transcript cap', async ($, on) => {
   mock.clock(on, { now: NOW })

@@ -121,7 +121,7 @@ const COLD = 'the cache is cold; the next message warms it'
 export function warmPlan(cache: CacheFigures | null, w: Warm, contextTokens: number | undefined, now: number): WarmPlan {
   if (w.stopped) return { why: w.stopped }
   if (w.busy) return { why: 'waiting while Claude works' }
-  if (w.idleSince === undefined) return { why: 'starts after Claude replies' }
+  if (w.waitingForTurn || w.idleSince === undefined) return { why: 'starts after Claude replies' }
   const expiry = warmExpiry(cache, w)
   if (cache === null || expiry === undefined || expiry <= now) return { why: COLD }
   if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping` }

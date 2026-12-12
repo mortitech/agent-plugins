@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, StateRead, Timer } from 'claude-code'
 
-import type { Agent, CacheFigures, Gauges, KeptCache, Warm } from '../types'
+import type { Agent, Gauges, KeptCache, Warm } from '../types'
 import { restoreCache, restoreMap, snapshot } from './history'
 import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
@@ -117,7 +117,7 @@ const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
-const last = { gauges: '', agents: '', runsVersion: -1 }
+let last = { gauges: '', agents: '', runsVersion: -1 }
 // When the context breakdown was last asked for: it names the window auto-compact empties, which moves only with the
 // model or the settings, so a minute's ticks share one local estimate.
 let windowReadAt = 0
@@ -133,12 +133,14 @@ function withHistory(live: Agent[], past: Agent[]) {
 }
 
 async function saveMap($: EngineInterface) {
+  const reading = last
   // Read the live map again after a competing save, so a late writer cannot put back an earlier snapshot.
-  while (true) {
+  while (reading === last) {
     const held = await $.state.get(mapRef)
     const [listed, shell, past, choices, folded] = await Promise.all([
       read($, agents), read($, runs), read($, history), read($, opened), read($, finishedShown),
     ])
+    if (reading !== last) return
     const kept = snapshot(withHistory([...listed, ...shell.filter(r => !r.conditional)], past), choices, folded)
     if (JSON.stringify(held.value) === JSON.stringify(kept) || (held.value === undefined && kept.entries.length === 0)) return
     if ((await $.state.set(mapRef, kept, { lasts: 'transcript', ifVersion: held.version })).isSet) return
@@ -157,26 +159,23 @@ async function loadMap($: EngineInterface, value: unknown) {
   await update($, history, () => kept.agents)
 }
 
-async function saveCache($: EngineInterface, cache: CacheFigures, tokens: number | undefined, now: number) {
-  const held = await $.state.get(cacheRef)
-  const { expiresAt, ttl } = cache
-  const requestAt = expiresAt === undefined
-    ? (held.value?.expiresAt === undefined ? restoreCache(held.value, now)?.requestAt ?? now : now)
-    : expiresAt - LIFETIME[ttl]
-  const kept: KeptCache = { expiresAt, ttl, requestAt, tokens: cache.recacheTokens ?? tokens }
+async function saveCache($: EngineInterface, held: StateRead<KeptCache>, kept: KeptCache) {
   if (JSON.stringify(held.value) !== JSON.stringify(kept))
     await $.state.set(cacheRef, kept, { lasts: 'transcript', ifVersion: held.version })
 }
 
+function idleStart(g: Gauges | null, w: Warm) {
+  return w.idleSince ?? g?.keptCache?.idleSince ?? g?.keptCache?.requestAt
+}
+
 function planWarm(g: Gauges | null, w: Warm, now: number) {
-  const kept = g?.keptCache
-  return warmPlan(g?.cache ?? null, { ...w, idleSince: w.idleSince ?? kept?.requestAt },
-    kept?.tokens ?? g?.contextTokens, now)
+  return warmPlan(g?.cache ?? null, { ...w, idleSince: idleStart(g, w) }, g?.keptCache?.tokens ?? g?.contextTokens, now)
 }
 
 // Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
 // ones, which keep the call's task and its end. A script that went missing keeps what it held.
 async function recheck($: EngineInterface, w: Watch) {
+  if (w.isDenied) return
   w.isReading = true
   try {
     const found = await findRuns(w.command, w.cwd, async path => {
@@ -679,14 +678,18 @@ async function sessionFile($: EngineInterface, family: Agent['family'], id: stri
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
 async function refresh($: EngineInterface, readPct?: number) {
+  const reading = last
   const now = await $.clock.now()
+  if (reading !== last) return
   const isWindowDue = now - windowReadAt >= MINUTE
   if (isWindowDue) windowReadAt = now
   const usage = await $.session.usage(isWindowDue ? { breakdown: 'summary' } : undefined).catch(() => undefined)
   const b = usage?.context.breakdown
   const old = (await $.state.get({ plugin: 'cockpit', key: 'gauges' })).value ?? null
   const liveCache = usage?.promptCache
-  const kept = liveCache || (old?.cache && !old.keptCache) ? undefined : restoreCache((await $.state.get(cacheRef)).value, now)
+  const heldCache = await $.state.get(cacheRef)
+  const saved = restoreCache(heldCache.value, now)
+  const kept = liveCache || (old?.cache && !old.keptCache) ? undefined : saved
   const g: Gauges = {
     model: await $.session.model().catch(() => old?.model ?? ''),
     cache: liveCache ?? (kept ? { ttl: kept.ttl, expiresAt: kept.expiresAt, isWarm: (kept.expiresAt ?? 0) > now } : old?.keptCache ? null : old?.cache ?? null),
@@ -697,18 +700,30 @@ async function refresh($: EngineInterface, readPct?: number) {
     compactAt: b === undefined ? old?.compactAt : b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? b.rawMaxTokens) : null,
     limits: usage?.rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt })) ?? old?.limits ?? [],
   }
-  if (JSON.stringify(g) !== last.gauges) {
-    last.gauges = JSON.stringify(g)
+  if (reading !== last) return
+  const gaugesJson = JSON.stringify(g)
+  if (gaugesJson !== reading.gauges) {
+    reading.gauges = gaugesJson
     await update($, gauges, () => g)
   }
-  if (liveCache && (old?.keptCache || liveCache.expiresAt !== old?.cache?.expiresAt || liveCache.ttl !== old?.cache?.ttl ||
-      (liveCache.recacheTokens ?? g.contextTokens) !== (old.cache?.recacheTokens ?? old.contextTokens)))
-    await saveCache($, liveCache, g.contextTokens, now).catch(() => undefined)
+  if (reading !== last) return
+  if (liveCache) {
+    const { expiresAt, ttl } = liveCache
+    const tokens = liveCache.recacheTokens ?? g.contextTokens
+    const newExpiry = old?.keptCache !== undefined || expiresAt !== old?.cache?.expiresAt || ttl !== old?.cache?.ttl
+    if (!saved || newExpiry || tokens !== saved.tokens) {
+      // The engine can still report the original expiry when a ping has already renewed it.
+      const requestAt = expiresAt !== undefined ? expiresAt - LIFETIME[ttl] : (!newExpiry ? saved?.requestAt ?? now : now)
+      const record = !newExpiry && saved?.idleSince !== undefined ? { ...saved, tokens } : { expiresAt, ttl, requestAt, tokens }
+      await saveCache($, heldCache, record).catch(() => undefined)
+    }
+  }
   const m = Math.floor(now / MINUTE)
   if ((await $.state.get({ plugin: 'cockpit', key: 'minute' })).value !== m) await update($, minute, () => m)
 
   const listed = await $.agent.list().catch(() => [])
   const prev: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'agents' })).value ?? []
+  if (reading !== last) return
   const fresh: Agent[] = listed.map(a => {
     const before = prev.find(p => p.id === a.id)
     // Its end is a guess when the map first sees it already ended.
@@ -739,9 +754,9 @@ async function refresh($: EngineInterface, readPct?: number) {
     .map(p => ({ ...p, endedAt: p.endedAt ?? now, status: ENDED.has(p.status) ? p.status : 'completed' }))
   const next = keepFinished([...fresh, ...gone])
   const agentsJson = JSON.stringify(next)
-  const changedAgents = agentsJson !== last.agents
+  const changedAgents = agentsJson !== reading.agents
   if (changedAgents) {
-    last.agents = agentsJson
+    reading.agents = agentsJson
     await update($, agents, () => next)
   }
 
@@ -760,10 +775,12 @@ async function refresh($: EngineInterface, readPct?: number) {
 
   await confirm($)
   const { value: allRuns = [], version: runVersion } = await $.state.get({ plugin: 'cockpit', key: 'runs' })
+  if (reading !== last) return
   const held = allRuns.filter(r => !r.conditional)
   const logKeys = new Set(held.filter(r => r.family === 'antigravity' && r.logPath && !r.logShared && (r.endedAt === undefined || (r.endedAt >= loadedAt && !settled.has(version(r))))).map(logKey))
   for (const key of logCursors.keys()) if (!logKeys.has(key) && !readingLogs.has(key)) logCursors.delete(key)
   const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
+  if (reading !== last) return
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
@@ -795,16 +812,18 @@ async function refresh($: EngineInterface, readPct?: number) {
     )
     return seen.size === 0 && kept.length === list.length ? list : kept
   })
-  if (changedAgents || changedRuns || runVersion !== last.runsVersion) {
-    await saveMap($).then(() => { last.runsVersion = runVersion }).catch(() => { last.runsVersion = -1 })
+  if (reading !== last) return
+  if (changedAgents || changedRuns || runVersion !== reading.runsVersion) {
+    await saveMap($).then(() => { reading.runsVersion = runVersion }).catch(() => { reading.runsVersion = -1 })
   }
 
   // Keep warm: follow the computer's switch (another session may have flipped it), and ping when one is due.
   const isOn = (await $.store.get(SWITCH)) === true
   if (((await $.state.get({ plugin: 'cockpit', key: 'keepWarm' })).value ?? false) !== isOn) await update($, keepWarm, () => isOn)
   const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
+  if (reading !== last) return
   const plan = planWarm(g, w, now)
-  if (isOn && g.cache !== null && pingDue(plan, w, now) && 'expiry' in plan) void ping($, plan.expiry, g.cache.ttl).catch(() => undefined)
+  if (isOn && pingDue(plan, w, now) && 'expiry' in plan) void ping($, plan.expiry, g).catch(() => undefined)
 
   // The toast warns of an expiry nothing will prevent; a planned ping prevents it.
   const shown = keptCache(g.cache, w)
@@ -816,24 +835,39 @@ async function refresh($: EngineInterface, readPct?: number) {
 }
 
 // One keep-warm ping: a fork over the session's transcript reads the cached prefix, which renews it, and adds nothing to the chat.
-async function ping($: EngineInterface, expiry: number, ttl: '5m' | '1h') {
-  if (pinging) return
+async function ping($: EngineInterface, expiry: number, g: Gauges) {
+  if (pinging || g.cache === null) return
+  const reading = last
+  const { ttl } = g.cache
   pinging = true
   try {
     const start = await $.clock.now()
+    if (reading !== last) return
     await update($, warm, w => ({ ...w, pingedFor: expiry }))
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
+    if (reading !== last) return
     // An interrupted ping gives way to the new turn, whatever it used before it stopped.
     if (!r.isAnswered && r.reason === 'aborted') return
+    if (!r.isAnswered && r.reason === 'nothing-to-fork') {
+      await update($, warm, w => ({ ...w, waitingForTurn: true as const }))
+      return
+    }
     const u = 'usage' in r ? r.usage : undefined
-    if (u !== undefined && pingHeld(u)) await update($, warm, w => ({ ...w, pings: w.pings + 1, warmUntil: start + LIFETIME[ttl] }))
+    if (u !== undefined && pingHeld(u)) {
+      const expiresAt = start + LIFETIME[ttl]
+      const w = await update($, warm, w => ({ ...w, pings: w.pings + 1, warmUntil: expiresAt }))
+      const held = await $.state.get(cacheRef)
+      if (reading !== last) return
+      await saveCache($, held, { ttl, expiresAt, requestAt: start, idleSince: idleStart(g, w),
+        tokens: g.cache.recacheTokens ?? g.keptCache?.tokens ?? g.contextTokens })
+    }
     // A ping that wrote the conversation again would do so each time: stop for this session.
     else if (u !== undefined && u.cache_creation_input_tokens > 0) await update($, warm, w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))
     // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry.
     else await update($, warm, w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))
   } finally {
-    pinging = false
+    if (reading === last) pinging = false
   }
 }
 
@@ -859,6 +893,23 @@ const noteEffort = async ($: EngineInterface, e: { agent_id?: string; effort?: {
 }
 
 export const register: Register = on => {
+  on('session.end', (_, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      // The host clears atoms after this event. The loaded module and its tick stay.
+      last = { gauges: '', agents: '', runsVersion: -1 }
+      windowReadAt = 0
+      pinging = false
+      for (const w of watches) w.isDenied = true
+      watches = []
+      logCursors.clear()
+      readingLogs.clear()
+      settled.clear()
+      settling.clear()
+      failed.clear()
+    }
+    return next(e)
+  })
+
   on('state.set', { plugin: 'cockpit', key: 'keptMap' }, async ($, e, next) => {
     const result = await next(e)
     if (next.origin.plugin === 'engine' && result.value?.isSet) await loadMap($, (await $.state.get(mapRef)).value)
@@ -907,7 +958,9 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && !pinging) {
       const now = await $.clock.now()
-      await update($, warm, w => ({ ...w, busy: false, idleSince: now }))
+      await update($, warm, ({ waitingForTurn, ...w }) => ({
+        ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
+      }))
     }
     const u = e.agentId === undefined ? e.usage : undefined
     const prompt = u ? u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens : 0

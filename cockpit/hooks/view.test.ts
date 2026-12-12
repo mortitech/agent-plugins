@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Agent } from '../types'
+import { restoreMap, snapshot } from './history'
 import {
   agentLine,
   antigravityLog,
@@ -57,6 +58,18 @@ const agent = (id: string, extra: Partial<Agent> = {}): Agent => ({
   startedAt: NOW - 3 * MIN,
   samples: [],
   ...extra,
+})
+
+test('the snapshot round-trips teammate addresses and their parent links', () => {
+  const kept = snapshot([agent('lead@team'), agent('scout@team', { parentId: 'lead@team' })], { 'lead@team': true }, 0)
+  const restored = restoreMap(JSON.parse(JSON.stringify(kept)))
+  expect(restored?.agents.map(({ id, parentId }) => [id, parentId])).toEqual([['lead@team', undefined], ['scout@team', 'lead@team']])
+  expect(restored?.opened).toEqual({ 'lead@team': true })
+})
+
+test('the snapshot normalizes controls in live card text and keeps the card', () => {
+  const kept = snapshot([agent('one', { label: 'review\timports\x1b' })], {}, 0)
+  expect(restoreMap(kept)?.agents.map(a => a.label)).toEqual(['review imports'])
 })
 const CODEX_OUTPUT = [
   'OpenAI Codex v0.169.0 (research preview)',
