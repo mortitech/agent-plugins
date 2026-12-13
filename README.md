@@ -13,13 +13,13 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 /plugin install cockpit --marketplace mortitech/agent-plugins
 ```
 
-<img src="assets/pane.png" width="920" alt="The cockpit pane in the Claude Code desktop app: a Keep warm switch, bars for the cache, cache hits, context and the plan's usage windows, a scheduled wake, and a map of the agents Claude runs with a timeline beside it.">
+<img src="assets/pane.gif" width="920" alt="The cockpit pane in the Claude Code desktop app at work: a Keep warm switch, bars for the cache, cache hits, context and the plan's usage windows, a scheduled wake, and a live map of the Antigravity, Codex and Claude CLI runs Claude started, with their model requests and steps updating and a timeline beside it.">
 
 </div>
 
 ## What it shows
 
-<img src="assets/band.png" width="720" alt="The cockpit's row above the prompt: the cache bar with 57 minutes left and keep warm on, Opus 5.5 at xhigh effort, running agents by model, and a Cockpit button.">
+<img src="assets/band.png" width="720" alt="The cockpit's row above the prompt: the cache bar with 56 minutes left and keep warm on, Opus 5.5 at xhigh effort, running agents by model (two Carbon, Neon, Sol and Astra), and a Cockpit button.">
 
 **A row above the prompt.** The prompt cache draining to its expiry, the main model and its effort, every running agent by model, and a **Cockpit** button that opens the pane. While Keep warm is on, the row also shows `↻ warm`.
 
