@@ -1126,7 +1126,7 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={2}>
         {cache && (
           <Box flexDirection="row" gap={1}>
-            {glyphBar(Text, cache.share, 8, cache.tone)}
+            {glyphBar(Text, cache.share, 5, cache.tone)}
             <Text dimColor>{cache.short}</Text>
             {isOn && (willPing ? <Text color={cache.tone}>↻ warm</Text> : <Text dimColor>↻ warm</Text>)}
           </Box>

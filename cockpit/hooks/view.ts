@@ -136,12 +136,13 @@ export const pingHeld = (u: ModelUsage) => u.cache_read_input_tokens > 0 && u.ca
 
 export const percentTone = (pct: number): Tone => (pct >= 90 ? 'error' : pct >= 70 ? 'warning' : 'success')
 
-// A model's name for the row: claude-opus-5-5 → Opus, gpt-6.2-sol → Sol; anything else as it is.
+// A model's name for the row: claude-opus-5-5 → Opus, gpt-6.2-sol → Sol, gemini-4-carbon → Carbon; anything else as it is.
 export function shortModel(id?: string): string {
   if (!id) return '?'
   const claude = /^(?:claude-)?(opus|sonnet|haiku|fable)\b/.exec(id)
   if (claude) return cap(claude[1] ?? '')
-  const named = /^gpt-[\d.]+-([a-z]+)$/.exec(id)
+  // An Antigravity model may carry its effort as a suffix: gemini-4-neon-xhigh → Neon.
+  const named = /^gpt-[\d.]+-([a-z]+)$/.exec(id) ?? /^gemini-[\d.]+-([a-z]+)(?:-(?:low|medium|high|xhigh))?$/.exec(id)
   return named ? cap(named[1] ?? '') : id
 }
 

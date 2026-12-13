@@ -541,8 +541,8 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
     expect((await band.find({ type: 'Text', text: /Sonnet/ }))?.text).toBe('● Sonnet')
     expect((await band.find({ type: 'Text', text: /Sol/ }))?.text).toBe('■ Sol')
     expect((await band.find({ type: 'Text', text: /42m/ }))?.text).toBe('42m')
-    // The cache bar draws both its parts with ▰, eight in all, as a Mac font draws ▱ taller; the button opens the pane.
-    expect((await band.find({ type: 'Text', text: /^▰{8}$/ }))?.text).toBe('▰'.repeat(8))
+    // The cache bar draws both its parts with ▰, five in all (a fifth of its lifetime each), as a Mac font draws ▱ taller; the button opens the pane.
+    expect((await band.find({ type: 'Text', text: /^▰{5}$/ }))?.text).toBe('▰'.repeat(5))
     expect((await band.find({ type: 'Button', key: 'map' }))?.props.label).toBe('Cockpit')
     await band.press({ key: 'map' })
     await band.unmount()
@@ -2425,7 +2425,8 @@ test('Antigravity uses its own log for model, conversation and progress without 
   log += prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + (prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent ResponseID: 123\n').repeat(2)
   await clock.advance(5_000)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Text', text: /\u25c6 gemini-4-neon/ }))?.props.color).toBe('merged')
+  // The row names an Antigravity group by its short model name, as it does Sol and Astra.
+  expect((await band.find({ type: 'Text', text: /\u25c6 Neon$/ }))?.props.color).toBe('merged')
   await band.unmount()
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /^Antigravity$/ }))?.props.color).toBe('merged')
