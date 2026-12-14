@@ -72,19 +72,18 @@ test('the snapshot normalizes controls in live card text and keeps the card', ()
   expect(restoreMap(kept)?.agents.map(a => a.label)).toEqual(['review imports'])
 })
 
-test('a card still running when the map was kept stops no earlier than the conversation was last active', () => {
+test('a restore ends each card still running when the map was kept at a guess and lists it', () => {
   const kept = JSON.parse(JSON.stringify(snapshot([
     agent('quiet', { startedAt: NOW - 30 * MIN }),
     agent('busy', { startedAt: NOW - 30 * MIN, lastAt: NOW - 2 * MIN }),
     agent('done', { status: 'completed', startedAt: NOW - 30 * MIN, endedAt: NOW - 20 * MIN }),
   ], {}, 0)))
-  const restored = restoreMap(kept, NOW - 5 * MIN)!
+  const restored = restoreMap(kept)!
   const by = Object.fromEntries(restored.agents.map(a => [a.id, a]))
-  expect([by.quiet!.status, by.quiet!.endedAt, by.quiet!.guessed]).toEqual(['killed', NOW - 5 * MIN, true])
+  expect([by.quiet!.status, by.quiet!.endedAt, by.quiet!.guessed]).toEqual(['killed', NOW - 30 * MIN, true])
   expect(by.busy!.endedAt).toBe(NOW - 2 * MIN)
   expect([by.done!.endedAt, by.done!.guessed]).toEqual([NOW - 20 * MIN, undefined])
   expect([...restored.stopped].sort()).toEqual(['busy', 'quiet'])
-  expect(restoreMap(kept)!.agents.find(a => a.id === 'quiet')!.endedAt).toBe(NOW - 30 * MIN)
 })
 const CODEX_OUTPUT = [
   'OpenAI Codex v0.169.0 (research preview)',

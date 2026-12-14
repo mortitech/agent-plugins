@@ -66,9 +66,8 @@ export function snapshot(agents: Agent[], opened: Record<string, boolean>, finis
   return result
 }
 
-// A card still running when the map was kept stopped no earlier than its own last request or the conversation's
-// (aliveAt). Its end stays a guess, and `stopped` lists those cards.
-export function restoreMap(value: unknown, aliveAt = 0) {
+// A card still running when the map was kept ends at a guess (~), its own last request, and `stopped` lists it.
+export function restoreMap(value: unknown) {
   if (!record(value) || !Array.isArray(value.entries) || bytes(value) > MAP_BYTES) return undefined
   const agents = new Map<string, Agent>()
   const choices: [string, boolean][] = []
@@ -80,7 +79,7 @@ export function restoreMap(value: unknown, aliveAt = 0) {
     const wasFinished = isEnded({ status: entry.status })
     if (entry.endedAt !== undefined && (!wasFinished || entry.endedAt < entry.startedAt)) continue
     const end = entry.endedAt !== undefined ? {}
-      : { status: wasFinished ? entry.status : 'killed', endedAt: Math.max(entry.startedAt, entry.lastAt ?? 0, wasFinished ? 0 : aliveAt), guessed: true as const }
+      : { status: wasFinished ? entry.status : 'killed', endedAt: Math.max(entry.startedAt, entry.lastAt ?? 0), guessed: true as const }
     agents.set(agent.id, { ...agent, ...end, samples: [] })
     if (!wasFinished) stopped.push(agent.id)
     if (open !== undefined) choices.push([entry.id, open])

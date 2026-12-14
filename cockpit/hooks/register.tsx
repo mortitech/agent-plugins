@@ -163,28 +163,28 @@ async function saveMap($: EngineInterface, generation: number) {
   }
 }
 
-// The cards a restore ended because they were still running when the map was kept. The kept cache can come back after
-// the map, and its last request then moves their guessed end later.
+// The cards a restore ended because they were still running when the map was kept. They stopped no earlier than the
+// conversation's last request, which the kept cache holds and which can come back before, during or after the map.
 let stoppedByRestore = new Set<string>()
 
 async function loadMap($: EngineInterface, generation: number, value: unknown) {
   if (generation !== conversationGeneration || value === undefined) return
-  const [listed, shell, past, cache, now] = await Promise.all([
-    read($, agents), read($, runs), read($, history), $.state.get(cacheRef), $.clock.now(),
-  ])
+  const [listed, shell, past] = await Promise.all([read($, agents), read($, runs), read($, history)])
   if (listed.length || shell.length || past.length) return
-  const kept = restoreMap(value, restoreCache(cache.value, now)?.requestAt)
+  const kept = restoreMap(value)
   if (!kept?.agents.length || generation !== conversationGeneration) return
   stoppedByRestore = new Set(kept.stopped)
   // History is drawn on the map but never enters the live lists that readers and task notices follow.
   await updateFor(generation, guard => update($, opened, guard(() => kept.opened)))
   await updateFor(generation, guard => update($, finishedShown, guard(() => kept.finishedShown)))
   await updateFor(generation, guard => update($, history, guard(() => kept.agents)))
+  await liftStopped($, generation)
 }
 
-async function liftStopped($: EngineInterface, generation: number, value: unknown) {
+async function liftStopped($: EngineInterface, generation: number) {
   if (generation !== conversationGeneration || !stoppedByRestore.size) return
-  const at = restoreCache(value, await $.clock.now())?.requestAt
+  const [cache, now] = await Promise.all([$.state.get(cacheRef), $.clock.now()])
+  const at = restoreCache(cache.value, now)?.requestAt
   if (at === undefined) return
   const later = (a: Agent) => stoppedByRestore.has(a.id) && a.endedAt !== undefined && a.endedAt < at
   await updateFor(generation, guard => update($, history, guard(list =>
@@ -972,14 +972,16 @@ export const register: Register = on => {
   on('state.set', { plugin: 'cockpit', key: 'keptMap' }, async ($, e, next) => {
     const generation = conversationGeneration
     const result = await next(e)
-    if (next.origin.plugin === 'engine' && result.value?.isSet) await loadMap($, generation, (await $.state.get(mapRef)).value)
+    // A restore that fails leaves the write as it landed: the catch below would make it again.
+    if (next.origin.plugin === 'engine' && result.value?.isSet)
+      await $.state.get(mapRef).then(held => loadMap($, generation, held.value)).catch(() => undefined)
     return result
   }).catch(($, e, next) => next(e))
 
   on('state.set', { plugin: 'cockpit', key: 'keptCache' }, async ($, e, next) => {
     const generation = conversationGeneration
     const result = await next(e)
-    if (next.origin.plugin === 'engine' && result.value?.isSet) await liftStopped($, generation, (await $.state.get(cacheRef)).value)
+    if (next.origin.plugin === 'engine' && result.value?.isSet) await liftStopped($, generation).catch(() => undefined)
     return result
   }).catch(($, e, next) => next(e))
 
