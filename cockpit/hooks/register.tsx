@@ -138,9 +138,17 @@ const faulted = new Set<string>()
 const drawingRetries = new Map<string, number>()
 
 let installation: Installation = { title: 'Cockpit' }
+let installationRead: Promise<Installation> | undefined
+async function refreshInstallation($: EngineInterface) {
+  const reading = readInstallation($)
+  installationRead = reading
+  const info = await reading
+  if (installationRead === reading) installation = info
+  return info
+}
 async function openPane($: EngineInterface) {
-  installation = await readInstallation($)
-  return $.ui.open({ id: PANE, title: installation.title, closeOnEscape: true })
+  const { title } = await refreshInstallation($)
+  return $.ui.open({ id: PANE, title, closeOnEscape: true })
 }
 
 const switched = Symbol('conversation switched')
@@ -1201,7 +1209,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const generation = conversationGeneration
     cwd = e.cwd
-    installation = await readInstallation($)
+    void refreshInstallation($).catch(() => undefined)
     const now = await $.clock.now()
     if (generation !== conversationGeneration) return next(e)
     loadedAt = now

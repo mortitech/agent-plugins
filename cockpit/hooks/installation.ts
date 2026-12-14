@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { outputKey } from './shell'
 
 export type Installation = { title: string; footer?: string }
 type Checkout = { branch?: string; commit?: string }
@@ -19,11 +20,22 @@ async function versionAt($: EngineInterface, root: string) {
   } catch { return undefined }
 }
 
+async function listsCheckout($: EngineInterface, dir: string, root: string) {
+  const contents = await textFile($, join(dir, '.claude-plugin/marketplace.json'))
+  if (!contents) return false
+  try {
+    const plugins: unknown = JSON.parse(contents)?.plugins
+    const pluginRoot = outputKey(root)
+    return Array.isArray(plugins) && plugins.some(entry => entry?.name === 'cockpit' && typeof entry.source === 'string'
+      && entry.source.length > 0 && outputKey(join(dir, entry.source)) === pluginRoot)
+  } catch { return false }
+}
+
 async function checkoutAt($: EngineInterface, root: string): Promise<Checkout | undefined> {
   for (let depth = 0, dir = root; depth <= 3; depth++, dir = join(dir, '..')) {
     const marker = join(dir, '.git')
     const stat = await $.fs.stat(marker).catch(() => undefined)
-    if (!stat) continue
+    if (!stat || !await listsCheckout($, dir, root)) continue
     const pointer = stat.kind === 'file' ? /^gitdir:[ \t]*(.+)$/.exec(await textFile($, marker) ?? '')?.[1] : undefined
     if (stat.kind !== 'dir' && !pointer) return {}
     const gitdir = pointer ? join(dir, pointer) : marker

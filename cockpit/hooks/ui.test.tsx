@@ -155,9 +155,11 @@ const savingsMeasure = ($: Engine) => $.session.measure({ changed: ['promptCache
 const DEV_BRANCH = 'feat/cache-savings-and-warm-reuse'
 const DEV_OID = `7314405${'a'.repeat(33)}`
 const MANIFEST_PATH = '.claude-plugin/plugin.json'
+const MARKETPLACE_PATH = '.claude-plugin/marketplace.json'
+const marketplace = (source: string) => JSON.stringify({ plugins: [{ name: 'cockpit', source }] })
 const installationProbe = (path: string) => {
   const key = outputKey(path)
-  return key.endsWith(`/${MANIFEST_PATH}`) || key.endsWith('/.git')
+  return key.endsWith(`/${MANIFEST_PATH}`) || key.endsWith(`/${MARKETPLACE_PATH}`) || key.endsWith('/.git')
 }
 
 function installationFiles(on: On, entries: Record<string, string | null>) {
@@ -192,20 +194,27 @@ const openCockpit = ($: Engine) => $.command.run({ command: 'cockpit', args: '',
 
 const installationCases: { name: string; entries: Record<string, string | null>; title: string; footer?: string }[] = [
   { name: 'a release', entries: {}, title: 'Cockpit 1.0.9' },
-  { name: 'a loose ref three folders up', entries: { '../../../.git': null, '../../../.git/HEAD': `ref: refs/heads/${DEV_BRANCH}\n`,
-    [`../../../.git/refs/heads/${DEV_BRANCH}`]: `${DEV_OID}\n` }, title: 'Cockpit 1.0.9 · dev', footer: `dev · ${DEV_BRANCH} @ 7314405` },
-  { name: 'packed refs', entries: { '.git': null, '.git/HEAD': 'ref: refs/heads/main',
+  { name: 'a release nested three folders inside another checkout', entries: {
+    '../../../.git': null, '../../../.git/HEAD': 'ref: refs/heads/consumer', '../../../.git/refs/heads/consumer': DEV_OID,
+  }, title: 'Cockpit 1.0.9' },
+  { name: 'a release under a marketplace that points elsewhere', entries: {
+    '../../../.git': null, '../../../.git/HEAD': DEV_OID, [`../../../${MARKETPLACE_PATH}`]: marketplace('./cockpit'),
+  }, title: 'Cockpit 1.0.9' },
+  { name: 'a loose ref in the checkout that lists this plugin', entries: { '../.git': null, '../.git/HEAD': `ref: refs/heads/${DEV_BRANCH}\n`,
+    [`../${MARKETPLACE_PATH}`]: marketplace('./cockpit'), [`../.git/refs/heads/${DEV_BRANCH}`]: `${DEV_OID}\n` },
+    title: 'Cockpit 1.0.9 · dev', footer: `dev · ${DEV_BRANCH} @ 7314405` },
+  { name: 'packed refs', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': 'ref: refs/heads/main',
     '.git/packed-refs': `# pack-refs with: peeled\r\n${'c'.repeat(40)} refs/heads/main-old\r\n${DEV_OID} refs/heads/main\r\n` },
     title: 'Cockpit 1.0.9 · dev', footer: 'dev · main @ 7314405' },
-  { name: 'a detached HEAD', entries: { '.git': null, '.git/HEAD': `${DEV_OID}\n` },
+  { name: 'a detached HEAD', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': `${DEV_OID}\n` },
     title: 'Cockpit 1.0.9 · dev', footer: 'dev · 7314405' },
-  { name: 'a worktree with a common directory', entries: { '../.git': 'gitdir: ../git data/worktrees/pane\n',
+  { name: 'a worktree with a common directory', entries: { [`../${MARKETPLACE_PATH}`]: marketplace('./cockpit'), '../.git': 'gitdir: ../git data/worktrees/pane\n',
     '../../git data/worktrees/pane/HEAD': 'ref: refs/heads/worktree', '../../git data/worktrees/pane/commondir': '../..\n',
     '../../git data/refs/heads/worktree': DEV_OID }, title: 'Cockpit 1.0.9 · dev', footer: 'dev · worktree @ 7314405' },
-  { name: 'an unreadable manifest', entries: { [MANIFEST_PATH]: null, '.git': null, '.git/HEAD': DEV_OID },
+  { name: 'an unreadable manifest', entries: { [MARKETPLACE_PATH]: marketplace('.'), [MANIFEST_PATH]: null, '.git': null, '.git/HEAD': DEV_OID },
     title: 'Cockpit', footer: 'dev · 7314405' },
-  { name: 'an unreadable HEAD', entries: { '.git': null }, title: 'Cockpit 1.0.9 · dev', footer: 'dev' },
-  { name: 'an unreadable branch ref', entries: { '.git': null, '.git/HEAD': 'ref: refs/heads/topic' },
+  { name: 'an unreadable HEAD', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null }, title: 'Cockpit 1.0.9 · dev', footer: 'dev' },
+  { name: 'an unreadable branch ref', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': 'ref: refs/heads/topic' },
     title: 'Cockpit 1.0.9 · dev', footer: 'dev · topic' },
 ]
 
@@ -221,16 +230,17 @@ for (const fixture of installationCases) test(`the pane identifies ${fixture.nam
   await pane.unmount()
 })
 
-test('session start loads the footer and opening the pane again picks up a changed branch', async ($, on) => {
-  const { files, titles } = installationFiles(on, { '.git': null, '.git/HEAD': `ref: refs/heads/${DEV_BRANCH}`, [`.git/refs/heads/${DEV_BRANCH}`]: DEV_OID })
+test('opening the pane again picks up a changed branch and shortens the footer at narrow widths', async ($, on) => {
+  const { files, titles } = installationFiles(on, { [MARKETPLACE_PATH]: marketplace('.'), '.git': null,
+    '.git/HEAD': `ref: refs/heads/${DEV_BRANCH}`, [`.git/refs/heads/${DEV_BRANCH}`]: DEV_OID })
   await $.session.start(restartStart)
+  await openCockpit($)
   const columns = 21
   const narrow = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: columns } })
   const footer = await narrow.find({ type: 'Text', text: /^dev ·/ })
   expect(footer?.text).toBe(`dev · ${DEV_BRANCH}`.slice(0, columns - 1) + '…')
   expect(footer?.props).toMatchObject({ dimColor: true, wrap: 'truncate-end' })
   await narrow.unmount()
-  await openCockpit($)
   files.set('.git/HEAD', 'ref: refs/heads/next')
   files.set('.git/refs/heads/next', `9876543${'b'.repeat(33)}`)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -241,6 +251,32 @@ test('session start loads the footer and opening the pane again picks up a chang
   expect((await pane.find({ type: 'Text', text: /^dev ·/ }))?.text).toBe('dev · next @ 9876543')
   await band.unmount()
   await pane.unmount()
+})
+
+test('a stalled version read leaves session start free to finish', async ($, on) => {
+  savingsSession(on)
+  let markReading!: () => void
+  let releaseRead!: () => void
+  const reading = new Promise<void>(resolve => { markReading = resolve })
+  const blocked = new Promise<void>(resolve => { releaseRead = resolve })
+  on('fs.read', async (_, e) => {
+    if (!outputKey(e.path).endsWith(`/${MANIFEST_PATH}`)) return { deny: 'File unavailable' }
+    markReading()
+    await blocked
+    return fileRead(e, JSON.stringify({ version: '1.0.9' }))
+  })
+  const started = $.session.start(restartStart)
+  const timers = globalThis as unknown as { setTimeout: (callback: () => void, ms: number) => number; clearTimeout: (id: number) => void }
+  let timeout: number | undefined
+  try {
+    await reading
+    const watchdog = new Promise<boolean>(resolve => { timeout = timers.setTimeout(() => resolve(false), 500) })
+    expect(await Promise.race([started.then(() => true), watchdog])).toBe(true)
+  } finally {
+    if (timeout !== undefined) timers.clearTimeout(timeout)
+    releaseRead()
+    await started
+  }
 })
 
 // Mimic the host discarding its state values while leaving the plugin module loaded.
