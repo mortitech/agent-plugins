@@ -90,7 +90,7 @@ for (const reason of ['clear', 'resume'] as const) {
         return { catch: () => undefined }
       }
       register(capture as unknown as Parameters<typeof register>[0], {})
-      const engine = { state: {
+      const engine = { clock: { now: async () => NOW }, state: {
         get: async ({ key }: { key: string }) => ({ value: destination.get(key), version: 0 }),
         set: async ({ key }: { key: string }, value: unknown) => { destination.set(key, value); return { isSet: true, version: 1 } },
       } } as unknown as EngineInterface
@@ -388,6 +388,49 @@ test('a restored map ends interrupted cards, drops malformed cards and stays unr
   expect(await pane.find({ type: 'Text', text: /stopped ~<1m ago/ })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /Bad family|Bad time|Bad model|\/private/ })).toBe(undefined)
   expect(reads).toEqual([])
+  await pane.unmount()
+})
+
+for (const order of ['with the map', 'after the map'] as const) test(`a card running at the restart stops at the conversation's last request when the kept cache comes back ${order}`, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  const running = {
+    ...finishedRun, id: 'toolu_long', label: 'Long build', status: 'running', endedAt: undefined, exitCode: undefined,
+    lastAt: undefined, startedAt: NOW - 30 * MIN,
+  }
+  const keptMap = { entries: [running], finishedShown: 0 }
+  const keptCache = { ttl: '1h', expiresAt: NOW + 59 * MIN, requestAt: NOW - MIN }
+  const state = new Map<string, unknown>(order === 'with the map' ? [['keptCache', keptCache]] : [])
+  replace(state)
+  // The kit does not expose a state replay call. Invoke the registered replay hooks as the host does, ahead of session.start.
+  type Replay = ($: EngineInterface, e: StateSetEvent, next: Next<'state.set'>) => Promise<unknown>
+  const replays = new Map<string, Replay>()
+  const capture = (event: string, matcher: { key?: string }, hook: Replay) => {
+    if (event === 'state.set' && matcher.key) replays.set(matcher.key, hook)
+    return { catch: () => undefined }
+  }
+  register(capture as unknown as Parameters<typeof register>[0], {})
+  const engine = { clock: { now: async () => NOW }, state: {
+    get: async ({ key }: { key: string }) => ({ value: state.get(key), version: 0 }),
+    set: async ({ key }: { key: string }, value: unknown) => { state.set(key, value); return { isSet: true, version: 1 } },
+  } } as unknown as EngineInterface
+  const raise = async (key: 'keptMap' | 'keptCache', value: unknown) => {
+    const next = Object.assign(async () => {
+      state.set(key, value)
+      return { value: { isSet: true, version: 1 } }
+    }, { origin: { plugin: 'engine', tier: 'core' } }) as unknown as Next<'state.set'>
+    await replays.get(key)?.(engine, { plugin: 'cockpit', key, value, previous: undefined, lasts: 'transcript' } as unknown as StateSetEvent, next)
+  }
+  await raise('keptMap', keptMap)
+  if (order === 'after the map') await raise('keptCache', keptCache)
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /Long build/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /stopped ~1m ago/ })).toBeDefined()
   await pane.unmount()
 })
 

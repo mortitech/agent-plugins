@@ -163,16 +163,32 @@ async function saveMap($: EngineInterface, generation: number) {
   }
 }
 
+// The cards a restore ended because they were still running when the map was kept. The kept cache can come back after
+// the map, and its last request then moves their guessed end later.
+let stoppedByRestore = new Set<string>()
+
 async function loadMap($: EngineInterface, generation: number, value: unknown) {
   if (generation !== conversationGeneration || value === undefined) return
-  const [listed, shell, past] = await Promise.all([read($, agents), read($, runs), read($, history)])
+  const [listed, shell, past, cache, now] = await Promise.all([
+    read($, agents), read($, runs), read($, history), $.state.get(cacheRef), $.clock.now(),
+  ])
   if (listed.length || shell.length || past.length) return
-  const kept = restoreMap(value)
-  if (!kept?.agents.length) return
+  const kept = restoreMap(value, restoreCache(cache.value, now)?.requestAt)
+  if (!kept?.agents.length || generation !== conversationGeneration) return
+  stoppedByRestore = new Set(kept.stopped)
   // History is drawn on the map but never enters the live lists that readers and task notices follow.
   await updateFor(generation, guard => update($, opened, guard(() => kept.opened)))
   await updateFor(generation, guard => update($, finishedShown, guard(() => kept.finishedShown)))
   await updateFor(generation, guard => update($, history, guard(() => kept.agents)))
+}
+
+async function liftStopped($: EngineInterface, generation: number, value: unknown) {
+  if (generation !== conversationGeneration || !stoppedByRestore.size) return
+  const at = restoreCache(value, await $.clock.now())?.requestAt
+  if (at === undefined) return
+  const later = (a: Agent) => stoppedByRestore.has(a.id) && a.endedAt !== undefined && a.endedAt < at
+  await updateFor(generation, guard => update($, history, guard(list =>
+    list.some(later) ? list.map(a => (later(a) ? { ...a, endedAt: at } : a)) : list)))
 }
 
 async function saveCache($: EngineInterface, generation: number, held: StateRead<KeptCache>, kept: KeptCache) {
@@ -945,6 +961,7 @@ export const register: Register = on => {
       watches = []
       logCursors.clear()
       readingLogs.clear()
+      stoppedByRestore = new Set()
       settled.clear()
       settling.clear()
       failed.clear()
@@ -956,6 +973,13 @@ export const register: Register = on => {
     const generation = conversationGeneration
     const result = await next(e)
     if (next.origin.plugin === 'engine' && result.value?.isSet) await loadMap($, generation, (await $.state.get(mapRef)).value)
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('state.set', { plugin: 'cockpit', key: 'keptCache' }, async ($, e, next) => {
+    const generation = conversationGeneration
+    const result = await next(e)
+    if (next.origin.plugin === 'engine' && result.value?.isSet) await liftStopped($, generation, (await $.state.get(cacheRef)).value)
     return result
   }).catch(($, e, next) => next(e))
 
