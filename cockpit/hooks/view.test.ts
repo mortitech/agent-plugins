@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Agent } from '../types'
+import { restoreMap, snapshot } from './history'
 import {
   agentLine,
   antigravityLog,
@@ -57,6 +58,32 @@ const agent = (id: string, extra: Partial<Agent> = {}): Agent => ({
   startedAt: NOW - 3 * MIN,
   samples: [],
   ...extra,
+})
+
+test('the snapshot round-trips teammate addresses and their parent links', () => {
+  const kept = snapshot([agent('lead@team'), agent('scout@team', { parentId: 'lead@team' })], { 'lead@team': true }, 0)
+  const restored = restoreMap(JSON.parse(JSON.stringify(kept)))
+  expect(restored?.agents.map(({ id, parentId }) => [id, parentId])).toEqual([['lead@team', undefined], ['scout@team', 'lead@team']])
+  expect(restored?.opened).toEqual({ 'lead@team': true })
+})
+
+test('the snapshot normalizes controls in live card text and keeps the card', () => {
+  const kept = snapshot([agent('one', { label: 'review\timports\x1b' })], {}, 0)
+  expect(restoreMap(kept)?.agents.map(a => a.label)).toEqual(['review imports'])
+})
+
+test('a restore ends each card still running when the map was kept at a guess and lists it', () => {
+  const kept = JSON.parse(JSON.stringify(snapshot([
+    agent('quiet', { startedAt: NOW - 30 * MIN }),
+    agent('busy', { startedAt: NOW - 30 * MIN, lastAt: NOW - 2 * MIN }),
+    agent('done', { status: 'completed', startedAt: NOW - 30 * MIN, endedAt: NOW - 20 * MIN }),
+  ], {}, 0)))
+  const restored = restoreMap(kept)!
+  const by = Object.fromEntries(restored.agents.map(a => [a.id, a]))
+  expect([by.quiet!.status, by.quiet!.endedAt, by.quiet!.guessed]).toEqual(['killed', NOW - 30 * MIN, true])
+  expect(by.busy!.endedAt).toBe(NOW - 2 * MIN)
+  expect([by.done!.endedAt, by.done!.guessed]).toEqual([NOW - 20 * MIN, undefined])
+  expect([...restored.stopped].sort()).toEqual(['busy', 'quiet'])
 })
 const CODEX_OUTPUT = [
   'OpenAI Codex v0.169.0 (research preview)',
@@ -187,6 +214,10 @@ test('model names: short for the groups, full with effort for the session', asyn
   expect(shortModel('sonnet')).toBe('Sonnet')
   expect(shortModel('gpt-6.2-sol')).toBe('Sol')
   expect(shortModel('gpt-6.1')).toBe('gpt-6.1')
+  expect(shortModel('gemini-4-carbon')).toBe('Carbon')
+  expect(shortModel('gemini-4-neon-xhigh')).toBe('Neon')
+  expect(shortModel('gemini-4-hydrogen')).toBe('Hydrogen')
+  expect(shortModel('gemini-4')).toBe('gemini-4')
   expect(modelName('claude-sonnet-5-5')).toBe('Sonnet 5.5')
   expect(modelName('gpt-6.2-sol')).toBe('gpt-6.2-sol')
   expect(modelWithEffort('claude-opus-5-5', 'xhigh')).toBe('Opus 5.5 · xhigh')

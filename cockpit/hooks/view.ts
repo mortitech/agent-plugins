@@ -121,7 +121,7 @@ const COLD = 'the cache is cold; the next message warms it'
 export function warmPlan(cache: CacheFigures | null, w: Warm, contextTokens: number | undefined, now: number): WarmPlan {
   if (w.stopped) return { why: w.stopped }
   if (w.busy) return { why: 'waiting while Claude works' }
-  if (w.idleSince === undefined) return { why: 'starts after Claude replies' }
+  if (w.waitingForTurn || w.idleSince === undefined) return { why: 'starts after Claude replies' }
   const expiry = warmExpiry(cache, w)
   if (cache === null || expiry === undefined || expiry <= now) return { why: COLD }
   if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping` }
@@ -136,12 +136,13 @@ export const pingHeld = (u: ModelUsage) => u.cache_read_input_tokens > 0 && u.ca
 
 export const percentTone = (pct: number): Tone => (pct >= 90 ? 'error' : pct >= 70 ? 'warning' : 'success')
 
-// A model's name for the row: claude-opus-5-5 → Opus, gpt-6.2-sol → Sol; anything else as it is.
+// A model's name for the row: claude-opus-5-5 → Opus, gpt-6.2-sol → Sol, gemini-4-carbon → Carbon; anything else as it is.
 export function shortModel(id?: string): string {
   if (!id) return '?'
   const claude = /^(?:claude-)?(opus|sonnet|haiku|fable)\b/.exec(id)
   if (claude) return cap(claude[1] ?? '')
-  const named = /^gpt-[\d.]+-([a-z]+)$/.exec(id)
+  // An Antigravity model may carry its effort as a suffix: gemini-4-neon-xhigh → Neon.
+  const named = /^gpt-[\d.]+-([a-z]+)$/.exec(id) ?? /^gemini-[\d.]+-([a-z]+)(?:-(?:low|medium|high|xhigh))?$/.exec(id)
   return named ? cap(named[1] ?? '') : id
 }
 
@@ -349,7 +350,7 @@ export function since(ms: number): string {
 }
 
 export const isActive = (a: Agent) => a.endedAt === undefined && !ENDED.has(a.status) && a.status !== 'idle'
-export const isEnded = (a: Agent) => a.endedAt !== undefined || ENDED.has(a.status)
+export const isEnded = (a: Pick<Agent, 'endedAt' | 'status'>) => a.endedAt !== undefined || ENDED.has(a.status)
 
 // An agent's state and time: running · 3m, waiting · 1m, done 2m ago · took 11m (without took where room is short).
 export function agentState(a: Agent, now: number, withTook = true): string {

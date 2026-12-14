@@ -7,6 +7,8 @@ export type CacheFigures = {
   recacheTokens?: number
 }
 
+export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number }
+
 // One plan usage window (the engine's SessionRateLimit).
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 
@@ -16,6 +18,7 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 export type Gauges = {
   model: string
   cache: CacheFigures | null
+  keptCache?: KeptCache
   readPct?: number
   contextTokens?: number
   contextWindow?: number
@@ -25,7 +28,7 @@ export type Gauges = {
 
 // Keep warm in this session: whether Claude is working, since when it sits idle, the pings of this idle stretch,
 // the expiry the last good ping set, the expiry already pinged for, and why it stopped.
-export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; stopped?: string }
+export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string }
 
 // One agent on the map: a Claude subagent from the engine's list, or a Codex run Claude started in a shell.
 export type Agent = {
@@ -89,6 +92,11 @@ export type Agent = {
   asked?: string
 }
 
+export type KeptCard = Pick<Agent, 'id' | 'parentId' | 'family' | 'type' | 'model' | 'effort' | 'label' | 'status'
+  | 'startedAt' | 'endedAt' | 'guessed' | 'lastAt' | 'ttl' | 'contextTokens' | 'session' | 'resumable'
+  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel'> & { open?: boolean }
+export type KeptMap = { entries: KeptCard[]; finishedShown: number }
+
 // A scheduled wake of this session: a cron task or a one-shot wakeup.
 export type Wake = { id: string; schedule: string; recurring: boolean; prompt: string }
 
@@ -110,6 +118,9 @@ declare module 'claude-code' {
       opened: Record<string, boolean>
       // How many finished agents beyond the three newest the map shows.
       finishedShown: number
+      keptMap: KeptMap
+      keptCache: KeptCache
+      history: Agent[]
     }
   }
 }

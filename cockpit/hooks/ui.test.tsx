@@ -1,7 +1,8 @@
-import type { AgentInfo, EngineInterface, RenderElement, RenderInput } from 'claude-code'
+import type { AgentInfo, EngineInterface, Next, On, RenderElement, RenderInput, StateSetEvent } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { Mounted } from 'claude-code/testing'
 import { register } from './register'
-import type { Agent } from '../types'
+import type { Agent, KeptCache } from '../types'
 
 const fileRead = (e: { as?: string }, text: string) => ({
   value: e.as === 'bytes' ? { base64: btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('')) } : text,
@@ -21,6 +22,528 @@ const PANE = {
   props: { title: 'Cockpit', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 const OUTPUT = 'model: gpt-6.2-sol\nreasoning effort: high\n--------\nuser\nfix\nexec\npwsh -Command \'npm test\' in D:\\repo\n'
+
+const restartStart = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+const finishedRun = {
+  id: 'toolu_finished', family: 'codex', type: 'Codex', label: 'Review imports', status: 'completed',
+  startedAt: NOW - 10 * MIN, endedAt: NOW - 2 * MIN, lastAt: NOW - 3 * MIN,
+  session: '01a24b4d-dd22-7000-8000-000000000002', exitCode: 0,
+} as const
+const foundButton = async (pane: Mounted<'terminal', 'Pane'>, label: string) =>
+  (await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)
+
+// Mimic the host discarding its state values while leaving the plugin module loaded.
+function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
+  let replacement: Map<string, unknown> | undefined
+  on('state.get', async (_, e, next) => {
+    const wait = e.plugin === 'cockpit' ? beforeRead?.(e.key) : undefined
+    if (wait) await wait
+    const result = await next(e)
+    if (e.plugin !== 'cockpit' || !replacement || result.value === undefined) return result
+    return { value: { ...result.value, value: replacement.get(e.key) } }
+  })
+  on('state.set', async (_, e, next) => {
+    const result = await next(e)
+    if (e.plugin === 'cockpit' && result.value?.isSet) replacement?.set(e.key, e.value)
+    return result
+  })
+  return (state: Map<string, unknown>) => { replacement = state }
+}
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`an in-process ${reason} starts with the destination conversation's state`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const replace = mockConversationState(on)
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: false }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+    on('session.model', () => ({ value: 'main' }))
+    const seen: (string | undefined)[] = []
+    on('session.usage', (_, e) => {
+      seen.push(e.breakdown)
+      return { value: { startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [] } }
+    })
+    const old = {
+      entries: [{ ...finishedRun, label: 'Previous conversation' }],
+      finishedShown: 0,
+    }
+    replace(new Map<string, unknown>([
+      ['keptMap', old], ['keptCache', { ttl: '1h', expiresAt: NOW + 20 * MIN, requestAt: NOW - 40 * MIN }],
+    ]))
+    await $.session.start(restartStart)
+    const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await before.find({ type: 'Text', text: /Previous conversation/ })).toBeDefined()
+    await before.unmount()
+
+    await $.session.end({ reason, sessionId: 'previous', resume: { id: 'previous' } })
+    const destination = new Map<string, unknown>()
+    replace(destination)
+    if (reason === 'resume') {
+      const keptMap = { entries: [{ ...finishedRun, label: 'Resumed conversation' }], finishedShown: 0 }
+      // The kit does not expose a state replay call. Invoke the registered replay hook as the host does.
+      type Replay = ($: EngineInterface, e: StateSetEvent, next: Next<'state.set'>) => Promise<unknown>
+      let replay: Replay | undefined
+      const capture = (event: string, matcher: { key?: string }, hook: Replay) => {
+        if (event === 'state.set' && matcher.key === 'keptMap') replay = hook
+        return { catch: () => undefined }
+      }
+      register(capture as unknown as Parameters<typeof register>[0], {})
+      const engine = { state: {
+        get: async ({ key }: { key: string }) => ({ value: destination.get(key), version: 0 }),
+        set: async ({ key }: { key: string }, value: unknown) => { destination.set(key, value); return { isSet: true, version: 1 } },
+      } } as unknown as EngineInterface
+      const next = Object.assign(async () => {
+        destination.set('keptMap', keptMap)
+        return { value: { isSet: true, version: 1 } }
+      }, { origin: { plugin: 'engine', tier: 'core' } }) as unknown as Next<'state.set'>
+      await replay?.(engine, { plugin: 'cockpit', key: 'keptMap', value: keptMap, previous: undefined, lasts: 'transcript' }, next)
+      destination.set('keptCache', { ttl: '1h', expiresAt: NOW + 20 * MIN, requestAt: NOW - 40 * MIN })
+    }
+
+    await clock.advance(5_000)
+    expect(seen).toEqual(['summary', 'summary'])
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await pane.find({ type: 'Text', text: /Previous conversation/ })).toBe(undefined)
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    if (reason === 'clear') {
+      expect(await pane.find({ type: 'Text', text: 'No agents running yet.' })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: '20m' })).toBe(undefined)
+      expect(destination.has('keptMap')).toBe(false)
+    } else {
+      expect(await pane.find({ type: 'Text', text: /Resumed conversation/ })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: '20m' })).toBeDefined()
+    }
+    await band.unmount()
+    await pane.unmount()
+  })
+}
+
+for (const [source, reason] of [['notification', 'clear'], ['foreground completion', 'clear'], ['notification', 'resume']] as const) {
+  test(`a final script read from a ${source} cannot add cards after ${reason}`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    const replace = mockConversationState(on)
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+    on('session.cwd', () => ({ value: '/' }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: false }))
+    on('prompt.submit', (_, e) => ({ text: e.text }))
+    const background = source === 'notification'
+    on('tool.run', () => ({ result: {
+      stdout: '', stderr: '', interrupted: false, ...(background ? { backgroundTaskId: 'launcher' } : {}),
+    } }))
+    let started: () => void = () => {}
+    let release: () => void = () => {}
+    const finalRead = new Promise<void>(r => { started = r })
+    const gate = new Promise<void>(r => { release = r })
+    let reads = 0
+    on('fs.read', async () => {
+      if (++reads === 1) return { value: '# launcher is being prepared\n' }
+      started()
+      await gate
+      return { value: 'codex exec "check the imports"\n' }
+    })
+    await $.session.start(restartStart)
+    const call = $.tool.call({ tool: 'Bash', command: 'bash ./launch.sh', description: 'Previous launcher', run_in_background: background })
+    const ending = background ? call.then(() => $.prompt.submit({
+      text: '<task-notification><task-id>launcher</task-id><status>completed</status></task-notification>',
+      wait: false, origin: { kind: 'task-notification' },
+    })) : call
+    const kept = reason === 'resume' ? { entries: [{ ...finishedRun, label: 'Destination card' }], finishedShown: 0 } : undefined
+    const destination = new Map<string, unknown>(kept ? [['keptMap', kept], ['history', [{ ...kept.entries[0], samples: [] }]]] : [])
+    try {
+      await finalRead
+      await $.session.end({ reason, sessionId: 'previous', resume: { id: 'previous' } })
+      replace(destination)
+    } finally {
+      release()
+    }
+    await ending
+    const cards = () => ({ runs: destination.get('runs') ?? [], keptMap: destination.get('keptMap') })
+    expect(cards()).toEqual({ runs: [], keptMap: kept })
+    await clock.advance(5_000)
+    expect(cards()).toEqual({ runs: [], keptMap: kept })
+  })
+}
+
+test('an atom update that began before clear leaves the destination run untouched', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('classic.Stop', () => ({}))
+  let started: () => void = () => {}
+  let release: () => void = () => {}
+  const reading = new Promise<void>(r => { started = r })
+  const gate = new Promise<void>(r => { release = r })
+  let hold = false
+  const replace = mockConversationState(on, key => {
+    if (hold && key === 'runs') {
+      hold = false
+      started()
+      return gate
+    }
+  })
+  await $.session.start(restartStart)
+  hold = true
+  const stop = $.classic.Stop({ stop_hook_active: false, background_tasks: [] })
+  const run = { ...finishedRun, id: 'destination', status: 'running', endedAt: undefined, taskId: 'live', samples: [] }
+  const destination = new Map<string, unknown>([['runs', [run]]])
+  try {
+    await reading
+    await $.session.end({ reason: 'clear', sessionId: 'previous', resume: { id: 'previous' } })
+    replace(destination)
+  } finally {
+    release()
+  }
+  await stop
+  expect(destination.get('runs')).toEqual([run])
+  expect(destination.has('keptMap')).toBe(false)
+})
+
+test('Keep warm waits for a main turn after nothing to fork and then rearms', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  replace(new Map([['keptCache', { ttl: '1h', expiresAt: NOW + 3 * MIN + 5_000, requestAt: NOW - 57 * MIN + 5_000, tokens: 25_000 }]]))
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('store.get', () => ({ value: true }))
+  on('agent.list', () => ({ value: [] }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.toast', () => ({ value: undefined }))
+  let expiresAt: number | undefined
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [],
+    ...(expiresAt ? { promptCache: { isWarm: true, expiresAt, ttl: '5m' as const } } : {}),
+  } }))
+  const forks: number[] = []
+  on('model.fork', () => {
+    forks.push(clock.now())
+    return forks.length === 1 ? { value: { isAnswered: false, reason: 'nothing-to-fork' } }
+      : { value: { isAnswered: true, text: 'ok', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 25_000 } } }
+  })
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /starts after .* replies/ })).toBeDefined()
+  expect((await pane.find({ key: 'keepWarm' }))?.props.label).toBe('Keep warm: on')
+  expiresAt = clock.now() + 5 * MIN
+  await clock.advance(4 * MIN)
+  expect(forks).toEqual([NOW + 5_000])
+  await $.turn.start({ text: 'go', turnId: 'first' })
+  expiresAt = clock.now() + 5 * MIN
+  await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId: 'first', reason: 'answer' })
+  const nextPing = expiresAt - MIN
+  await clock.advance(4 * MIN)
+  expect(forks).toEqual([NOW + 5_000, nextPing])
+  await pane.unmount()
+})
+
+test('a successful renewal survives restart with the original idle limit', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  const idleSince = NOW - 440 * MIN
+  const original: KeptCache = { ttl: '1h', expiresAt: NOW + 3 * MIN + 5_000, requestAt: NOW - 57 * MIN + 5_000, tokens: 25_000 }
+  const saved = new Map<string, unknown>([['keptCache', original], ['warm', { busy: false, pings: 0, idleSince }]])
+  replace(saved)
+  let live = true
+  let tokens = 25_000
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens, percent: 25 }, rateLimits: [],
+    ...(live ? { promptCache: { isWarm: true, expiresAt: original.expiresAt, ttl: '1h' as const } } : {}),
+  } }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: true }))
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: {
+    input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 25_000,
+  } } }))
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const renewed = saved.get('keptCache')
+  expect(renewed).toMatchObject({ expiresAt: NOW + 5_000 + 60 * MIN, requestAt: NOW + 5_000, idleSince, tokens: 25_000 })
+  tokens = 26_000
+  await clock.advance(5_000)
+  expect(saved.get('keptCache')).toMatchObject({ expiresAt: NOW + 5_000 + 60 * MIN, idleSince, tokens: 26_000 })
+  // Only the transcript record is available on restart.
+  live = false
+  replace(new Map([['keptCache', saved.get('keptCache')]]))
+  await $.session.start(restartStart)
+  await clock.advance(4 * MIN)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: '56m' })).toBeDefined()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /stopped after 8 idle hours/ })).toBeDefined()
+  await pane.unmount()
+  await band.unmount()
+})
+
+test('an upgrade seeds unchanged live cache figures from the previous gauges', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const cache = { isWarm: true, expiresAt: NOW + 20 * MIN, ttl: '1h' as const }
+  const saved = new Map<string, unknown>([['gauges', { model: 'main', cache, contextTokens: 25_000, contextWindow: 100_000, limits: [] }]])
+  mockConversationState(on)(saved)
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('session.model', () => ({ value: 'main' }))
+  on('session.usage', () => ({ value: {
+    startedAt: NOW, context: { window: 100_000, tokens: 25_000, percent: 25 }, rateLimits: [], promptCache: cache,
+  } }))
+  await $.session.start(restartStart)
+  expect(saved.get('keptCache')).toMatchObject({ expiresAt: cache.expiresAt, requestAt: NOW - 40 * MIN, tokens: 25_000 })
+})
+
+test('the map keeps recent cards and fold choices within the transcript cap', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', () => ({ value: false }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const runs: Agent[] = Array.from({ length: 400 }, (_, i) => ({
+    ...finishedRun, id: `run-${i}`, label: '\u2603'.repeat(800), endedAt: finishedRun.endedAt + i,
+    outputPath: '/private/output', samples: [1, 2, 3], ...(i === 399 ? { label: 'Latest review' } : {}),
+  }))
+  let written: unknown
+  let replay: { entries: { id: string; open?: boolean }[]; finishedShown: number } | undefined
+  const reset = new Map<string, unknown>([['opened', {}], ['finishedShown', 0]])
+  on('state.get', async (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') return { value: { value: replay ? [] : runs, version: 1 } }
+    if (e.plugin === 'cockpit' && e.key === 'keptMap' && replay) return { value: { version: (await next(e)).value?.version ?? 0, value: replay } }
+    if (e.plugin === 'cockpit' && replay && reset.has(e.key)) return { value: { version: (await next(e)).value?.version ?? 0, value: reset.get(e.key) } }
+    return next(e)
+  })
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'keptMap' && e.lasts === 'transcript') written = e.value
+    if (e.plugin === 'cockpit' && replay) reset.delete(e.key)
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'finished-more' })
+  await pane.press({ key: String((await foundButton(pane, 'Open Codex Latest review'))?.key) })
+  await pane.unmount()
+  expect(written).toBeDefined()
+  const held = written as { entries: { id: string; open?: boolean }[]; finishedShown: number }
+  const json = JSON.stringify(held)
+  expect(new TextEncoder().encode(json).length < 100_000).toBe(true)
+  expect(json).not.toMatch(/samples|\/private\/output/)
+  expect(held.entries.length < runs.length).toBe(true)
+  expect(held.entries.map(r => r.id)).toEqual(runs.slice(-held.entries.length).reverse().map(r => r.id))
+  expect(held.entries[0]?.open).toBe(true)
+  expect(held.finishedShown).toBe(20)
+
+  // Replay what the engine stored, with the previous process's live map gone.
+  replay = held
+  await $.session.start(restartStart)
+  const resumed = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await foundButton(resumed, 'Close Codex Latest review')).toBeDefined()
+  expect(await resumed.find({ key: 'finished-hide' })).toBeDefined()
+  expect(await resumed.find({ type: 'Text', text: /codex exec resume/ })).toBeDefined()
+  await resumed.unmount()
+})
+
+test('a restored map ends interrupted cards, drops malformed cards and stays unread', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('agent.list', () => ({ value: [] }))
+  const reads: string[] = []
+  on('fs.read', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.stat', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.list', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.exists', (_, e, next) => { reads.push(e.path); return next(e) })
+  const interrupted = {
+    ...finishedRun, id: 'toolu_interrupted', label: 'Interrupted review', status: 'running', endedAt: undefined, exitCode: undefined,
+    startedAt: NOW - MIN, lastAt: NOW, open: true,
+    outputPath: '/private/output', logPath: '/private/log', sessionPath: '/private/session', taskId: 'old-task',
+  }
+  let kept: unknown = {
+    entries: [interrupted, { ...finishedRun, id: 'bad1', label: 'Bad family', family: 'other' },
+      { ...finishedRun, id: 'bad2', label: 'Bad time', startedAt: 'yesterday' },
+      { ...finishedRun, id: 'bad3', label: 'Bad model', model: {} }],
+    finishedShown: 20,
+  }
+  on('state.get', async (_, e, next) => e.plugin === 'cockpit' && e.key === 'keptMap'
+    ? { value: { version: (await next(e)).value?.version ?? 0, value: kept } } : next(e))
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') kept = e.value
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  await $.prompt.submit({ text: '<task-id>old-task</task-id><tool-use-id>toolu_interrupted</tool-use-id><status>completed</status>', origin: { kind: 'task-notification' }, wait: false })
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await foundButton(pane, 'Close Codex Interrupted review')).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /stopped ~<1m ago/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Bad family|Bad time|Bad model|\/private/ })).toBe(undefined)
+  expect(reads).toEqual([])
+  await pane.unmount()
+})
+
+// The kit does not expose a state replay call. Raise the registered replay hooks as the host does, ahead of session.start,
+// with the engine's own catch: a hook that throws is caught by its handler.
+function replayer(state: Map<string, unknown>, pause?: { key: string; until: Promise<void>; reached: () => void }) {
+  type Replay = ($: EngineInterface, e: StateSetEvent, next: Next<'state.set'>) => Promise<unknown>
+  const hooks = new Map<string, Replay>()
+  const catches = new Map<string, Replay>()
+  const capture = (event: string, matcher: { key?: string }, hook: Replay) => {
+    if (event === 'state.set' && matcher.key) hooks.set(matcher.key, hook)
+    return { catch: (handler: Replay) => { if (event === 'state.set' && matcher.key) catches.set(matcher.key, handler) } }
+  }
+  register(capture as unknown as Parameters<typeof register>[0], {})
+  const failing = new Set<string>()
+  const engine = { clock: { now: async () => NOW }, state: {
+    get: async ({ key }: { key: string }) => ({ value: state.get(key), version: 0 }),
+    set: async ({ key }: { key: string }, value: unknown) => {
+      if (pause?.key === key) { pause.reached(); await pause.until }
+      if (failing.has(key)) throw new Error(`${key} write failed`)
+      state.set(key, value)
+      return { isSet: true, version: 1 }
+    },
+  } } as unknown as EngineInterface
+  let writes = 0
+  const raise = async (key: 'keptMap' | 'keptCache', value: unknown) => {
+    const next = Object.assign(async () => {
+      writes++
+      state.set(key, value)
+      return { value: { isSet: true, version: 1 } }
+    }, { origin: { plugin: 'engine', tier: 'core' } }) as unknown as Next<'state.set'>
+    const e = { plugin: 'cockpit', key, value, previous: undefined, lasts: 'transcript' } as unknown as StateSetEvent
+    try { return await hooks.get(key)!(engine, e, next) } catch { return catches.get(key)!(engine, e, next) }
+  }
+  return { raise, failing, writes: () => writes }
+}
+
+const longBuild = {
+  ...finishedRun, id: 'toolu_long', label: 'Long build', status: 'running', endedAt: undefined, exitCode: undefined,
+  lastAt: undefined, startedAt: NOW - 30 * MIN,
+}
+const lastRequest = { ttl: '1h', expiresAt: NOW + 59 * MIN, requestAt: NOW - MIN }
+
+for (const order of ['with the map', 'while the map loads', 'after the map'] as const) test(`a card running at the restart stops at the conversation's last request when the kept cache comes back ${order}`, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  const state = new Map<string, unknown>(order === 'with the map' ? [['keptCache', lastRequest]] : [])
+  replace(state)
+  let release = () => {}
+  let reached = () => {}
+  const atOpened = new Promise<void>(resolve => { reached = resolve })
+  const pause = order === 'while the map loads' ? { key: 'opened', until: new Promise<void>(resolve => { release = resolve }), reached } : undefined
+  const { raise } = replayer(state, pause)
+  const mapDone = raise('keptMap', { entries: [longBuild], finishedShown: 0 })
+  if (order === 'while the map loads') {
+    await atOpened
+    await raise('keptCache', lastRequest)
+    release()
+  }
+  await mapDone
+  if (order === 'after the map') await raise('keptCache', lastRequest)
+  await $.session.start(restartStart)
+  await clock.advance(5_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /Long build/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /stopped ~1m ago/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('a restore that fails after the kept value landed never makes the write again', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const replace = mockConversationState(on)
+  const state = new Map<string, unknown>()
+  replace(state)
+  const replay = replayer(state)
+  replay.failing.add('opened')
+  expect(await replay.raise('keptMap', { entries: [longBuild], finishedShown: 0 })).toEqual({ value: { isSet: true, version: 1 } })
+  replay.failing.delete('opened')
+  expect(await replay.raise('keptMap', { entries: [longBuild], finishedShown: 0 })).toEqual({ value: { isSet: true, version: 1 } })
+  replay.failing.add('history')
+  expect(await replay.raise('keptCache', lastRequest)).toEqual({ value: { isSet: true, version: 1 } })
+  expect(replay.writes()).toBe(3)
+})
+
+test('a hot reload keeps the live map instead of replaying the kept cards', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  const live = { ...finishedRun, label: 'Live review', status: 'running', endedAt: undefined, samples: [10, 20] }
+  let reload: unknown = { entries: [{ ...finishedRun, label: 'Saved review' }], finishedShown: 20 }
+  on('state.get', async (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') return { value: { value: [live], version: 1 } }
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') return { value: { version: (await next(e)).value?.version ?? 0, value: reload } }
+    return next(e)
+  })
+  const writes: unknown[] = []
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && ['history', 'runs', 'opened', 'finishedShown'].includes(e.key)) writes.push(e.key)
+    if (e.plugin === 'cockpit' && e.key === 'keptMap') reload = e.value
+    return next(e)
+  })
+  await $.session.start(restartStart)
+  expect(writes).toEqual([])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /Live review/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Saved review|stopped ~/ })).toBe(undefined)
+  await pane.unmount()
+})
+
+for (const keepWarm of [false, true]) {
+  test(keepWarm ? 'a kept expiry plans one ping and a miss stops it' : 'the row shows the kept expiry until the engine reports a cache', async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    on('command.register', () => ({ value: { command: 'cockpit' } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.model', () => ({ value: 'main' }))
+    on('agent.list', () => ({ value: [] }))
+    on('store.get', () => ({ value: keepWarm }))
+    let live = false
+    const expiresAt = NOW + 4 * MIN
+    const liveExpiry = NOW + 6 * MIN + 5_000
+    on('session.usage', () => ({ value: {
+      startedAt: NOW, context: { window: 100_000, tokens: 0, percent: 0 }, rateLimits: [],
+      ...(live ? { promptCache: { isWarm: true, expiresAt: liveExpiry, ttl: '5m' as const } } : {}),
+    } }))
+    const pings: number[] = []
+    on('model.fork', () => {
+      pings.push(clock.now())
+      return { value: { isAnswered: true as const, text: 'ok', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 25_000, cache_read_input_tokens: 0 } } }
+    })
+    let kept: unknown = { ttl: '1h', expiresAt, requestAt: expiresAt - 60 * MIN, tokens: 25_000 }
+    on('state.get', async (_, e, next) => e.plugin === 'cockpit' && e.key === 'keptCache'
+      ? { value: { version: (await next(e)).value?.version ?? 0, value: kept } } : next(e))
+    on('state.set', (_, e, next) => {
+      if (e.plugin === 'cockpit' && e.key === 'keptCache' && e.lasts === 'transcript') kept = e.value
+      return next(e)
+    })
+    await $.session.start(restartStart)
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    if (!keepWarm) expect(await band.find({ type: 'Text', text: '4m' })).toBeDefined()
+    expect(pings).toEqual([])
+    await clock.advance(MIN)
+    expect(pings).toEqual(keepWarm ? [NOW + MIN] : [])
+    for (let i = 0; i < 3; i++) await clock.advance(MIN)
+    expect(await band.find({ type: 'Text', text: 'cold' })).toBeDefined()
+    expect(pings).toEqual(keepWarm ? [NOW + MIN] : [])
+    live = true
+    await clock.advance(5_000)
+    expect(await band.find({ type: 'Text', text: '2m' })).toBeDefined()
+    expect(kept).toMatchObject({ ttl: '5m', expiresAt: liveExpiry, requestAt: liveExpiry - 5 * MIN })
+    await band.unmount()
+  })
+}
 
 test('the row and the map show a Claude agent and a Codex run, its live step and its end', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
@@ -102,8 +625,8 @@ test('the row and the map show a Claude agent and a Codex run, its live step and
     expect((await band.find({ type: 'Text', text: /Sonnet/ }))?.text).toBe('● Sonnet')
     expect((await band.find({ type: 'Text', text: /Sol/ }))?.text).toBe('■ Sol')
     expect((await band.find({ type: 'Text', text: /42m/ }))?.text).toBe('42m')
-    // The cache bar draws both its parts with ▰, eight in all, as a Mac font draws ▱ taller; the button opens the pane.
-    expect((await band.find({ type: 'Text', text: /^▰{8}$/ }))?.text).toBe('▰'.repeat(8))
+    // The cache bar draws both its parts with ▰, five in all (a fifth of its lifetime each), as a Mac font draws ▱ taller; the button opens the pane.
+    expect((await band.find({ type: 'Text', text: /^▰{5}$/ }))?.text).toBe('▰'.repeat(5))
     expect((await band.find({ type: 'Button', key: 'map' }))?.props.label).toBe('Cockpit')
     await band.press({ key: 'map' })
     await band.unmount()
@@ -1986,7 +2509,8 @@ test('Antigravity uses its own log for model, conversation and progress without 
   log += prefix + 'printmode.go:20] Print mode: conversation=' + session + ', sending message\n' + (prefix + 'http_helpers.go:817] POST https://example.com/streamGenerateContent ResponseID: 123\n').repeat(2)
   await clock.advance(5_000)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Text', text: /\u25c6 gemini-4-neon/ }))?.props.color).toBe('merged')
+  // The row names an Antigravity group by its short model name, as it does Sol and Astra.
+  expect((await band.find({ type: 'Text', text: /\u25c6 Neon$/ }))?.props.color).toBe('merged')
   await band.unmount()
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /^Antigravity$/ }))?.props.color).toBe('merged')

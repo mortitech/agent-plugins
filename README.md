@@ -13,13 +13,13 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 /plugin install cockpit --marketplace mortitech/agent-plugins
 ```
 
-<img src="assets/pane.png" width="920" alt="The cockpit pane in the Claude Code desktop app: a Keep warm switch, bars for the cache, cache hits, context and the plan's usage windows, a scheduled wake, and a map of the agents Claude runs with a timeline beside it.">
+<img src="assets/pane.gif" width="920" alt="The cockpit pane in the Claude Code desktop app at work: a Keep warm switch, bars for the cache, cache hits, context and the plan's usage windows, a scheduled wake, and a live map of the Antigravity, Codex and Claude CLI runs Claude started, with their model requests and steps updating and a timeline beside it.">
 
 </div>
 
 ## What it shows
 
-<img src="assets/band.png" width="720" alt="The cockpit's row above the prompt: the cache bar with 57 minutes left and keep warm on, Opus 5.5 at xhigh effort, running agents by model, and a Cockpit button.">
+<img src="assets/band.png" width="720" alt="The cockpit's row above the prompt: the cache bar with 56 minutes left and keep warm on, Opus 5.5 at xhigh effort, running agents by model (two Carbon, Neon, Sol and Astra), and a Cockpit button.">
 
 **A row above the prompt.** The prompt cache draining to its expiry, the main model and its effort, every running agent by model, and a **Cockpit** button that opens the pane. While Keep warm is on, the row also shows `↻ warm`.
 
@@ -77,6 +77,8 @@ Every agent Claude runs is drawn as a tree under the session: its own subagents,
 - **Timeline:** a pane about 1000 px wide or more (for example after ⤢) draws a timeline beside the tree, with a bar per agent from its start to its end or to now: in its family's colour while it runs, faded once it finishes, and red if it failed.
 - **Details:** hover a card for its full step, and for a run's output file. In the terminal the map is a text tree with the same open and close buttons.
 
+The live map stays through a plugin reload. When you return to a conversation after a restart, the cockpit brings back its recent cards and what you chose to open or fold. It keeps the running cards first, then the newest finished ones that fit in the conversation. A card that was still running reads `stopped`, with a `~` at its last known time. Those cards show the details the cockpit already had. `/clear` starts with an empty map.
+
 </details>
 
 <details>
@@ -104,6 +106,8 @@ The prompt cache lapses when a session sits idle past its lifetime (1 hour or 5 
 - **When it pings:** only while Claude is idle, and only for a conversation of 20k tokens or more.
 - **When it stops:** after 8 idle hours (1 idle hour for a 5-minute cache), or once a ping fails to read the cache. Past that point the pings would cost more than the re-cache they save.
 - **Cost:** each ping is billed as a cache read of the conversation, a small share of what caching it again costs, plus a one-word reply.
+
+When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits and stop rules.
 
 </details>
 

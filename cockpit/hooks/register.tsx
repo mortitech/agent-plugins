@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, StateRead, Timer } from 'claude-code'
 
-import type { Agent, Gauges, Warm } from '../types'
+import type { Agent, Gauges, KeptCache, Warm } from '../types'
+import { restoreCache, restoreMap, snapshot } from './history'
 import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
@@ -65,6 +66,9 @@ const warm = atom({ plugin: 'cockpit', key: 'warm' } as const, IDLE)
 const keepWarm = atom({ plugin: 'cockpit', key: 'keepWarm' } as const, false)
 const opened = atom({ plugin: 'cockpit', key: 'opened' } as const, {})
 const finishedShown = atom({ plugin: 'cockpit', key: 'finishedShown' } as const, 0)
+const history = atom({ plugin: 'cockpit', key: 'history' } as const, [])
+const mapRef = { plugin: 'cockpit', key: 'keptMap' } as const
+const cacheRef = { plugin: 'cockpit', key: 'keptCache' } as const
 // The switch is one preference for the computer: every session reads it from the store shared across sessions.
 const SWITCH = 'keepWarm'
 
@@ -112,8 +116,9 @@ const LATE = 30_000
 const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
+let conversationGeneration = 0
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
-const last = { gauges: '', agents: '' }
+let last = { gauges: '', agents: '', runsVersion: -1 }
 // When the context breakdown was last asked for: it names the window auto-compact empties, which moves only with the
 // model or the settings, so a minute's ticks share one local estimate.
 let windowReadAt = 0
@@ -123,14 +128,92 @@ const drawingRetries = new Map<string, number>()
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
 
+const switched = Symbol('conversation switched')
+type GuardChange = <T>(change: (value: T) => T) => (value: T) => T
+// Keep each atom at its update call so the host can validate its address.
+async function updateFor<T>(generation: number, write: (guard: GuardChange) => Promise<T>) {
+  if (generation !== conversationGeneration) return
+  try {
+    return await write(change => value => {
+      // The state read and any compare-and-set retry can cross a conversation change.
+      if (generation !== conversationGeneration) throw switched
+      return change(value)
+    })
+  } catch (error) {
+    if (error !== switched) throw error
+  }
+}
+
+function withHistory(live: Agent[], past: Agent[]) {
+  const ids = new Set(live.map(a => a.id))
+  return [...live, ...past.filter(a => !ids.has(a.id))]
+}
+
+async function saveMap($: EngineInterface, generation: number) {
+  // Read the live map again after a competing save, so a late writer cannot put back an earlier snapshot.
+  while (generation === conversationGeneration) {
+    const held = await $.state.get(mapRef)
+    const [listed, shell, past, choices, folded] = await Promise.all([
+      read($, agents), read($, runs), read($, history), read($, opened), read($, finishedShown),
+    ])
+    if (generation !== conversationGeneration) return
+    const kept = snapshot(withHistory([...listed, ...shell.filter(r => !r.conditional)], past), choices, folded)
+    if (JSON.stringify(held.value) === JSON.stringify(kept) || (held.value === undefined && kept.entries.length === 0)) return
+    if ((await $.state.set(mapRef, kept, { lasts: 'transcript', ifVersion: held.version })).isSet) return
+  }
+}
+
+// The cards a restore ended because they were still running when the map was kept. They stopped no earlier than the
+// conversation's last request, which the kept cache holds and which can come back before, during or after the map.
+let stoppedByRestore = new Set<string>()
+
+async function loadMap($: EngineInterface, generation: number, value: unknown) {
+  if (generation !== conversationGeneration || value === undefined) return
+  const [listed, shell, past] = await Promise.all([read($, agents), read($, runs), read($, history)])
+  if (listed.length || shell.length || past.length) return
+  const kept = restoreMap(value)
+  if (!kept?.agents.length || generation !== conversationGeneration) return
+  stoppedByRestore = new Set(kept.stopped)
+  // History is drawn on the map but never enters the live lists that readers and task notices follow.
+  await updateFor(generation, guard => update($, opened, guard(() => kept.opened)))
+  await updateFor(generation, guard => update($, finishedShown, guard(() => kept.finishedShown)))
+  await updateFor(generation, guard => update($, history, guard(() => kept.agents)))
+  await liftStopped($, generation)
+}
+
+async function liftStopped($: EngineInterface, generation: number) {
+  if (generation !== conversationGeneration || !stoppedByRestore.size) return
+  const [cache, now] = await Promise.all([$.state.get(cacheRef), $.clock.now()])
+  const at = restoreCache(cache.value, now)?.requestAt
+  if (at === undefined) return
+  const later = (a: Agent) => stoppedByRestore.has(a.id) && a.endedAt !== undefined && a.endedAt < at
+  await updateFor(generation, guard => update($, history, guard(list =>
+    list.some(later) ? list.map(a => (later(a) ? { ...a, endedAt: at } : a)) : list)))
+}
+
+async function saveCache($: EngineInterface, generation: number, held: StateRead<KeptCache>, kept: KeptCache) {
+  if (generation === conversationGeneration && JSON.stringify(held.value) !== JSON.stringify(kept))
+    await $.state.set(cacheRef, kept, { lasts: 'transcript', ifVersion: held.version })
+}
+
+function idleStart(g: Gauges | null, w: Warm) {
+  return w.idleSince ?? g?.keptCache?.idleSince ?? g?.keptCache?.requestAt
+}
+
+function planWarm(g: Gauges | null, w: Warm, now: number) {
+  return warmPlan(g?.cache ?? null, { ...w, idleSince: idleStart(g, w) }, g?.keptCache?.tokens ?? g?.contextTokens, now)
+}
+
 // Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
 // ones, which keep the call's task and its end. A script that went missing keeps what it held.
-async function recheck($: EngineInterface, w: Watch) {
+async function recheck($: EngineInterface, generation: number, w: Watch) {
+  if (generation !== conversationGeneration || w.isDenied) return
   w.isReading = true
   try {
     const found = await findRuns(w.command, w.cwd, async path => {
       if (!w.frozen.has(path)) {
         const text = await $.fs.read(path, { length: SCRIPT }).catch(() => undefined)
+        if (generation !== conversationGeneration) return
         // A later call may have frozen it while this read was in flight: what it read then is that call's.
         if (w.frozen.has(path)) return w.texts.get(path)
         if (text?.includes('\0')) return text
@@ -138,14 +221,15 @@ async function recheck($: EngineInterface, w: Watch) {
       }
       return w.texts.get(path)
     }, w.tool)
-    if (JSON.stringify(found) === JSON.stringify(w.found)) return
+    if (generation !== conversationGeneration || JSON.stringify(found) === JSON.stringify(w.found)) return
     const ofThis = ofCall(w.id)
     const previous = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
     // A newly discovered append may already have written its header; starting now leaves it unknown, not the old run's.
     const nextCards = await cards($, found, w, previous)
+    if (generation !== conversationGeneration) return
     w.found = found
     // Its task and end are read as the cards go in: the call may have returned, or its notice come, during the read.
-    await update($, runs, list => {
+    await updateFor(generation, guard => update($, runs, guard(list => {
       if (w.isDenied) return list
       const was = list.find(r => ofThis(r) && r.endedAt !== undefined)
       const end = w.ended
@@ -153,12 +237,13 @@ async function recheck($: EngineInterface, w: Watch) {
         : was && { status: was.status, endedAt: was.endedAt, exitCode: was.exitCode, ...(was.guessed ? { guessed: true as const } : {}) }
       const next = nextCards.map(r => ({ ...taskOutput(r, w.outputPath), taskId: w.taskId, ...end }))
       return addCards(list.filter(r => !ofThis(r)), next)
-    })
+    })))
   } finally {
-    w.isReading = false
+    if (generation === conversationGeneration) w.isReading = false
   }
 }
-const reread = ($: EngineInterface, w: Watch) => (w.reading = w.reading.then(() => recheck($, w)).catch(() => undefined))
+const reread = ($: EngineInterface, generation: number, w: Watch) =>
+  (w.reading = w.reading.then(() => recheck($, generation, w)).catch(() => undefined))
 
 // One shell call, and the cards for the runs it starts: one keeps the call's id and description, several are numbered.
 type Call = { id: string; agentId?: string; description?: string; startedAt: number }
@@ -282,7 +367,7 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
 // A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
 // watched, as it may write them itself.
 type Start = { call: Call; watch?: Watch }
-async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: string; description?: string; command: string; tool: Shell }): Promise<Start | undefined> {
+async function begin($: EngineInterface, generation: number, e: { tool_use_id: string; agentId?: string; description?: string; command: string; tool: Shell }): Promise<Start | undefined> {
   const folder = await $.session.cwd().catch(() => cwd)
   const texts = new Map<string, string | undefined>()
   const found = await findRuns(e.command, folder, async path => {
@@ -291,6 +376,7 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
     if (!text?.includes('\0')) texts.set(path, text)
     return text
   }, e.tool).catch((): Found[] => [])
+  if (generation !== conversationGeneration) return
   for (const w of watches)
     for (const [path, text] of texts)
       if (w.texts.has(path) && !w.frozen.has(path)) {
@@ -301,8 +387,9 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
   const call: Call = { id: e.tool_use_id, agentId: e.agentId, description: e.description, startedAt: await $.clock.now() }
   if (found.length > 0) {
     const next = await cards($, found, call)
-    await update($, runs, list => addCards(list, next))
+    await updateFor(generation, guard => update($, runs, guard(list => addCards(list, next))))
   }
+  if (generation !== conversationGeneration) return
   if (texts.size === 0) return { call }
   const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
@@ -311,26 +398,31 @@ async function begin($: EngineInterface, e: { tool_use_id: string; agentId?: str
 
 // The call has run: a background run takes its task, a foreground one ends with the call once its scripts were read a
 // last time.
-async function finish($: EngineInterface, { call, watch }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
+async function finish($: EngineInterface, generation: number, { call, watch }: Start, result: { result?: unknown; deny?: unknown; isError?: boolean }) {
+  if (generation !== conversationGeneration) return
   const ofThis = ofCall(call.id)
   if (result.deny !== undefined) {
     if (watch) {
       watch.isDenied = true
       unwatch(watch)
     }
-    return update($, runs, list => list.filter(r => !ofThis(r)))
+    return updateFor(generation, guard => update($, runs, guard(list => list.filter(r => !ofThis(r)))))
   }
   const out = result.result as { backgroundTaskId?: string; backgroundOutputPath?: string; stdout?: unknown; stderr?: unknown } | undefined
   const now = await $.clock.now()
+  if (generation !== conversationGeneration) return
   if (out?.backgroundTaskId) {
     const { backgroundTaskId: taskId, backgroundOutputPath } = out
     if (watch) Object.assign(watch, { taskId, outputPath: backgroundOutputPath })
     // Only a sole Codex card may take the task output; multiple runs keep their own named files.
-    return update($, runs, list => protectLogOutputs(list.map(r => (ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r))))
+    return updateFor(generation, guard => update($, runs, guard(list =>
+      protectLogOutputs(list.map(r => ofThis(r) ? { ...taskOutput(r, backgroundOutputPath), taskId } : r)),
+    )))
   }
   if (watch) {
     unwatch(watch)
-    await reread($, watch)
+    await reread($, generation, watch)
+    if (generation !== conversationGeneration) return
   }
   // Only a call with one Codex run may attribute its shown header. A named, unshared file written by that run
   // takes precedence when it has a session header; the combined output can contain other commands' headers.
@@ -347,7 +439,7 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
       own = codexHeader(await $.fs.read(path, { offset, length: HEAD }).catch(() => ''))
     }
   }
-  await update($, runs, list => {
+  await updateFor(generation, guard => update($, runs, guard(list => {
     const mine = list.filter(r => ofThis(r) && r.family === 'codex')
     const only = mine.length === 1 && mine[0]?.toCall ? mine[0] : undefined
     return endRun(ofThis, result.isError ? 'failed' : 'completed', now)(list.map(r => {
@@ -358,8 +450,8 @@ async function finish($: EngineInterface, { call, watch }: Start, result: { resu
       // A session file linked by an earlier header belongs to that session, not the one the selected header names.
       return withHeader(r.session === preferred.session ? r : { ...r, sessionPath: undefined, sessionSize: undefined }, preferred)
     }))
-  })
-  await confirm($)
+  })))
+  await confirm($, generation)
 }
 
 // What makes a card the same run as when its output was read.
@@ -369,7 +461,8 @@ const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.launchM
 // without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
 // which ran. Each file is read once a pass, so runs that share it are decided alike; branches of one family there both
 // show. A call's end decides its runs at once, before a later call can write the same file.
-async function confirm($: EngineInterface) {
+async function confirm($: EngineInterface, generation: number) {
+  if (generation !== conversationGeneration) return
   const list = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
   const decided = new Map<string, { same: string; ran: boolean }>()
   const times = new Map<string, Promise<{ mtimeMs: number; size: number } | undefined>>()
@@ -416,7 +509,7 @@ async function confirm($: EngineInterface) {
   }
   if (decided.size === 0 && ![...checked.values()].some(c => c.offset !== c.from)) return
   // A card replaced meanwhile (another run, file, model or effort under the same id) waits for the next pass.
-  await update($, runs, now =>
+  await updateFor(generation, guard => update($, runs, guard(now =>
     now.flatMap(r => {
       const same = sameRun(r)
       const c = checked.get(r.id)
@@ -426,27 +519,27 @@ async function confirm($: EngineInterface) {
       const { conditional: _, ...sure } = card
       return d.ran ? [sure] : []
     }),
-  )
+  )))
 }
 
 // A running run: a background Codex run's output file first, for the model, effort and session its header names and
 // its latest step, read again if a retry started it over; then, once its session is known, its own session file (not
 // for a run that shares its call with another of its family). A Claude CLI run without a known session writes its
 // answer only at the end, so its file says nothing while it runs.
-async function watchRun($: EngineInterface, r: Agent): Promise<Agent> {
+async function watchRun($: EngineInterface, generation: number, r: Agent): Promise<Agent> {
   const output = readPath(r)
   if (r.family === 'antigravity') {
     if (!r.logPath || r.logShared || readingLogs.has(logKey(r))) return r
     if (r.endedAt !== undefined) {
       const v = version(r)
-      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, r, r.endedAt)
+      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, generation, r, r.endedAt)
     }
-    return watchAntigravity($, r, r.logPath)
+    return watchAntigravity($, generation, r, r.logPath)
   }
   if (r.endedAt !== undefined) {
     const v = version(r)
     const readable = r.session !== undefined || (r.family === 'codex' && !r.outputShared && output !== undefined)
-    return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, r, r.endedAt)
+    return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, generation, r, r.endedAt)
   }
   const card = r.family === 'codex' && !r.outputShared && output !== undefined ? await watchOutput($, r, output) : r
   if (card.session === undefined || card.resumable === false || card.shared) return card
@@ -463,11 +556,12 @@ type LogCursor = { size: number; mtime: number; offset: number; head: string; pa
 const logCursors = new Map<string, LogCursor>()
 const readingLogs = new Set<string>()
 const logKey = (r: Agent) => JSON.stringify([r.id, r.startedAt, r.logPath, r.launchModel, r.launchEffort, r.launchSession])
-async function watchAntigravity($: EngineInterface, r: Agent, path: string): Promise<Agent> {
+async function watchAntigravity($: EngineInterface, generation: number, r: Agent, path: string): Promise<Agent> {
   const key = logKey(r)
   readingLogs.add(key)
   try {
     const { size, mtimeMs } = await $.fs.stat(path)
+    if (generation !== conversationGeneration) return r
     if (mtimeMs < r.startedAt - SKEW || mtimeMs > (r.endedAt ?? Infinity) + SKEW) return r
     let cursor = logCursors.get(key)
     if (!cursor || size !== cursor.size || mtimeMs !== cursor.mtime || (r.endedAt !== undefined && cursor.offset < size)) {
@@ -490,6 +584,7 @@ async function watchAntigravity($: EngineInterface, r: Agent, path: string): Pro
       const complete = r.endedAt === undefined ? bytes.lastIndexOf(10) + 1 : bytes.length
       const parsed = antigravityLog(new TextDecoder().decode(bytes.subarray(0, complete)), cursor?.parsed)
       cursor = { size, mtime: mtimeMs, offset: from + complete, head: await fingerprint(head), parsed }
+      if (generation !== conversationGeneration) return r
       logCursors.set(key, cursor)
     }
     const { model, effort } = antigravityModel(r.launchModel, r.launchEffort)
@@ -497,7 +592,7 @@ async function watchAntigravity($: EngineInterface, r: Agent, path: string): Pro
     const next = { model: model ?? parsed.model, effort: effort ?? parsed.effort, session: parsed.session ?? r.launchSession, resolvedModel: r.launchModel === undefined ? parsed.resolvedModel : undefined, activity: parsed.activity }
     return (Object.keys(next) as (keyof typeof next)[]).every(k => r[k] === next[k]) ? r : { ...r, ...next }
   } finally {
-    readingLogs.delete(key)
+    if (generation === conversationGeneration) readingLogs.delete(key)
   }
 }
 async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Promise<Agent> {
@@ -555,19 +650,20 @@ let loadedAt = Infinity
 // A finished run: a Codex run's header if no tick read one, then its session file: the model and effort it ran on and,
 // for a Codex run, its last model request while it ran. A session a tick read is kept: once the run ended, a later call
 // may write the same output file.
-async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Agent> {
+async function settle($: EngineInterface, generation: number, r: Agent, endedAt: number): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
   try {
     if (r.family === 'antigravity') {
-      const card = await watchAntigravity($, r, r.logPath!)
-      if (card === r) settled.add(v)
+      const card = await watchAntigravity($, generation, r, r.logPath!)
+      if (generation === conversationGeneration && card === r) settled.add(v)
       return card
     }
     const output = readPath(r)
     if (r.session === undefined && r.family === 'codex' && !r.outputShared && output !== undefined) {
       const { path, size, mtimeMs } = await outputStat($, r, output)
+      if (generation !== conversationGeneration) return r
       if (mtimeMs < r.startedAt - SKEW) {
         settled.add(v)
         return done
@@ -577,6 +673,7 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
       if (start !== from) done = { ...done, outputFrom: 0, outputMark: undefined, outputHeadMark: undefined }
       done = withHeader(done, codexHeader(await $.fs.read(path, { offset: start, length: HEAD })))
     }
+    if (generation !== conversationGeneration) return r
     if (done.session === undefined || done.resumable === false || done.shared) {
       settled.add(v)
       return done
@@ -587,6 +684,7 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
     const { card, text } = await readSession($, { ...done, sessionPath: path }, path, (await $.fs.stat(path)).size)
     return card.family === 'codex' ? { ...card, ...codexLastRequest(text, r.startedAt, endedAt) } : card
   } catch (e) {
+    if (generation !== conversationGeneration) return r
     // A failed read is tried again on the next ticks, FAILS times in all; then the card keeps what was read.
     const n = (failed.get(v) ?? 0) + 1
     failed.set(v, n)
@@ -594,7 +692,7 @@ async function settle($: EngineInterface, r: Agent, endedAt: number): Promise<Ag
     settled.add(v)
     return done
   } finally {
-    settling.delete(v)
+    if (generation === conversationGeneration) settling.delete(v)
   }
 }
 
@@ -627,31 +725,55 @@ async function sessionFile($: EngineInterface, family: Agent['family'], id: stri
 }
 
 // Rereads the session's figures, its agents and its Codex runs' output, writes what changed, and sends the cache toast once per expiry.
-async function refresh($: EngineInterface, readPct?: number) {
+async function refresh($: EngineInterface, generation: number, readPct?: number) {
+  if (generation !== conversationGeneration) return
+  const reading = last
   const now = await $.clock.now()
+  if (generation !== conversationGeneration) return
   const isWindowDue = now - windowReadAt >= MINUTE
   if (isWindowDue) windowReadAt = now
   const usage = await $.session.usage(isWindowDue ? { breakdown: 'summary' } : undefined).catch(() => undefined)
   const b = usage?.context.breakdown
   const old = (await $.state.get({ plugin: 'cockpit', key: 'gauges' })).value ?? null
+  const liveCache = usage?.promptCache
+  const heldCache = await $.state.get(cacheRef)
+  const saved = restoreCache(heldCache.value, now)
+  const kept = liveCache || (old?.cache && !old.keptCache) ? undefined : saved
   const g: Gauges = {
     model: await $.session.model().catch(() => old?.model ?? ''),
-    cache: usage?.promptCache ?? old?.cache ?? null,
+    cache: liveCache ?? (kept ? { ttl: kept.ttl, expiresAt: kept.expiresAt, isWarm: (kept.expiresAt ?? 0) > now } : old?.keptCache ? null : old?.cache ?? null),
+    keptCache: kept,
     readPct: readPct ?? old?.readPct,
     contextTokens: usage?.context.tokens ?? old?.contextTokens,
     contextWindow: b?.rawMaxTokens ?? old?.contextWindow ?? usage?.context.window,
     compactAt: b === undefined ? old?.compactAt : b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? b.rawMaxTokens) : null,
     limits: usage?.rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt })) ?? old?.limits ?? [],
   }
-  if (JSON.stringify(g) !== last.gauges) {
-    last.gauges = JSON.stringify(g)
-    await update($, gauges, () => g)
+  if (generation !== conversationGeneration) return
+  const gaugesJson = JSON.stringify(g)
+  if (gaugesJson !== reading.gauges) {
+    reading.gauges = gaugesJson
+    await updateFor(generation, guard => update($, gauges, guard<Gauges | null>(() => g)))
+  }
+  if (generation !== conversationGeneration) return
+  if (liveCache) {
+    const { expiresAt, ttl } = liveCache
+    const tokens = liveCache.recacheTokens ?? g.contextTokens
+    const newExpiry = old?.keptCache !== undefined || expiresAt !== old?.cache?.expiresAt || ttl !== old?.cache?.ttl
+    if (!saved || newExpiry || tokens !== saved.tokens) {
+      // The engine can still report the original expiry when a ping has already renewed it.
+      const requestAt = expiresAt !== undefined ? expiresAt - LIFETIME[ttl] : (!newExpiry ? saved?.requestAt ?? now : now)
+      const record = !newExpiry && saved?.idleSince !== undefined ? { ...saved, tokens } : { expiresAt, ttl, requestAt, tokens }
+      await saveCache($, generation, heldCache, record).catch(() => undefined)
+    }
   }
   const m = Math.floor(now / MINUTE)
-  if ((await $.state.get({ plugin: 'cockpit', key: 'minute' })).value !== m) await update($, minute, () => m)
+  if ((await $.state.get({ plugin: 'cockpit', key: 'minute' })).value !== m)
+    await updateFor(generation, guard => update($, minute, guard(() => m)))
 
   const listed = await $.agent.list().catch(() => [])
   const prev: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'agents' })).value ?? []
+  if (generation !== conversationGeneration) return
   const fresh: Agent[] = listed.map(a => {
     const before = prev.find(p => p.id === a.id)
     // Its end is a guess when the map first sees it already ended.
@@ -681,34 +803,40 @@ async function refresh($: EngineInterface, readPct?: number) {
     .filter(p => !listed.some(a => a.id === p.id))
     .map(p => ({ ...p, endedAt: p.endedAt ?? now, status: ENDED.has(p.status) ? p.status : 'completed' }))
   const next = keepFinished([...fresh, ...gone])
-  if (JSON.stringify(next) !== last.agents) {
-    last.agents = JSON.stringify(next)
-    await update($, agents, () => next)
+  const agentsJson = JSON.stringify(next)
+  const changedAgents = agentsJson !== reading.agents
+  if (changedAgents) {
+    reading.agents = agentsJson
+    await updateFor(generation, guard => update($, agents, guard(() => next)))
   }
 
   // Watched calls' scripts, read once a tick at most (other events refresh too) and not while a read is in flight. A
   // background call past LATE is let go unread once no read is in flight, so its notice still finds it until then; a
   // foreground one waits for its return and its last read.
   for (const w of [...watches]) {
+    if (generation !== conversationGeneration) return
     if (w.isReading || now < w.nextAt) continue
     if (now - w.startedAt >= LATE) {
       if (w.taskId !== undefined) unwatch(w)
       continue
     }
     w.nextAt = now + TICK
-    await reread($, w)
+    await reread($, generation, w)
   }
 
-  await confirm($)
-  const allRuns: Agent[] = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
+  await confirm($, generation)
+  const { value: allRuns = [], version: runVersion } = await $.state.get({ plugin: 'cockpit', key: 'runs' })
+  if (generation !== conversationGeneration) return
   const held = allRuns.filter(r => !r.conditional)
   const logKeys = new Set(held.filter(r => r.family === 'antigravity' && r.logPath && !r.logShared && (r.endedAt === undefined || (r.endedAt >= loadedAt && !settled.has(version(r))))).map(logKey))
   for (const key of logCursors.keys()) if (!logKeys.has(key) && !readingLogs.has(key)) logCursors.delete(key)
-  const watched = await Promise.all(held.map(r => watchRun($, r).catch(() => r)))
+  const watched = await Promise.all(held.map(r => watchRun($, generation, r).catch(() => r)))
+  if (generation !== conversationGeneration) return
   const seen = new Map(watched.flatMap((r, i) => (r === held[i] ? [] : [[r.id, { read: r, from: sameRun(held[i]), isFinal: held[i]?.endedAt !== undefined }] as const])))
   // A card takes only what its files said; the rest (its task, its end) may have changed meanwhile. A card replaced
   // during the read (another run, file, model or effort under the same id) takes nothing from it.
-  if (seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length) await update($, runs, list => {
+  const changedRuns = seen.size !== 0 || keepFinished(allRuns).length !== allRuns.length
+  if (changedRuns) await updateFor(generation, guard => update($, runs, guard(list => {
     const kept = keepFinished(
       list.map(r => {
         const w = seen.get(r.id)
@@ -734,51 +862,76 @@ async function refresh($: EngineInterface, readPct?: number) {
       }),
     )
     return seen.size === 0 && kept.length === list.length ? list : kept
-  })
+  })))
+  if (generation !== conversationGeneration) return
+  if (changedAgents || changedRuns || runVersion !== reading.runsVersion) {
+    const savedVersion = await saveMap($, generation).then(() => runVersion, () => -1)
+    if (generation !== conversationGeneration) return
+    reading.runsVersion = savedVersion
+  }
 
   // Keep warm: follow the computer's switch (another session may have flipped it), and ping when one is due.
   const isOn = (await $.store.get(SWITCH)) === true
-  if (((await $.state.get({ plugin: 'cockpit', key: 'keepWarm' })).value ?? false) !== isOn) await update($, keepWarm, () => isOn)
+  if (((await $.state.get({ plugin: 'cockpit', key: 'keepWarm' })).value ?? false) !== isOn)
+    await updateFor(generation, guard => update($, keepWarm, guard(() => isOn)))
   const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
-  const plan = warmPlan(g.cache, w, g.contextTokens, now)
-  if (isOn && g.cache !== null && pingDue(plan, w, now) && 'expiry' in plan) void ping($, plan.expiry, g.cache.ttl).catch(() => undefined)
+  if (generation !== conversationGeneration) return
+  const plan = planWarm(g, w, now)
+  if (isOn && pingDue(plan, w, now) && 'expiry' in plan) void ping($, generation, plan.expiry, g).catch(() => undefined)
 
   // The toast warns of an expiry nothing will prevent; a planned ping prevents it.
   const shown = keptCache(g.cache, w)
   const at = shown?.expiresAt
   if (isOn && 'at' in plan) return
   if (at === undefined || !toastDue(shown, now, (await $.state.get({ plugin: 'cockpit', key: 'warnedFor' })).value)) return
-  await update($, warnedFor, () => at)
+  await updateFor(generation, guard => update($, warnedFor, guard<number | null>(() => at)))
+  if (generation !== conversationGeneration) return
   $.ui.toast(`The prompt cache expires at ${clockTime(at)}, in ${Math.ceil((at - now) / MINUTE)} min`)
 }
 
 // One keep-warm ping: a fork over the session's transcript reads the cached prefix, which renews it, and adds nothing to the chat.
-async function ping($: EngineInterface, expiry: number, ttl: '5m' | '1h') {
-  if (pinging) return
+async function ping($: EngineInterface, generation: number, expiry: number, g: Gauges) {
+  if (generation !== conversationGeneration || pinging || g.cache === null) return
+  const { ttl } = g.cache
   pinging = true
   try {
     const start = await $.clock.now()
-    await update($, warm, w => ({ ...w, pingedFor: expiry }))
+    await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, pingedFor: expiry }))))
+    if (generation !== conversationGeneration) return
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
+    if (generation !== conversationGeneration) return
     // An interrupted ping gives way to the new turn, whatever it used before it stopped.
     if (!r.isAnswered && r.reason === 'aborted') return
+    if (!r.isAnswered && r.reason === 'nothing-to-fork') {
+      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, waitingForTurn: true as const }))))
+      return
+    }
     const u = 'usage' in r ? r.usage : undefined
-    if (u !== undefined && pingHeld(u)) await update($, warm, w => ({ ...w, pings: w.pings + 1, warmUntil: start + LIFETIME[ttl] }))
+    if (u !== undefined && pingHeld(u)) {
+      const expiresAt = start + LIFETIME[ttl]
+      const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, pings: w.pings + 1, warmUntil: expiresAt }))))
+      if (!w) return
+      const held = await $.state.get(cacheRef)
+      await saveCache($, generation, held, { ttl, expiresAt, requestAt: start, idleSince: idleStart(g, w),
+        tokens: g.cache.recacheTokens ?? g.keptCache?.tokens ?? g.contextTokens })
+    }
     // A ping that wrote the conversation again would do so each time: stop for this session.
-    else if (u !== undefined && u.cache_creation_input_tokens > 0) await update($, warm, w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))
+    else if (u !== undefined && u.cache_creation_input_tokens > 0)
+      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))))
     // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry.
-    else await update($, warm, w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))
+    else await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))))
   } finally {
-    pinging = false
+    if (generation === conversationGeneration) pinging = false
   }
 }
 
 // The switch: one preference for every session on this computer. Turning it on gives a stopped session a fresh try.
-async function setKeepWarm($: EngineInterface, isOn: boolean) {
+async function setKeepWarm($: EngineInterface, generation: number, isOn: boolean) {
+  if (generation !== conversationGeneration) return
   await $.store.set(SWITCH, isOn)
-  await update($, keepWarm, () => isOn)
-  if (isOn) await update($, warm, ({ stopped: _, ...w }) => w)
+  await updateFor(generation, guard => update($, keepWarm, guard(() => isOn)))
+  if (isOn) await updateFor(generation, guard => update($, warm, guard(({ stopped: _, ...w }) => w)))
 }
 
 // A run's end. The end a turn's close guesses, for a task it no longer lists, gives way to the task's own notice.
@@ -790,16 +943,55 @@ const endRun = (match: (r: Agent) => boolean, status: string, endedAt: number, e
   })
 
 // The main session's effort, from the hooks that carry it (a subagent's hooks name their agent_id).
-const noteEffort = async ($: EngineInterface, e: { agent_id?: string; effort?: { level: string } }) => {
+const noteEffort = async ($: EngineInterface, generation: number, e: { agent_id?: string; effort?: { level: string } }) => {
   const level = e.agent_id === undefined ? e.effort?.level : undefined
-  if (level !== undefined && (await $.state.get({ plugin: 'cockpit', key: 'effort' })).value !== level) await update($, effort, () => level)
+  if (level !== undefined && (await $.state.get({ plugin: 'cockpit', key: 'effort' })).value !== level)
+    await updateFor(generation, guard => update($, effort, guard<string | null>(() => level)))
 }
 
 export const register: Register = on => {
+  on('session.end', (_, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      // The host clears atoms after this event. The loaded module and its tick stay.
+      conversationGeneration++
+      last = { gauges: '', agents: '', runsVersion: -1 }
+      windowReadAt = 0
+      pinging = false
+      for (const w of watches) w.isDenied = true
+      watches = []
+      logCursors.clear()
+      readingLogs.clear()
+      stoppedByRestore = new Set()
+      settled.clear()
+      settling.clear()
+      failed.clear()
+    }
+    return next(e)
+  })
+
+  on('state.set', { plugin: 'cockpit', key: 'keptMap' }, async ($, e, next) => {
+    const generation = conversationGeneration
+    const result = await next(e)
+    // A restore that fails leaves the write as it landed: the catch below would make it again.
+    if (next.origin.plugin === 'engine' && result.value?.isSet)
+      await $.state.get(mapRef).then(held => loadMap($, generation, held.value)).catch(() => undefined)
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('state.set', { plugin: 'cockpit', key: 'keptCache' }, async ($, e, next) => {
+    const generation = conversationGeneration
+    const result = await next(e)
+    if (next.origin.plugin === 'engine' && result.value?.isSet) await liftStopped($, generation).catch(() => undefined)
+    return result
+  }).catch(($, e, next) => next(e))
+
   // A reload stops `every` and runs session.start again, which starts the tick anew.
   on('session.start', async ($, e, next) => {
+    const generation = conversationGeneration
     cwd = e.cwd
-    loadedAt = await $.clock.now()
+    const now = await $.clock.now()
+    if (generation !== conversationGeneration) return next(e)
+    loadedAt = now
     const prior = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
     const oldMarks = new Map<string, string>()
     for (const r of prior) for (const mark of [r.outputMark, r.outputHeadMark])
@@ -809,11 +1001,17 @@ export const register: Register = on => {
     // whose output reader is off drops the step it kept: it may hold another run's log, and nothing would refresh it.
     const readerOff = (r: Agent) => r.logPath === undefined && (r.logShared || r.outputShared || r.outputFileShared) === true
     if (oldMarks.size || prior.some(r => r.logPath !== undefined || readerOff(r)))
-      await update($, runs, list => protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) }))).map(r => (readerOff(r) ? { ...r, activity: undefined } : r)))
+      await updateFor(generation, guard => update($, runs, guard(list =>
+        protectLogOutputs(list.map(r => ({ ...r, outputMark: mark(r.outputMark), outputHeadMark: mark(r.outputHeadMark) })))
+          .map(r => readerOff(r) ? { ...r, activity: undefined } : r),
+      )))
+    await loadMap($, generation, (await $.state.get(mapRef)).value).catch(() => undefined)
+    if (generation !== conversationGeneration) return next(e)
     await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
+    if (generation !== conversationGeneration) return next(e)
     tick?.cancel()
-    tick = $.clock.every(TICK, () => void refresh($).catch(() => undefined))
-    await refresh($).catch(() => undefined)
+    tick = $.clock.every(TICK, () => void refresh($, conversationGeneration).catch(() => undefined))
+    await refresh($, generation).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -823,25 +1021,29 @@ export const register: Register = on => {
   }).catch(() => ({ text: 'The Cockpit could not open.' }))
 
   on('session.measure', async ($, e, next) => {
-    await refresh($).catch(() => undefined)
+    await refresh($, conversationGeneration).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // A main turn starting: the session is busy, and the next idle stretch counts its pings afresh.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined && !pinging) await update($, warm, w => ({ ...w, busy: true, pings: 0 }))
+    if (e.agentId === undefined && !pinging)
+      await updateFor(conversationGeneration, guard => update($, warm, guard(w => ({ ...w, busy: true, pings: 0 }))))
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // The main turn's share of its prompt the cache served; subagents' turns are left out. Its end starts an idle stretch.
   on('turn.complete', async ($, e, next) => {
+    const generation = conversationGeneration
     if (e.agentId === undefined && !pinging) {
       const now = await $.clock.now()
-      await update($, warm, w => ({ ...w, busy: false, idleSince: now }))
+      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, ...w }) => ({
+        ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
+      }))))
     }
     const u = e.agentId === undefined ? e.usage : undefined
     const prompt = u ? u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens : 0
-    await refresh($, u && prompt > 0 ? Math.round((100 * u.cache_read_input_tokens) / prompt) : undefined).catch(() => undefined)
+    await refresh($, generation, u && prompt > 0 ? Math.round((100 * u.cache_read_input_tokens) / prompt) : undefined).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -850,14 +1052,20 @@ export const register: Register = on => {
   // the call is allowed, and for the shells alone: a hook on every tool would change how the others run.
   on('tool.run', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
-    const start = await begin($, e).catch(() => undefined)
+    const generation = conversationGeneration
+    const start = await begin($, generation, e).catch(() => undefined)
+    if (start) await saveMap($, generation).catch(() => undefined)
     const result = await next(e)
-    if (start) await finish($, start, result).catch(() => undefined)
+    if (start) {
+      await finish($, generation, start, result).catch(() => undefined)
+      await saveMap($, generation).catch(() => undefined)
+    }
     return result
   }).catch(($, e, next) => next(e))
 
   // A background task's notice arrives as soon as the task ends: its run ends then, with its exit code.
   on('prompt.submit', async ($, e, next) => {
+    const generation = conversationGeneration
     if (e.origin.kind === 'task-notification') {
       const n = notice(e.text)
       if (n.taskId !== undefined || n.toolUseId !== undefined) {
@@ -866,39 +1074,46 @@ export const register: Register = on => {
         // A watched call keeps the end for the runs a read still in flight puts on the map, and within LATE its scripts
         // are read a last time, as they may have changed since the last tick.
         for (const w of watches.filter(isIt)) {
+          if (generation !== conversationGeneration) return next(e)
           w.ended = { status: n.status, at: now, exitCode: n.exitCode }
           unwatch(w)
-          if (now - w.startedAt < LATE) await reread($, w)
+          if (now - w.startedAt < LATE) await reread($, generation, w)
           else await w.reading
         }
-        await update($, runs, endRun(isIt, n.status, now, n.exitCode))
-        await confirm($)
+        await updateFor(generation, guard => update($, runs, guard(endRun(isIt, n.status, now, n.exitCode))))
+        await confirm($, generation)
+        await saveMap($, generation).catch(() => undefined)
       }
     }
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('classic.PostToolUse', async ($, e, next) => {
-    await noteEffort($, e)
+    await noteEffort($, conversationGeneration, e)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // At each turn's end the engine names the background work still in flight and the wakes it holds; a run whose notice was missed ends here.
   on('classic.Stop', async ($, e, next) => {
-    await noteEffort($, e)
+    const generation = conversationGeneration
+    await noteEffort($, generation, e)
     const now = await $.clock.now()
     const inFlight = new Set((e.background_tasks ?? []).map(t => t.id))
-    await update($, runs, endRun(r => r.taskId !== undefined && !inFlight.has(r.taskId), 'completed', now, undefined, true))
+    const end = endRun(r => r.taskId !== undefined && !inFlight.has(r.taskId), 'completed', now, undefined, true)
+    await updateFor(generation, guard => update($, runs, guard(end)))
     const held = (e.session_crons ?? []).map(({ id, schedule, recurring, prompt }) => ({ id, schedule, recurring, prompt }))
-    await update($, wakes, () => held)
+    await updateFor(generation, guard => update($, wakes, guard(() => held)))
+    await saveMap($, generation).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // The desktop's switch posts its new value; the answer hands it the value back as its props.
   on('ui.message', async ($, e, next) => {
+    const generation = conversationGeneration
     const data = e.data as { keepWarm?: unknown } | null
     if (e.requestId !== PANE || e.element !== 'keepWarm' || typeof data !== 'object' || typeof data?.keepWarm !== 'boolean') return next(e)
-    await setKeepWarm($, data.keepWarm)
+    await setKeepWarm($, generation, data.keepWarm)
+    if (generation !== conversationGeneration) return next(e)
     return { props: { isOn: data.keepWarm } }
   }).catch(($, e, next) => next(e))
 
@@ -931,13 +1146,13 @@ export const register: Register = on => {
     const kept = keptCache(g.cache, w)
     const cache = kept ? cacheView(kept, now) : null
     // While keep warm is on: ↻ in the cache's colour when a ping is planned, dim when it waits or stopped.
-    const willPing = isOn && 'at' in warmPlan(g.cache, w, g.contextTokens, now)
+    const willPing = isOn && 'at' in planWarm(g, w, now)
     // The band gives each plugin a row of its own; this is the cockpit's.
     return (
       <Box flexDirection="row" gap={2}>
         {cache && (
           <Box flexDirection="row" gap={1}>
-            {glyphBar(Text, cache.share, 8, cache.tone)}
+            {glyphBar(Text, cache.share, 5, cache.tone)}
             <Text dimColor>{cache.short}</Text>
             {isOn && (willPing ? <Text color={cache.tone}>↻ warm</Text> : <Text dimColor>↻ warm</Text>)}
           </Box>
@@ -957,13 +1172,14 @@ export const register: Register = on => {
   // hits, the context, the plan's usage windows and the wakes), then the agent tree (drawn where the surface has
   // drawings, else text), each agent opened or closed with the button beside it.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const generation = conversationGeneration
     const els = $.ui.resolve(e)
     const { Box, Button, Text } = els
     await read($, minute)
     const now = await $.clock.now()
     const g = await read($, gauges)
     const session = modelWithEffort(g?.model, await read($, effort))
-    const all = [...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)]
+    const all = withHistory([...(await read($, agents)), ...(await read($, runs)).filter(r => !r.conditional)], await read($, history))
     const finishedCount = await read($, finishedShown)
     // Drawn at the minute, as their times read: the pane redraws on every reading that changed (a token count, the
     // context), and a drawing whose markup changes is loaded again, which blinks and restarts its motion. Which finished
@@ -975,7 +1191,7 @@ export const register: Register = on => {
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
     const kept = keptCache(g?.cache ?? null, w)
-    const plan = warmPlan(g?.cache ?? null, w, g?.contextTokens, now)
+    const plan = planWarm(g, w, now)
     const renewal: Renewal = { isOn, ...(isOn && 'at' in plan ? { at: plan.at } : {}), ...(isOn && 'why' in plan ? { why: plan.why } : {}) }
     const figures: SessionProps = {
       now,
@@ -1013,7 +1229,10 @@ export const register: Register = on => {
           label={e.surface === 'vscode' ? undefined : `${r.isOpen ? 'Close' : 'Open'} ${r.agent.type} ${r.agent.label}`}
           plain
           dimColor
-          onPress={() => update($, opened, m => ({ ...m, [r.agent.id]: !r.isOpen }))}
+          onPress={async () => {
+            await updateFor(generation, guard => update($, opened, guard(m => ({ ...m, [r.agent.id]: !r.isOpen }))))
+            await saveMap($, generation).catch(() => undefined)
+          }}
         >
           {r.isOpen ? '▾' : '▸'}
         </Button>
@@ -1091,14 +1310,20 @@ export const register: Register = on => {
                 label={`Show ${Math.min(FINISHED_PAGE, folded)} more finished`}
                 plain
                 dimColor
-                onPress={() => update($, finishedShown, n => n + Math.min(FINISHED_PAGE, folded))}
+                onPress={async () => {
+                  await updateFor(generation, guard => update($, finishedShown, guard(n => n + Math.min(FINISHED_PAGE, folded))))
+                  await saveMap($, generation).catch(() => undefined)
+                }}
               >
                 {`Show ${Math.min(FINISHED_PAGE, folded)} more`}
               </Button>
             )}
             {folded > 0 && finishedCount > 0 && <Text dimColor>·</Text>}
             {finishedCount > 0 && (
-              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={() => update($, finishedShown, () => 0)}>
+              <Button key="finished-hide" label="Hide older finished" plain dimColor onPress={async () => {
+                await updateFor(generation, guard => update($, finishedShown, guard(() => 0)))
+                await saveMap($, generation).catch(() => undefined)
+              }}>
                 {folded > 0 ? 'Hide' : 'Hide older finished'}
               </Button>
             )}
@@ -1125,7 +1350,7 @@ export const register: Register = on => {
               <Button
                 key="keepWarm"
                 label={isOn ? 'Keep warm: on' : 'Keep warm: off'}
-                onPress={async () => setKeepWarm($, (await $.store.get(SWITCH)) !== true)}
+                onPress={async () => setKeepWarm($, generation, (await $.store.get(SWITCH)) !== true)}
               >
                 <Text color={isOn ? COLORS.on : undefined} dimColor={!isOn}>
                   {isOn ? '●' : '○'}
