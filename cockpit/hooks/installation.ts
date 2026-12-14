@@ -25,9 +25,13 @@ async function listsCheckout($: EngineInterface, dir: string, root: string) {
   if (!contents) return false
   try {
     const plugins: unknown = JSON.parse(contents)?.plugins
+    if (!Array.isArray(plugins)) return false
+    const sources = plugins.flatMap(entry => entry?.name === 'cockpit' && typeof entry.source === 'string'
+      && entry.source.length > 0 ? [outputKey(join(dir, entry.source))] : [])
     const pluginRoot = outputKey(root)
-    return Array.isArray(plugins) && plugins.some(entry => entry?.name === 'cockpit' && typeof entry.source === 'string'
-      && entry.source.length > 0 && outputKey(join(dir, entry.source)) === pluginRoot)
+    if (sources.includes(pluginRoot)) return true
+    const foldedRoot = pluginRoot.toLowerCase()
+    return sources.some(source => source.toLowerCase() === foldedRoot) && (await $.session.info()).platform === 'windows'
   } catch { return false }
 }
 

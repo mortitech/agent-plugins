@@ -139,6 +139,7 @@ const drawingRetries = new Map<string, number>()
 
 let installation: Installation = { title: 'Cockpit' }
 let installationRead: Promise<Installation> | undefined
+let paneOpenSequence = 0
 async function refreshInstallation($: EngineInterface) {
   const reading = readInstallation($)
   installationRead = reading
@@ -147,7 +148,9 @@ async function refreshInstallation($: EngineInterface) {
   return info
 }
 async function openPane($: EngineInterface) {
+  const sequence = ++paneOpenSequence
   const { title } = await refreshInstallation($)
+  if (sequence !== paneOpenSequence) return
   return $.ui.open({ id: PANE, title, closeOnEscape: true })
 }
 

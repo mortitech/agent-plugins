@@ -279,6 +279,43 @@ test('a stalled version read leaves session start free to finish', async ($, on)
   }
 })
 
+test('only the newer pane open uses its title when the older read finishes last', async ($, on) => {
+  savingsSession(on)
+  const titles: string[] = []
+  let markStartupRead!: () => void
+  let markOlderRead!: () => void
+  let releaseOlderRead!: () => void
+  const startupRead = new Promise<void>(resolve => { markStartupRead = resolve })
+  const olderRead = new Promise<void>(resolve => { markOlderRead = resolve })
+  const held = new Promise<void>(resolve => { releaseOlderRead = resolve })
+  let reads = 0
+  on('fs.read', async (_, e) => {
+    if (!outputKey(e.path).endsWith(`/${MANIFEST_PATH}`)) return { deny: 'File unavailable' }
+    const read = ++reads
+    if (read === 1) markStartupRead()
+    if (read === 2) {
+      markOlderRead()
+      await held
+    }
+    return fileRead(e, JSON.stringify({ version: read <= 2 ? '1.0.8' : '1.0.9' }))
+  })
+  on('ui.open', (_, e) => { if (e.title) titles.push(e.title); return { value: { isPlaced: true } } })
+  await $.session.start(restartStart)
+  await startupRead
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const older = openCockpit($)
+  try {
+    await olderRead
+    await band.press({ key: 'map' })
+    expect(titles).toEqual(['Cockpit 1.0.9'])
+  } finally {
+    releaseOlderRead()
+    await older
+    await band.unmount()
+  }
+  expect(titles).toEqual(['Cockpit 1.0.9'])
+})
+
 // Mimic the host discarding its state values while leaving the plugin module loaded.
 function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
   let replacement: Map<string, unknown> | undefined
