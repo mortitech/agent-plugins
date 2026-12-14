@@ -25,7 +25,13 @@ test('list rates price input, output, reads, both write tiers and provider remai
   expect(writePremium('other-model', split, '1h')).toBeUndefined()
   expect(readSaving('other-model', 100_000, '1h')).toBeUndefined()
   expect(returnEvent({ ...BASE, model: 'other-model' }, stretch, use)).toMatchObject({ usage: { read: 80_000 }, result: 'kept' })
-  expect(writePremium(MODEL, split, '1h', 4_000)?.toFixed(4)).toBe('0.0222')
+})
+
+test('a mixed-tier return prices the missed prefix at the one-hour write rate first', () => {
+  const u = { ...use, cache_read_input_tokens: 0, cache_creation_input_tokens: 70_000,
+    ephemeral_1h_input_tokens: 30_000, ephemeral_5m_input_tokens: 40_000 }
+  expect(returnEvent(BASE, { ...stretch, tokens: 30_000 }, u)).toMatchObject({ result: 'cold', missed: 30_000, usd: 0.234 })
+  expect(writePremium(MODEL, split, '1h', 4_000)?.toFixed(4)).toBe('0.0282')
 })
 
 test('cold cause precedence uses the missed expiry after a renewal and an engine prefix change', () => {
@@ -49,9 +55,11 @@ test('cumulative usage subtracts the last total before a resumed run and exclude
   const repeat = row(NOW, prior, prior)
   const first = row(NOW + MIN, usage(1_500, 1_100, 110), usage(500, 400, 10))
   const second = row(NOW + 2 * MIN, usage(2_000, 1_550, 120), usage(500, 450, 10))
+  const repeatAfter = row(NOW + 2 * MIN + 1_000, usage(2_000, 1_550, 120), usage(500, 450, 10))
   const later = row(NOW + 3 * MIN, usage(10_000, 8_000, 450), usage(8_000, 6_450, 330))
-  expect(codexRunUsage(['truncated', row(NOW - MIN, prior, prior), repeat, first, second, later].join('\n'), NOW, NOW + 2 * MIN, false))
-    .toEqual({ baseline: true, first: { at: NOW + MIN, cacheRead: 400 }, tokens: { input: 150, read: 850, write: 0, output: 20 } })
+  expect(codexRunUsage(['truncated', row(NOW - MIN, prior, prior), repeat, first, second, repeatAfter, later].join('\n'), NOW, NOW + 2 * MIN + 1_000, false))
+    .toEqual({ baseline: true, first: { at: NOW + MIN, cacheRead: 400 }, previousRequest: undefined,
+      lastRequest: { lastAt: NOW + 2 * MIN, contextTokens: 510 }, tokens: { input: 150, read: 850, write: 0, output: 20 } })
   expect(codexRunUsage([first, second].join('\n'), NOW, Infinity, false).tokens).toBeUndefined()
 })
 

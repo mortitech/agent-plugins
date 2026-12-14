@@ -254,6 +254,29 @@ test('a missed planned ping returns cold, in-turn gaps use request starts, and r
   expect(files.events()).toHaveLength(2)
 })
 
+test('a fork with usage and no text renews the next ping and earns credit on return', async ($, on) => {
+  const files = savingsFiles(on)
+  const start = USAGE_NOW + 5_000
+  const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: start + 3 * MIN, isWarm: true, recacheTokens: 300_000 } })
+  const transcript = new Map<string, unknown>()
+  mockConversationState(on)(transcript)
+  on('model.fork', () => ({ value: { isAnswered: false, reason: 'empty-reply', usage: CACHE_READ } }))
+  await $.session.start(restartStart)
+  env.at(start)
+  await savingsMeasure($)
+  await files.firstWrite
+  const kept = transcript.get('keptCache')
+  env.at(start + 5 * MIN)
+  await savingsStart($, 'return-after-empty-reply')
+  await savingsStep($, 'return-after-empty-reply')
+  expect({ kept, events: files.events(), totals: env.days()[dayKey(USAGE_NOW)] }).toMatchObject({
+    kept: { expiresAt: start + 60 * MIN, stretch: { pings: 1, renewals: 1, plannedExpiry: start + 60 * MIN } },
+    events: [{ kind: 'ping', held: true, sent: true }, { kind: 'return', result: 'kept', pings: 1, usd: 2.34 }],
+    totals: { pings: 1, saved: 300_000 },
+  })
+  expect((kept as KeptCache).stretch?.stopped).toBeUndefined()
+})
+
 test('a classic fork supplies the first cold return when the transcript has no kept cache', async ($, on) => {
   const files = savingsFiles(on)
   const env = savingsSession(on)
@@ -477,7 +500,7 @@ test('a live resumed agent adds this process’s tokens to the restored card exa
     tokens: { input: 60, read: 1_500, write: 2_100, output: 120 }, cost: { source: 'engine', usd: 1.25 } })
 })
 
-test('a shell resume that fails before its first request keeps the old cold expiry', async ($, on) => {
+test('two failed shell resumes with unchanged counters keep the old cold expiry', async ($, on) => {
   const files = savingsFiles(on)
   const env = savingsSession(on)
   const at = USAGE_NOW - 100 * MIN
@@ -493,20 +516,30 @@ test('a shell resume that fails before its first request keeps the old cold expi
   const name = `rollout-${session}.jsonl`
   on('fs.list', (_, e) => ({ value: fixturePath(e.path) === dir ? [{ name, kind: 'file', isLink: false, size: 0, mtimeMs: at }] : [] }))
   const previous = { input_tokens: 90, cached_input_tokens: 80, output_tokens: 10 }
-  files.put(`${dir}/${name}`, JSON.stringify({ timestamp: new Date(at + MIN).toISOString(), type: 'event_msg',
-    payload: { type: 'token_count', info: { last_token_usage: previous, total_token_usage: previous } } }))
+  const row = (time: number) => JSON.stringify({ timestamp: new Date(time).toISOString(), type: 'event_msg',
+    payload: { type: 'token_count', info: { last_token_usage: previous, total_token_usage: previous } } })
+  const records = [row(at + MIN)]
+  files.put(`${dir}/${name}`, records.join('\n'))
   on('tool.run', { tool: 'Bash' }, () => {
-    env.at(USAGE_NOW + 1_000)
+    const time = USAGE_NOW + (records.length - 1) * MIN
+    records.push(row(time + 500))
+    files.put(`${dir}/${name}`, records.join('\n'))
+    env.at(time + 1_000)
     return { result: { stdout: '', stderr: 'Failed to start', interrupted: false }, isError: true }
   })
   await $.session.start(restartStart)
-  await $.tool.call({ tool: 'Bash', tool_use_id: 'failed-resume', command: `codex exec resume ${session} follow-up`, description: 'Failed resume' })
-  await savingsMeasure($)
+  const ids = ['failed-resume-1', 'failed-resume-2']
+  for (const [i, id] of ids.entries()) {
+    env.at(USAGE_NOW + i * MIN)
+    await $.tool.call({ tool: 'Bash', tool_use_id: id, command: `codex exec resume ${session} follow-up`, description: id })
+    await savingsMeasure($)
+  }
   const map = transcript.get('keptMap') as { entries: Agent[] }
-  const card = map.entries.find(a => a.id === 'failed-resume')
   const warm = (await $.tool.call({ tool: WARM_TOOL })).result as { label: string }[]
-  expect({ status: card?.status, lastAt: card?.lastAt, listed: warm.some(a => a.label === 'Failed resume') })
-    .toEqual({ status: 'failed', lastAt: at + MIN, listed: false })
+  expect(ids.map(id => {
+    const card = map.entries.find(a => a.id === id)
+    return { status: card?.status, lastAt: card?.lastAt, listed: warm.some(a => a.label === id) }
+  })).toEqual(ids.map(() => ({ status: 'failed', lastAt: at + MIN, listed: false })))
 })
 
 for (const reason of ['clear', 'resume'] as const) {
@@ -1570,9 +1603,10 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   // Its session file sits in the folder of the local day its id (a UUIDv7) was made.
   const made = new Date(parseInt('01a24b4ddd22', 16))
   const dir = `C:/Users/me/.codex/sessions/${made.getFullYear()}/${String(made.getMonth() + 1).padStart(2, '0')}/${String(made.getDate()).padStart(2, '0')}`
+  const usage = { input_tokens: 34_269, cached_input_tokens: 0, output_tokens: 109 }
   const tail = [
     '{"timestamp":"2026-12-05T13:00:20.000Z","type":"event_msg","payload":{"type":"agent_message"}}',
-    JSON.stringify({ timestamp: new Date(now + 30_000).toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } }),
+    JSON.stringify({ timestamp: new Date(now + 30_000).toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: usage, total_token_usage: usage } } }),
     '{"timestamp":"2026-12-05T13:00:40.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
   ].join('\n')
   const lists: string[] = []
@@ -2334,7 +2368,8 @@ test("a run whose session is known takes its details from its own records in its
   // A foreground run that wrote its header to the call's own output: its session, then its file's last request.
   const quick = '01a24b4d-dd22-7000-8000-0000000000d4'
   const at = clock.now()
-  const usage = JSON.stringify({ timestamp: iso(at), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } })
+  const total = { input_tokens: 34_269, cached_input_tokens: 0, output_tokens: 109 }
+  const usage = JSON.stringify({ timestamp: iso(at), type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: total, total_token_usage: total } } })
   files[`${dayOf(quick)}/rollout-d-${quick}.jsonl`] = `${rollout(quick, 'gpt-6-luna', 'git status', at)}\n${usage}`
   foreground = { stdout: 'ok\n', stderr: header(quick, 'gpt-6-luna') }
   await $.tool.call({ tool: 'Bash', command: 'codex exec "check"', description: 'Check' })

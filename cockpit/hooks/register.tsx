@@ -20,7 +20,6 @@ import {
   clockTime,
   codexActivity,
   codexHeader,
-  codexLastRequest,
   codexRunUsage,
   contextRow,
   firstLine,
@@ -698,29 +697,20 @@ async function readSession($: EngineInterface, generation: number, r: Agent, pat
     const text = await $.fs.read(path, { offset, length: size - offset })
     const until = r.endedAt ?? Infinity
     const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, until)
-    let counts = text
     let use = r.family === 'codex' ? codexRunUsage(text, r.startedAt, until, offset === 0) : undefined
-    if (use && !use.baseline && offset > 0) {
+    if (use && offset > 0 && (!use.baseline || (r.resumeSession && !use.lastRequest && !use.previousRequest))) {
       if (length < BACK) continue
-      counts = await codexCountsByRanges($, path, size)
-      use = codexRunUsage(counts, r.startedAt, until, true)
+      use = codexRunUsage(await codexCountsByRanges($, path, size), r.startedAt, until, true)
     }
     if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
     if (r.family !== 'codex') return { card: { ...r, model: model === undefined ? r.model : model + suffix }, activity }
-    let request = codexLastRequest(counts, r.startedAt, until)
+    let request: Pick<Agent, 'lastAt' | 'contextTokens'> = use?.lastRequest ?? {}
     if (r.resumeSession && r.session === r.resumeSession && isCurrent(generation)) {
       const past = (await currentCards($)).filter(a => a.family === 'codex' && a.id !== r.id && a.session === r.resumeSession
         && a.resumable !== false && isEnded(a) && a.endedAt !== undefined && a.endedAt <= r.startedAt)
         .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
-      if (use?.first && request.lastAt === undefined) request = { lastAt: use.first.at }
-      if (!use?.first && (use?.tokens !== undefined || request.lastAt === undefined)) {
-        request = codexLastRequest(counts, -Infinity, r.startedAt - 1)
-        if (request.lastAt === undefined && past) {
-          const expiry = agentExpiry(past)
-          if (expiry) request = { lastAt: expiry.until - LIFETIME[expiry.tier], contextTokens: past.contextTokens }
-        }
-      }
+      if (!use?.lastRequest) request = use?.previousRequest ?? { lastAt: past?.lastAt, contextTokens: past?.contextTokens }
       if (use?.first && past && isCurrent(generation)) {
         const { at, cacheRead } = use.first
         const session = await $.session.id()
@@ -1025,12 +1015,14 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
     const u = 'usage' in r ? r.usage : undefined
-    const held = r.isAnswered && u !== undefined && pingHeld(u)
-    if (base) event = pingEvent(base, ttl, u, held, r.isAnswered)
-    if (!isCurrent(generation)) return
     const waiting = !r.isAnswered && r.reason === 'nothing-to-fork'
     const aborted = !r.isAnswered && r.reason === 'aborted'
-    const expired = held && !aborted ? start + LIFETIME[ttl] : undefined
+    const sent = r.isAnswered || r.reason === 'empty-reply' || (u !== undefined &&
+      (u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens > 0))
+    const held = !aborted && u !== undefined && pingHeld(u)
+    if (base) event = pingEvent(base, ttl, u, held, sent)
+    if (!isCurrent(generation)) return
+    const expired = held ? start + LIFETIME[ttl] : undefined
     const stopped = held || waiting || aborted ? undefined : u && u.cache_creation_input_tokens > 0
       ? 'stopped after a ping missed the cache'
       : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
@@ -1041,8 +1033,8 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     if (!w) return
     if (idleSince === undefined) return
     const cost = event?.usd
-    const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.renewals === undefined ? 0 : s.pings) + Number(r.isAnswered),
-      renewals: (s?.renewals ?? 0) + Number(held),
+    const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.renewals === undefined ? 0 : s.pings) + Number(sent),
+      renewals: (s?.renewals ?? 0) + Number(sent && held),
       pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
       plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped })
     await changeStretch($, generation, start, saved => {

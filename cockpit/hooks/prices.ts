@@ -40,9 +40,9 @@ export function writePremium(model: string, u: Usage, tier?: Tier, limit = u.cac
   const rate = rates(model)
   const writes = writeTokens(u, tier)
   if (!rate || !writes) return undefined
-  // The split gives counts without positions. Use the lower write rate first for the affected prefix.
-  const write5m = Math.min(writes.write5m, limit)
-  const write1h = Math.min(writes.write1h, limit - write5m)
+  // Mixed-TTL cache breakpoints put the one-hour writes before the five-minute writes.
+  const write1h = Math.min(writes.write1h, limit)
+  const write5m = Math.min(writes.write5m, limit - write1h)
   return (write5m * (1.25 * rate.input - rate.read) + write1h * (2 * rate.input - rate.read)) / 1e6
 }
 

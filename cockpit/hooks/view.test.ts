@@ -12,7 +12,7 @@ import {
   codexActivity,
   codexHeader,
   sharedLogFamily,
-  codexLastRequest,
+  codexRunUsage,
   contextRow,
   glyphs,
   groups,
@@ -315,20 +315,26 @@ test("a Codex run's header names its session; another model than the launch aske
 })
 
 test("a Codex session file's last token count gives its last request's time and context; its id gives the day it started", async () => {
+  const row = (timestamp: string, input: number, output: number, totalInput: number, totalOutput: number) => JSON.stringify({
+    timestamp, type: 'event_msg', payload: { type: 'token_count', info: {
+      last_token_usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output },
+      total_token_usage: { input_tokens: totalInput, cached_input_tokens: 0, output_tokens: totalOutput },
+    } },
+  })
   const tail = [
     'ial line cut by the read","payload":{}}',
-    JSON.stringify({ timestamp: '2026-12-06T12:20:00.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10_000, output_tokens: 100 } } } }),
-    JSON.stringify({ timestamp: '2026-12-06T12:25:59.648Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } }),
+    row('2026-12-06T12:20:00.000Z', 10_000, 100, 10_000, 100),
+    row('2026-12-06T12:25:59.648Z', 34_269, 109, 44_269, 209),
     '{"timestamp":"2026-12-06T12:26:01.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
     '',
   ].join('\n')
-  expect(codexLastRequest(tail, 0, Infinity)).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
+  expect(codexRunUsage(tail, 0, Infinity, true).lastRequest).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
   // A later resume writes on in the same file: a card takes only what its own run logged, up to its end.
-  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 22))).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
-  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 10))).toEqual({})
+  expect(codexRunUsage(tail, 0, Date.UTC(2026, 11, 6, 12, 22), true).lastRequest).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
+  expect(codexRunUsage(tail, 0, Date.UTC(2026, 11, 6, 12, 10), true).lastRequest).toBeUndefined()
   // A resume that ends before it logs a count does not take the earlier run's.
-  expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22))).toEqual({})
-  expect(codexLastRequest('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity)).toEqual({})
+  expect(codexRunUsage(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22), true).lastRequest).toBeUndefined()
+  expect(codexRunUsage('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity, true).lastRequest).toBeUndefined()
   expect(sessionStart('01a24b4d-dd22-7000-8000-000000000001')).toBe(Date.UTC(2026, 11, 6, 12, 22, 3, 810))
   expect(sessionStart('5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f')).toBe(undefined)
 })

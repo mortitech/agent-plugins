@@ -219,28 +219,8 @@ export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agen
 // When a Codex session started, from its id where that is a UUIDv7 (its first 48 bits, milliseconds since the epoch).
 export const sessionStart = (id: string) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id) ? parseInt(id.replace(/-/g, '').slice(0, 12), 16) : undefined)
 
-// A Codex session file's last model request between `from` and `until` (the run's start and end: an earlier run and
-// a later resume write in the same file), from the token count it logs after each: when it was logged, after the
-// response, so later than the request began (the map marks the time it gives with ~), and its context, its input and
-// output.
-export function codexLastRequest(tail: string, from: number, until: number): { lastAt?: number; contextTokens?: number } {
-  const lines = tail.split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i] ?? ''
-    if (!line.includes('"token_count"')) continue
-    try {
-      const e = JSON.parse(line)
-      const u = e.payload?.info?.last_token_usage
-      const at = Date.parse(e.timestamp)
-      if (u && at >= from && at <= until) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
-    } catch {
-      // The tail's first line may start mid-line.
-    }
-  }
-  return {}
-}
-
 type CodexUsage = { input_tokens: number; cached_input_tokens: number; output_tokens: number }
+type CodexRequest = { lastAt: number; contextTokens: number }
 function codexUsage(value: unknown): CodexUsage | undefined {
   if (!value || typeof value !== 'object') return
   const { input_tokens, cached_input_tokens, output_tokens } = value as Partial<CodexUsage>
@@ -251,8 +231,11 @@ function codexUsage(value: unknown): CodexUsage | undefined {
 
 export function codexRunUsage(text: string, from: number, until: number, whole: boolean) {
   let baseline = whole ? { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } : undefined
+  let latest = baseline
   let last: CodexUsage | undefined
   let first: { at: number; cacheRead: number } | undefined
+  let lastRequest: CodexRequest | undefined
+  let previousRequest: CodexRequest | undefined
   for (const line of text.split('\n')) {
     if (!line.includes('"token_count"')) continue
     try {
@@ -261,21 +244,32 @@ export function codexRunUsage(text: string, from: number, until: number, whole: 
       const at = Date.parse(event.timestamp)
       if (!Number.isFinite(at) || at > until) continue
       const total = codexUsage(event.payload.info?.total_token_usage)
-      if (at < from) { if (total) baseline = total; continue }
-      if (total) last = total
-      if (first === undefined) {
-        const usage = codexUsage(event.payload.info?.last_token_usage)
-        const newRequest = !total || !baseline || total.input_tokens !== baseline.input_tokens || total.output_tokens !== baseline.output_tokens
-        const read = usage?.cached_input_tokens ?? (baseline && total ? total.cached_input_tokens - baseline.cached_input_tokens : undefined)
-        if (newRequest && read !== undefined && read >= 0) first = { at, cacheRead: read }
+      if (!total) continue
+      const before = latest
+      if (before && (total.input_tokens < before.input_tokens || total.output_tokens < before.output_tokens)) continue
+      latest = total
+      if (at < from) baseline = total
+      else last = total
+      // Repeated totals can be emitted without a request, including at the start of a failed resume.
+      if (!before || (total.input_tokens === before.input_tokens && total.output_tokens === before.output_tokens)) continue
+      const usage = codexUsage(event.payload.info?.last_token_usage)
+      const contextTokens = usage ? usage.input_tokens + usage.output_tokens
+        : (total.input_tokens - before.input_tokens) + (total.output_tokens - before.output_tokens)
+      const request = { lastAt: at, contextTokens }
+      if (at < from) previousRequest = request
+      else {
+        lastRequest = request
+        const read = usage?.cached_input_tokens ?? total.cached_input_tokens - before.cached_input_tokens
+        if (!first && read >= 0) first = { at, cacheRead: read }
       }
     } catch { /* A tail can start mid-record. */ }
   }
-  if (!last || !baseline) return { baseline: baseline !== undefined, first }
+  const requests = { first, lastRequest, previousRequest }
+  if (!last || !baseline) return { baseline: baseline !== undefined, ...requests, tokens: undefined }
   const read = last.cached_input_tokens - baseline.cached_input_tokens
   const input = last.input_tokens - baseline.input_tokens - read
   const output = last.output_tokens - baseline.output_tokens
-  return { baseline: true, first, tokens: read >= 0 && input >= 0 && output >= 0 ? { input, read, write: 0, output } : undefined }
+  return { baseline: true, ...requests, tokens: read >= 0 && input >= 0 && output >= 0 ? { input, read, write: 0, output } : undefined }
 }
 
 // A model's name as a session file gives it: a plain id, as the header's.
