@@ -546,7 +546,8 @@ test('opened token totals and warm candidates survive a transcript round trip an
   await $.session.start(restartStart)
   expect(env.specs).toMatchObject([{ isDeferred: false, description: expect.stringContaining('tell it what changed') }])
   const result = await $.tool.call({ tool: WARM_TOOL })
-  const warm = result.result as { kind: string; label: string; continueWith: string; warmUntil: string }[]
+  expect(typeof result.result).toBe('string')
+  const warm = JSON.parse(result.result as string) as { kind: string; label: string; continueWith: string; warmUntil: string }[]
   expect(warm).toHaveLength(4)
   expect(warm.find(a => a.kind === 'Explore')).toMatchObject({ label: 'Read hooks', model: USAGE_MODEL, effort: 'high',
     finished: new Date(USAGE_NOW - 2 * MIN).toISOString(), warmUntil: new Date(USAGE_NOW + 58 * MIN).toISOString(),
@@ -744,7 +745,7 @@ test('two failed shell resumes with unchanged counters keep the old cold expiry'
     await savingsMeasure($)
   }
   const map = transcript.get('keptMap') as { entries: Agent[] }
-  const warm = (await $.tool.call({ tool: WARM_TOOL })).result as { label: string }[]
+  const warm = JSON.parse((await $.tool.call({ tool: WARM_TOOL })).result as string) as { label: string }[]
   expect(ids.map(id => {
     const card = map.entries.find(a => a.id === id)
     return { status: card?.status, lastAt: card?.lastAt, listed: warm.some(a => a.label === id) }

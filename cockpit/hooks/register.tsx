@@ -1242,7 +1242,8 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('tool.call', { tool: 'mcp__cockpit__warm_agents' }, async $ => ({ result: await warmAgents($) }))
+  // A plugin tool without an output schema answers with text: the engine refuses a bare array.
+  on('tool.call', { tool: 'mcp__cockpit__warm_agents' }, async $ => ({ result: JSON.stringify(await warmAgents($)) }))
 
   on('command.run', { command: 'cockpit' }, async ($, e) => {
     if (e.args.trim() === 'savings') return {
