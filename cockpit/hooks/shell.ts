@@ -1,5 +1,7 @@
+import type { SandboxMode } from '../types'
+
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
-export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; launchModel?: string; launchEffort?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true }
+export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; launchModel?: string; launchEffort?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true; resumeSession?: string; sandbox?: SandboxMode; bypassSandbox?: true; approveForMe?: true }
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
@@ -627,8 +629,9 @@ const option = (args: string[], ...names: string[]) => {
 // A Codex setting given as `-c key=value`, its value perhaps in TOML quotes: model_reasoning_effort="high".
 const setting = (args: string[], key: string) => {
   for (let k = 0; k < args.length; k++) {
-    const v = args[k + 1]
-    if ((args[k] === '-c' || args[k] === '--config') && v?.startsWith(`${key}=`)) return plain(v.slice(key.length + 1))
+    const word = args[k]
+    const v = word === '-c' || word === '--config' ? args[k + 1] : word?.match(/^(?:-c|--config)=(.+)$/)?.[1]
+    if (v?.startsWith(`${key}=`)) return plain(v.slice(key.length + 1))
   }
 }
 const plain = (v?: string) => {
@@ -658,7 +661,7 @@ function parse(args: string[], valued: RegExp, help: RegExp, flags = /^$/): { he
     const a = args[k] ?? ''
     if (help.test(a)) return { help: true, others }
     if (!a.startsWith('-') || a === '-') others.push(a)
-    else if (valued.test(a)) k++
+    else if (valued.test(a.split('=', 1)[0] ?? '')) { if (!a.includes('=')) k++ }
     else if (!flags.test(a)) break
   }
   return { help: false, others }
@@ -778,7 +781,15 @@ export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'ou
   if (name === 'codex' && args.includes('exec')) {
     const { help, others } = parse(asked, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
     if (help || others[0] === 'help' || (others[0] === 'exec' && others[1] === 'help')) return null
-    return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'), ...kept('--ephemeral') }
+    const { others: words } = parse(args, VALUED_BY.codex, /^$/, /^(?:--json|--ephemeral|--skip-git-repo-check|--last|--all|--ignore-user-config|--strict-config|--approve-for-me|--dangerously-bypass-approvals-and-sandbox)$/)
+    const resume = words[0] === 'exec' && words[1] === 'resume' ? words[2] : undefined
+    const selected = option(args, '-s', '--sandbox') ?? setting(args, 'sandbox_mode')
+    const sandbox = selected === 'read-only' || selected === 'workspace-write' || selected === 'danger-full-access' ? selected : undefined
+    return { family: 'codex', model: option(args, '-m', '--model') ?? setting(args, 'model'), effort: setting(args, 'model_reasoning_effort'),
+      ...(resume && UUID.test(resume) && !args.includes('--last') ? { session: resume.toLowerCase(), resumeSession: resume.toLowerCase() } : {}),
+      ...(sandbox ? { sandbox } : {}),
+      ...(args.includes('--dangerously-bypass-approvals-and-sandbox') ? { bypassSandbox: true as const } : {}),
+      ...(args.includes('--approve-for-me') ? { approveForMe: true as const } : {}), ...kept('--ephemeral') }
   }
   if ((name === 'node' || name === 'bun') && /^codex-companion\.m?js$/.test(program(args[0]))) {
     if (/^(?:-h|--help|help)$/.test(asked[1] ?? '')) return null

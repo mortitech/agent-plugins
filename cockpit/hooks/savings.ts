@@ -1,0 +1,211 @@
+import type { EngineInterface, ModelUsage, PromptCacheMissCause, TurnUsage } from 'claude-code'
+import type { CacheFigures, ReturnStretch, TokenTotals } from '../types'
+import { estimatedUsd, readSaving, requestUsd, usageTotals, writePremium, writeTokens } from './prices'
+import { IDLE_CAP, MIN_CONTEXT, tokens } from './view'
+
+type Tier = CacheFigures['ttl']
+type Usage = ModelUsage & Partial<TurnUsage>
+const CAUSES = ['off', 'stopped', 'small', 'cap', 'asleep-or-closed', 'prefix-changed', 'unknown'] as const
+type Cause = typeof CAUSES[number]
+type Cold = { cause: Cause; why?: string }
+const CACHE_CHANGES = new Set<PromptCacheMissCause>([
+  'system_prompt_changed', 'tools_changed', 'model_changed', 'fast_mode_changed', 'cache_scope_or_ttl_changed',
+  'betas_changed', 'effort_changed', 'thinking_mode_changed', 'thinking_display_changed', 'auto_mode_changed',
+  'overage_changed', 'extra_body_changed', 'defer_loading_changed', 'messages_rewritten',
+])
+
+export const changedPrefix = (causes?: readonly PromptCacheMissCause[]) => causes?.some(c => CACHE_CHANGES.has(c)) ?? false
+
+export function coldCause(s: ReturnStretch, at: number, causes?: readonly PromptCacheMissCause[]): Cold {
+  if (!s.isOn) return { cause: 'off' }
+  if (s.stopped) return { cause: 'stopped', why: s.stopped }
+  if (s.tokens !== undefined && s.tokens < MIN_CONTEXT) return { cause: 'small' }
+  if (s.ttl && at - s.idleSince >= IDLE_CAP[s.ttl]) return { cause: 'cap' }
+  if (s.plannedExpiry !== undefined && at >= s.plannedExpiry) return { cause: 'asleep-or-closed' }
+  return { cause: changedPrefix(causes) ? 'prefix-changed' : 'unknown' }
+}
+
+const emptyUsage: ModelUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const logUsage = (u: Usage) => ({ ...usageTotals(u), ...(u.cache_creation_input_tokens === 0 ? { write5m: 0, write1h: 0 }
+  : { write5m: u.ephemeral_5m_input_tokens, write1h: u.ephemeral_1h_input_tokens }) })
+type Base = { id: string; at: number; session: string; model: string }
+type Request = Base & { ttl?: Tier; usage: TokenTotals & { write5m?: number; write1h?: number } }
+type Outcome = { result: 'kept' } | ({ result: 'cold' } & Cold)
+export type SavingsEvent =
+  | (Request & { kind: 'ping'; held: boolean; usd?: number })
+  | (Request & Outcome & { kind: 'return'; idleMin: number; pings: number; pingUsd?: number; usd?: number })
+  | (Request & Outcome & { kind: 'in-turn'; gapMin: number; usd?: number })
+  | (Base & { kind: 'reuse'; agent: string; family: 'claude' | 'codex'; cacheRead: number; cacheWrite: number; usd?: number })
+
+export function pingEvent(base: Base, ttl: Tier, u: Usage | undefined, held: boolean): SavingsEvent & { kind: 'ping' } {
+  return { ...base, kind: 'ping', ttl, held, usage: logUsage(u ?? emptyUsage), usd: requestUsd(base.model, u ?? emptyUsage, ttl) }
+}
+
+export function returnEvent(base: Base, stretch: ReturnStretch, u: Usage, kept: boolean, causes?: readonly PromptCacheMissCause[], writeTier = stretch.ttl): SavingsEvent {
+  const { ttl, pings, pingUsd, idleSince } = stretch
+  const details = { ...base, kind: 'return' as const, ttl, pings, pingUsd, idleMin: (base.at - idleSince) / 60_000, usage: logUsage(u) }
+  return kept ? { ...details, result: 'kept', usd: pings > 0 ? readSaving(base.model, u.cache_read_input_tokens, ttl) : undefined }
+    : { ...details, result: 'cold', ...coldCause(stretch, base.at, causes), usd: writePremium(base.model, u, writeTier) }
+}
+
+export function inTurnEvent(base: Base, gap: number, ttl: Tier | undefined, u: Usage, kept: boolean, causes?: readonly PromptCacheMissCause[], writeTier = ttl): SavingsEvent {
+  const details = { ...base, kind: 'in-turn' as const, gapMin: gap / 60_000, ttl, usage: logUsage(u) }
+  return kept ? { ...details, result: 'kept' }
+    : { ...details, result: 'cold', cause: changedPrefix(causes) ? 'prefix-changed' : 'unknown', usd: writePremium(base.model, u, writeTier) }
+}
+
+export type Totals = {
+  saved: number; missed: number; reuse: number
+  savedUsd?: number; pingUsd?: number; missedUsd?: number; reuseUsd?: number
+  kept: number; cold: number; inTurn: number; pings: number; reused: number; savedCount: number; missedCount: number
+  causes: Partial<Record<Cause, number>>
+}
+type Day = Totals & { ids: string[] }
+export type Savings = Record<string, Day>
+const KEY = 'savings'
+const ATTEMPTS = 16
+const MAX_LOG_BYTES = 2 * 1024 * 1024
+const encoder = new TextEncoder()
+
+const blank = (): Totals => ({ saved: 0, missed: 0, reuse: 0, kept: 0, cold: 0, inTurn: 0, pings: 0, reused: 0, savedCount: 0, missedCount: 0, causes: {} })
+function addUsd(a?: number, b?: number) {
+  return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0)
+}
+
+function addEvent(day: Day, event: SavingsEvent) {
+  day.ids.push(event.id)
+  if (event.kind === 'ping') {
+    day.pings++
+    day.pingUsd = addUsd(day.pingUsd, event.usd)
+  } else if (event.kind === 'reuse') {
+    day.reused++
+    day.reuse += event.cacheRead
+    day.reuseUsd = addUsd(day.reuseUsd, event.usd)
+  } else {
+    if (event.kind === 'in-turn') day.inTurn++
+    else if (event.result === 'kept') day.kept++
+    else day.cold++
+    if (event.result === 'cold') {
+      day.missedCount++
+      day.missed += event.usage.write
+      day.missedUsd = addUsd(day.missedUsd, event.usd)
+      day.causes[event.cause] = (day.causes[event.cause] ?? 0) + 1
+    } else if (event.kind === 'return' && event.pings > 0) {
+      day.savedCount++
+      day.saved += event.usage.read
+      day.savedUsd = addUsd(day.savedUsd, event.usd)
+    }
+  }
+}
+
+export function dayKey(at: number, offset = 0) {
+  const date = new Date(at)
+  date.setDate(date.getDate() + offset)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+export const savingsValue = (value: unknown): Savings => value && typeof value === 'object' && !Array.isArray(value) ? value as Savings : {}
+
+export function updateSavings(value: unknown, event: SavingsEvent, now: number): Savings | undefined {
+  const earliest = dayKey(now, -29)
+  const key = dayKey(event.at)
+  if (key < earliest) return
+  const days = Object.fromEntries(Object.entries(savingsValue(value)).filter(([day]) => day >= earliest))
+  if (Object.values(days).some(day => day.ids.includes(event.id))) return
+  const day = days[key]
+  const next = day ? { ...day, ids: [...day.ids], causes: { ...day.causes } } : { ...blank(), ids: [] }
+  addEvent(next, event)
+  days[key] = next
+  return days
+}
+
+export async function recordSavings($: EngineInterface, event: SavingsEvent) {
+  const now = await $.clock.now()
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    const { value, version } = await $.store.get(KEY, { isVersioned: true })
+    const days = updateSavings(value, event, now)
+    if (!days) return
+    if (!(await $.store.set(KEY, days, { ifVersion: version })).isSet) continue
+    await appendSavings($, event).catch(() => undefined)
+    $.ui.invalidate('ui.render')
+    return
+  }
+  throw new Error('Savings totals changed during every write')
+}
+
+async function fileVersion($: EngineInterface, path: string) {
+  try {
+    if (!await $.fs.exists(path)) return 0
+    const stat = await $.fs.stat(path)
+    if (stat.kind !== 'file' || stat.isLink || stat.version === undefined) throw new Error('Savings log has no file version')
+    return stat.version
+  } catch (error) {
+    if (error instanceof Error && (('code' in error && error.code === 'ENOENT') || /\bENOENT\b/.test(error.message))) return 0
+    throw error
+  }
+}
+
+function validLines(content: string) {
+  return content.split('\n').filter(line => {
+    try { return typeof JSON.parse(line)?.id === 'string' } catch { return false }
+  }).map(line => `${line}\n`).join('')
+}
+
+async function appendSavings($: EngineInterface, event: SavingsEvent) {
+  const folder = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+  if (!folder) return
+  const path = `${folder}/savings.jsonl`
+  const archive = `${folder}/savings.1.jsonl`
+  const line = `${JSON.stringify(event)}\n`
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    try {
+      const version = await fileVersion($, path)
+      const content = version === 0 ? '' : validLines(await $.fs.read(path))
+      if (encoder.encode(content + line).length >= MAX_LOG_BYTES && content) {
+        const previous = await fileVersion($, archive)
+        if (version !== await fileVersion($, path)) continue
+        // The archive lands first. The active file's CAS starts the new log only while that same snapshot stands.
+        if (!(await $.fs.write(archive, content, { ifVersion: previous })).isSet) continue
+        if ((await $.fs.write(path, line, { ifVersion: version })).isSet) return
+      } else if ((await $.fs.write(path, content + line, { ifVersion: version })).isSet) return
+    } catch (error) {
+      if (!(error instanceof Error) || !/\b(?:ELOCKED|EBUSY|ENOENT)\b/.test(error.message)) throw error
+    }
+  }
+  throw new Error('Savings log changed during every write')
+}
+
+function sum(days: Totals[]) {
+  const total = blank()
+  for (const day of days) {
+    for (const key of ['saved', 'missed', 'reuse', 'kept', 'cold', 'inTurn', 'savedCount', 'missedCount', 'pings', 'reused'] as const) total[key] += day[key]
+    for (const key of ['savedUsd', 'missedUsd', 'reuseUsd', 'pingUsd'] as const) total[key] = addUsd(total[key], day[key])
+    for (const cause of CAUSES) if (day.causes[cause]) total.causes[cause] = (total.causes[cause] ?? 0) + day.causes[cause]
+  }
+  return total
+}
+
+const netUsd = ({ savedUsd, pingUsd }: Totals) => addUsd(savedUsd, pingUsd === undefined ? undefined : -pingUsd)
+const estimate = (n?: number) => n === undefined ? '' : ` (list est. ${estimatedUsd(n)})`
+const exact = (n: number) => n.toLocaleString('en-US')
+
+export function savingsLine(days: Savings, now: number, columns: number) {
+  const monday = dayKey(now, -((new Date(now).getDay() + 6) % 7))
+  const week = Object.entries(days).filter(([day]) => day >= monday && day <= dayKey(now)).map(([, value]) => value)
+  if (!week.some(day => day.kept || day.cold || day.inTurn || day.pings)) return ''
+  const s = sum(week)
+  const compact = (n: number) => n >= 1000 ? `~${tokens(n)}` : String(n)
+  const line = `this week: saved ${compact(s.saved)} tok${estimate(netUsd(s))} · missed ${compact(s.missed)} tok${estimate(s.missedUsd)}`
+  return columns < 1 ? '' : line.length > columns ? `${line.slice(0, columns - 1)}…` : line
+}
+
+export function savingsReport(days: Savings, now: number) {
+  const report = ['Cockpit savings · last 14 days', 'Saved tokens are avoided writes. Net dollars deduct every ping. Dollar figures cover priced usage at list price and are estimates. Your subscription covers usage within its plan.']
+  const rows = Array.from({ length: 14 }, (_, i) => dayKey(now, i - 13))
+  const values = rows.map(day => days[day] ?? blank())
+  const row = (label: string, t: Totals) => {
+    const causes = CAUSES.flatMap(cause => t.causes[cause] ? [`${cause} ${t.causes[cause]}`] : []).join(', ')
+    return `${label}  net saved ${exact(t.saved)} tok${estimate(netUsd(t))} · missed ${exact(t.missed)} tok${estimate(t.missedUsd)} · reuse ${exact(t.reuse)} tok${estimate(t.reuseUsd)} · kept ${t.kept}, cold ${t.cold}, in-turn ${t.inTurn}${causes ? ` · ${causes}` : ''}`
+  }
+  return [...report, ...rows.map((day, i) => row(day, values[i] ?? blank())), row('Total', sum(values))].join('\n')
+}

@@ -7,7 +7,21 @@ export type CacheFigures = {
   recacheTokens?: number
 }
 
-export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number }
+export type Stretch = {
+  idleSince: number
+  pings: number
+  pingUsd?: number
+  plannedExpiry?: number
+  stopped?: string
+}
+export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number; stretch?: Stretch }
+
+export type ReturnStretch = Stretch & { isOn: boolean; tokens?: number; ttl?: CacheFigures['ttl']; expired?: boolean }
+export type MainTurn = { turnId: string; stretch?: ReturnStretch; previous?: { index: number; at: number; ttl?: CacheFigures['ttl'] } }
+export type ResumeCache = { idleSince: number; tokens?: number; expired?: boolean }
+export type TokenTotals = { input: number; read: number; write: number; output: number }
+export type AgentCost = { usd: number; source: 'engine' | 'list' }
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 
 // One plan usage window (the engine's SessionRateLimit).
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
@@ -50,6 +64,10 @@ export type Agent = {
   launchModel?: string
   launchEffort?: string
   launchSession?: string
+  sandbox?: SandboxMode
+  bypassSandbox?: true
+  approveForMe?: true
+  resumeSession?: string
   resolvedModel?: string
   logShared?: true
   outputPath?: string
@@ -89,12 +107,15 @@ export type Agent = {
   lastAt?: number
   ttl?: '5m' | '1h'
   contextTokens?: number
+  tokens?: TokenTotals
+  cost?: AgentCost
   asked?: string
 }
 
 export type KeptCard = Pick<Agent, 'id' | 'parentId' | 'family' | 'type' | 'model' | 'effort' | 'label' | 'status'
   | 'startedAt' | 'endedAt' | 'guessed' | 'lastAt' | 'ttl' | 'contextTokens' | 'session' | 'resumable'
-  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel'> & { open?: boolean }
+  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel' | 'tokens' | 'cost'
+  | 'sandbox' | 'bypassSandbox' | 'approveForMe'> & { open?: boolean }
 export type KeptMap = { entries: KeptCard[]; finishedShown: number }
 
 // A scheduled wake of this session: a cron task or a one-shot wakeup.
@@ -120,6 +141,8 @@ declare module 'claude-code' {
       finishedShown: number
       keptMap: KeptMap
       keptCache: KeptCache
+      resumeCache: ResumeCache | null
+      mainTurn: MainTurn | null
       history: Agent[]
     }
   }

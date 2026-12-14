@@ -1,6 +1,7 @@
 import type { ModelUsage } from 'claude-code'
 
 import type { Agent, CacheFigures, Limit, Wake, Warm } from '../types'
+import { estimatedUsd } from './prices'
 import { antigravityModel, UUID } from './shell'
 
 export type Tone = 'success' | 'warning' | 'error' | 'inactive'
@@ -19,7 +20,7 @@ export const clockTime = (ms: number) => {
   return `${two(d.getHours())}:${two(d.getMinutes())}`
 }
 // A token count in k or M, to the nearest unit, or up where it is a bound (Math.ceil).
-const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n / 100_000) / 10}M` : n >= 1000 ? `${round(n / 1000)}k` : String(n))
+export const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n / 100_000) / 10}M` : n >= 1000 ? `${round(n / 1000)}k` : String(n))
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export const firstLine = (s: string) => (s.split('\n', 1)[0] ?? '').trim()
 
@@ -239,6 +240,44 @@ export function codexLastRequest(tail: string, from: number, until: number): { l
   return {}
 }
 
+type CodexUsage = { input_tokens: number; cached_input_tokens: number; output_tokens: number }
+function codexUsage(value: unknown): CodexUsage | undefined {
+  if (!value || typeof value !== 'object') return
+  const { input_tokens, cached_input_tokens, output_tokens } = value as Partial<CodexUsage>
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (count(input_tokens) && count(cached_input_tokens) && count(output_tokens) && cached_input_tokens <= input_tokens)
+    return { input_tokens, cached_input_tokens, output_tokens }
+}
+
+export function codexRunUsage(text: string, from: number, until: number, whole: boolean) {
+  let baseline = whole ? { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } : undefined
+  let last: CodexUsage | undefined
+  let first: { at: number; cacheRead: number } | undefined
+  for (const line of text.split('\n')) {
+    if (!line.includes('"token_count"')) continue
+    try {
+      const event = JSON.parse(line)
+      if (event.payload?.type !== 'token_count') continue
+      const at = Date.parse(event.timestamp)
+      if (!Number.isFinite(at) || at > until) continue
+      const total = codexUsage(event.payload.info?.total_token_usage)
+      if (at < from) { if (total) baseline = total; continue }
+      if (total) last = total
+      if (first === undefined) {
+        const usage = codexUsage(event.payload.info?.last_token_usage)
+        const newRequest = !total || !baseline || total.input_tokens !== baseline.input_tokens || total.output_tokens !== baseline.output_tokens
+        const read = usage?.cached_input_tokens ?? (baseline && total ? total.cached_input_tokens - baseline.cached_input_tokens : undefined)
+        if (newRequest && read !== undefined && read >= 0) first = { at, cacheRead: read }
+      }
+    } catch { /* A tail can start mid-record. */ }
+  }
+  if (!last || !baseline) return { baseline: baseline !== undefined, first }
+  const read = last.cached_input_tokens - baseline.cached_input_tokens
+  const input = last.input_tokens - baseline.input_tokens - read
+  const output = last.output_tokens - baseline.output_tokens
+  return { baseline: true, first, tokens: read >= 0 && input >= 0 && output >= 0 ? { input, read, write: 0, output } : undefined }
+}
+
 // A model's name as a session file gives it: a plain id, as the header's.
 const MODEL = /^[\w.:-]+$/
 
@@ -378,14 +417,20 @@ export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude
 // session's tier `ttl` for a Claude agent and an hour for a Codex run. With its last context size: a Claude agent's
 // figure counts all its output on top of its last input, so it is at most that (≤).
 export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
+export function agentExpiry(a: Agent, ttl: CacheFigures['ttl'] = '1h') {
+  if (!isEnded(a) || a.family === 'antigravity') return undefined
+  const from = a.lastAt ?? a.endedAt
+  const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
+  return from === undefined ? undefined : { until: from + LIFETIME[tier], tier }
+}
+
 export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): Warmth | undefined {
   if (!isEnded(a) || a.family === 'antigravity') return undefined
   if (a.resumable === false) return { text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' }
-  const from = a.lastAt ?? a.endedAt
-  if (from === undefined) return undefined
+  const expiry = agentExpiry(a, ttl)
+  if (!expiry) return undefined
   const isExact = a.lastAt !== undefined && a.ttl !== undefined
-  const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
-  const until = from + LIFETIME[tier]
+  const { tier, until } = expiry
   const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? `≤${tokens(a.contextTokens, Math.ceil)}` : tokens(a.contextTokens)} ctx` : ''
   if (until <= now) return { text: `cold${ctx}`, textWithoutContext: 'cold', state: 'cold' }
   // Its last minutes, while a resume still finds the cache: 10 of an hour's cache, 1 of a 5-minute one.
@@ -413,8 +458,20 @@ export function resumeHint(a: Agent): string | undefined {
     return ['agy --conversation', a.session, model && `--model ${model}`, a.launchEffort && `--effort ${a.launchEffort}`].filter(Boolean).join(' ')
   }
   return isCodex
-    ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
+    ? ['codex', a.sandbox && `--sandbox ${a.sandbox}`, a.approveForMe && '--approve-for-me',
+      a.bypassSandbox && '--dangerously-bypass-approvals-and-sandbox', 'exec resume', a.session, a.model && `-m ${a.model}`,
+      a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
     : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
+}
+
+export function agentTokenLines(a: Agent, columns = Infinity) {
+  if (!a.tokens || a.family === 'antigravity') return []
+  const { input, read, write, output } = a.tokens
+  const n = (value: number) => value.toLocaleString('en-US')
+  const pair = (left: string, right: string) => left.length + right.length + 3 <= columns ? [`${left} · ${right}`] : [left, right]
+  const lines = [...pair(`${n(input)} input`, `${n(read)} cache read`), ...pair(`${n(write)} cache write`, `${n(output)} output`)]
+  if (a.cost) lines.push(`${a.cost.source === 'engine' ? 'Engine estimate' : 'List price estimate'} ${estimatedUsd(a.cost.usd)}`)
+  return lines
 }
 
 // One agent's line on the map in parts: family, model and effort (the warning tone where the launch asked for another),
@@ -658,6 +715,7 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
         [{ text: a.label }],
         [{ text: ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? '') }],
         cache ? [cache] : [],
+        ...agentTokenLines(a, Math.floor((w - 38) / GLYPH.s)).map(text => [{ text, dim: true as const }]),
         [{ text: hint ?? '' }],
         [{ text: a.outputPath ? `output ${a.outputPath}` : '' }],
       ]

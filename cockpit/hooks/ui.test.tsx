@@ -1,8 +1,9 @@
-import type { AgentInfo, EngineInterface, Next, On, RenderElement, RenderInput, StateSetEvent } from 'claude-code'
+import type { AgentInfo, EngineInterface, Next, On, RenderElement, RenderInput, SessionPromptCache, StateSetEvent, TurnUsage } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import type { Mounted } from 'claude-code/testing'
+import type { Engine, Mounted } from 'claude-code/testing'
 import { register } from './register'
 import type { Agent, KeptCache } from '../types'
+import { dayKey, savingsValue } from './savings'
 
 const fileRead = (e: { as?: string }, text: string) => ({
   value: e.as === 'bytes' ? { base64: btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('')) } : text,
@@ -32,6 +33,124 @@ const finishedRun = {
 const foundButton = async (pane: Mounted<'terminal', 'Pane'>, label: string) =>
   (await pane.findAll({ type: 'Button' })).find(b => b.props.label === label)
 
+const USAGE_MODEL = 'claude-opus-5-5'
+const WARM_TOOL = 'mcp__cockpit__warm_agents'
+const USAGE_NOW = new Date(2026, 11, 14, 12).getTime()
+const CACHE_READ: TurnUsage = { model: USAGE_MODEL, input_tokens: 15, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 0, output_tokens: 3 }
+const CACHE_WRITE: TurnUsage = { ...CACHE_READ, cache_read_input_tokens: 0, cache_creation_input_tokens: 276_132, ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 276_132 }
+const fixturePath = (path: string) => path.replace(/\\/g, '/').replace(/^[a-z]:/i, '')
+
+function savingsFiles(on: On) {
+  const active = '/plugin-data/savings.jsonl'
+  const rotated = '/plugin-data/savings.1.jsonl'
+  const files = new Map<string, { text: string; version: number }>()
+  const writes: { path: string; ifVersion?: number; isSet: boolean }[] = []
+  const conflicts = new Set<string>()
+  let written: () => void = () => undefined
+  const firstWrite = new Promise<void>(resolve => { written = resolve })
+  let version = 0
+  const put = (path: string, text: string) => files.set(path, { text, version: ++version })
+  const events = (path = active) => (files.get(path)?.text ?? '').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  let hasFolder = true
+  on('process.hookEnv', () => {
+    const value: Record<string, string> = hasFolder ? { CLAUDE_PLUGIN_DATA: '/plugin-data' } : {}
+    return { value }
+  })
+  on('fs.exists', (_, e, next) => {
+    const path = fixturePath(e.path)
+    return path.startsWith('/plugin-data/') ? { value: files.has(path) } : next(e)
+  })
+  on('fs.stat', (_, e, next) => {
+    const path = fixturePath(e.path)
+    if (!path.startsWith('/plugin-data/') && !files.has(path)) return next(e)
+    const file = files.get(path)
+    if (!file) throw new Error('ENOENT: missing file')
+    return { value: { kind: 'file', isLink: false, size: new TextEncoder().encode(file.text).length, mtimeMs: USAGE_NOW, version: file.version } }
+  })
+  on('fs.read', (_, e, next) => {
+    const path = fixturePath(e.path)
+    if (!path.startsWith('/plugin-data/') && !files.has(path)) return next(e)
+    const text = files.get(path)?.text ?? ''
+    const offset = e.offset ?? 0
+    return { value: text.slice(offset, e.length === undefined ? undefined : offset + e.length) }
+  })
+  on('fs.write', async (_, e, next) => {
+    const path = fixturePath(e.path)
+    if (!path.startsWith('/plugin-data/')) return next(e)
+    await Promise.resolve()
+    const old = files.get(path)
+    if (old && conflicts.delete(path)) put(path, old.text)
+    const current = files.get(path)?.version ?? 0
+    const isSet = current === e.ifVersion
+    writes.push({ path, ifVersion: e.ifVersion, isSet })
+    if (!isSet) return { value: { isSet, version: current } }
+    put(path, e.text)
+    written()
+    return { value: { isSet, version } }
+  })
+  return { active, rotated, put, events, writes, firstWrite, conflicts, disableFolder: () => { hasFolder = false } }
+}
+
+function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[]; cache?: SessionPromptCache } = {}) {
+  let now = USAGE_NOW
+  let session = 'one'
+  let u = CACHE_READ
+  let latency = 0
+  let cache = options.cache
+  let hint: string | undefined
+  const specs: { description: string; isDeferred?: boolean }[] = []
+  const store = new Map<string, { value: unknown; version: number }>([['keepWarm', { value: options.isOn === true, version: 1 }]])
+  on('store.get', (_, e) => {
+    const item = store.get(e.key) ?? { value: undefined, version: 0 }
+    return e.isVersioned ? item : { value: item.value }
+  })
+  const storeMisses: string[] = []
+  on('store.set', async (_, e) => {
+    await Promise.resolve()
+    const version = store.get(e.key)?.version ?? 0
+    if (e.ifVersion !== undefined && version !== e.ifVersion) {
+      storeMisses.push(e.key)
+      return { value: { isSet: false, version } }
+    }
+    store.set(e.key, { value: JSON.parse(JSON.stringify(e.value)), version: version + 1 })
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: version + 1 } }
+  })
+  on('clock.now', () => ({ value: now }))
+  on('clock.every', () => new Promise(() => undefined))
+  on('ui.toast', () => ({ value: undefined }))
+  on('command.register', (_, e) => { hint = e.argumentHint; return { value: { command: e.name } } })
+  on('tool.register', (_, e) => { specs.push(e); return { value: { tool: WARM_TOOL } } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('session.id', () => ({ value: session }))
+  on('session.model', () => ({ value: USAGE_MODEL }))
+  on('session.usage', () => ({ value: { startedAt: USAGE_NOW, context: { tokens: 300_000, window: 1_000_000, percent: 30 }, rateLimits: [], promptCache: cache } }))
+  on('agent.list', () => ({ value: options.agents ?? [] }))
+  on('classic.SessionStart', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('turn.step', async function* (_, e) {
+    if (!e.agentId) cache = { ttl: '1h', expiresAt: now + 60 * MIN, isWarm: true, recacheTokens: 300_000,
+      ...(u.cache_creation_input_tokens ? { lastMissCauses: ['system_prompt_changed'] } : {}) }
+    now += latency
+    return { turnId: e.turnId, index: e.index, answer: 'done', usage: u, stopReason: 'end_turn', toolUses: [] }
+  })
+  return { specs, storeMisses, days: () => savingsValue(store.get('savings')?.value),
+    hint: () => hint, session: (value: string) => { session = value }, at: (value: number) => { now = value },
+    latency: (ms: number) => { latency = ms }, usage: (usage: TurnUsage) => { u = usage }, clearCache: () => { cache = undefined } }
+}
+
+async function savingsStep($: Engine, turnId: string, index = 0, agentId?: string) {
+  const stream = $.turn.step({ turnId, index, model: USAGE_MODEL, messageCount: 2, agentId })
+  for await (const _ of stream) { /* Forwarded to the caller. */ }
+  return stream.result
+}
+
+const savingsStart = ($: Engine, turnId: string) => $.turn.start({ text: 'continue', turnId })
+const savingsComplete = ($: Engine, turnId: string) => $.turn.complete({ turnId, answer: 'done', durationMs: 200, isAborted: false, reason: 'answer' })
+const savingsMeasure = ($: Engine) => $.session.measure({ changed: ['promptCache'], context: { tokens: 300_000, window: 1_000_000, percent: 30 }, rateLimits: [] })
+
 // Mimic the host discarding its state values while leaving the plugin module loaded.
 function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
   let replacement: Map<string, unknown> | undefined
@@ -49,6 +168,228 @@ function mockConversationState(on: On, beforeRead?: (key: string) => Promise<voi
   })
   return (state: Map<string, unknown>) => { replacement = state }
 }
+
+test('a timed ping and kept return are logged, and savings is display-only in the narrow pane and command', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: USAGE_NOW + 3 * MIN + 5_000, isWarm: true, recacheTokens: 300_000 } })
+  const replace = mockConversationState(on)
+  const transcript = new Map<string, unknown>()
+  replace(transcript)
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }))
+  await $.session.start(restartStart)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 36 } })
+  expect(await pane.find({ type: 'Text', text: /^this week/ })).toBeUndefined()
+  env.at(USAGE_NOW + 5_000)
+  await savingsMeasure($)
+  await files.firstWrite
+  expect(files.events()).toMatchObject([{ kind: 'ping', held: true, ttl: '1h', usage: { read: 300_000, write5m: 0, write1h: 0 } }])
+  env.at(USAGE_NOW + 5 * MIN)
+  const kept = transcript.get('keptCache')
+  expect(kept).toMatchObject({ stretch: { pings: 1, plannedExpiry: USAGE_NOW + 60 * MIN + 5_000 } })
+  replace(new Map([['keptCache', kept]]))
+  env.clearCache()
+  await $.session.start(restartStart)
+  await savingsStart($, 'return')
+  await savingsStep($, 'return')
+  await savingsComplete($, 'return')
+  expect(files.events()[1]).toMatchObject({ kind: 'return', result: 'kept', session: 'one', pings: 1, usd: 2.34 })
+  expect(files.events()[1]?.pingUsd?.toFixed(5)).toBe('0.06012')
+  expect((await pane.find({ type: 'Text', text: /^this week.*…$/ }))?.props).toMatchObject({ dimColor: true, wrap: 'truncate-end' })
+  expect(await pane.find({ type: 'Text', text: 'Renews an idle session\'s cache before it expires' })).toBeDefined()
+  const report = await $.command.run({ command: 'cockpit', args: 'savings', origin: { kind: 'composer' }, presentation: { columns: 80, isFullscreen: false } })
+  expect(env.hint()).toBe('[savings]')
+  expect(report).toMatchObject({ isTextDisplayOnly: true })
+  expect(report.text).toContain('Total  net saved 300,000 tok (list est. $2.28)')
+  await pane.unmount()
+})
+
+test('a missed planned ping returns cold, in-turn gaps use request starts, and reopening or clearing does not duplicate returns', async ($, on) => {
+  const files = savingsFiles(on)
+  const expiry = USAGE_NOW + 20 * MIN
+  const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: expiry, isWarm: true, recacheTokens: 300_000 } })
+  const replace = mockConversationState(on)
+  const transcript = new Map<string, unknown>()
+  replace(transcript)
+  await $.session.start(restartStart)
+  const oldCache = transcript.get('keptCache')
+  expect(oldCache).toMatchObject({ stretch: { idleSince: expiry - 60 * MIN, plannedExpiry: expiry, pings: 0 } })
+  env.at(expiry + MIN)
+  env.latency(15 * MIN)
+  env.usage(CACHE_WRITE)
+  await savingsStart($, 'after-sleep')
+  await savingsStep($, 'after-sleep')
+  expect(files.events()).toMatchObject([{ kind: 'return', cause: 'asleep-or-closed', result: 'cold', idleMin: 61, usage: { write: 276_132, write1h: 276_132 } }])
+  expect(files.events()[0]?.usd.toFixed(2)).toBe('2.15')
+  await $.session.start(restartStart) // Reload with the same turn still held.
+  await savingsStep($, 'after-sleep')
+  expect(files.events()).toHaveLength(1)
+  env.latency(0)
+  env.at(expiry + 63 * MIN)
+  await savingsStep($, 'after-sleep', 1)
+  expect(files.events()[1]).toMatchObject({ kind: 'in-turn', gapMin: 62, result: 'cold', cause: 'prefix-changed' })
+  await savingsComplete($, 'after-sleep')
+
+  await $.session.end({ reason: 'resume', sessionId: 'other', resume: { id: 'one' } })
+  replace(new Map([['keptCache', oldCache]]))
+  env.clearCache()
+  await savingsStart($, 'after-sleep')
+  await savingsStep($, 'after-sleep')
+  expect(files.events()).toHaveLength(2)
+
+  replace(new Map([['keptCache', oldCache]])) // A process starts from the same transcript.
+  env.clearCache()
+  await $.session.start(restartStart)
+  await $.classic.SessionStart({ source: 'resume', seconds_since_last_response: 120 * 60, context_tokens: 300_000, prompt_cache_likely_expired: true })
+  await savingsStart($, 'after-sleep')
+  await savingsStep($, 'after-sleep')
+  expect(files.events()).toHaveLength(2)
+
+  await $.session.end({ reason: 'clear', sessionId: 'one', resume: { id: 'one' } })
+  replace(new Map())
+  env.session('fresh')
+  env.clearCache()
+  await $.classic.SessionStart({ source: 'clear' })
+  await savingsStart($, 'fresh')
+  await savingsStep($, 'fresh')
+  expect(files.events()).toHaveLength(2)
+})
+
+test('a classic fork supplies the first cold return when the transcript has no kept cache', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on)
+  await $.session.start(restartStart)
+  await $.classic.SessionStart({ source: 'fork', seconds_since_last_response: 12 * 60, context_tokens: 55_000, prompt_cache_likely_expired: true })
+  env.usage(CACHE_WRITE)
+  await savingsStart($, 'fork-return')
+  await savingsStep($, 'fork-return')
+  expect(files.events()).toMatchObject([{ kind: 'return', result: 'cold', cause: 'off', idleMin: 12, ttl: '5m', pings: 0 }])
+})
+
+test('concurrent log writers preserve events across rotation and totals survive a missing data folder', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { agents: [SUBAGENT] })
+  files.put(files.rotated, '{"id":"discarded"}\n')
+  files.put(files.active, `${JSON.stringify({ id: 'archive', padding: 'x'.repeat(2 * 1024 * 1024 - 120) })}\nnot valid json\n`)
+  files.conflicts.add(files.active)
+  files.conflicts.add(files.rotated)
+  await $.session.start(restartStart)
+  await Promise.all(['one', 'two', 'three', 'one'].map(id => savingsStep($, id, 0, SUBAGENT.id)))
+  expect(files.events(files.rotated).map(e => e.id)).toEqual(['archive'])
+  expect(files.events().map(e => e.id).sort()).toEqual(['one', 'three', 'two'].map(id => `one/${id}/reuse/a1`))
+  expect(files.writes.some(w => w.path === files.rotated && w.isSet && (w.ifVersion ?? 0) > 0)).toBe(true)
+  expect(files.writes.every(w => w.ifVersion !== undefined)).toBe(true)
+  expect(files.writes.filter(w => !w.isSet).map(w => w.path)).toEqual(expect.arrayContaining([files.active, files.rotated]))
+  expect(env.storeMisses).toContain('savings')
+  files.disableFolder()
+  await savingsStep($, 'four', 0, SUBAGENT.id)
+  expect(files.events()).toHaveLength(3)
+  expect(env.days()[dayKey(USAGE_NOW)]).toMatchObject({ reused: 4 })
+})
+
+const SUBAGENT: AgentInfo = {
+  id: 'a1', type: 'Explore', description: 'Read hooks', label: 'Read hooks', status: 'completed', taskStatus: 'completed',
+  kind: 'local_agent', cwd: '/', model: USAGE_MODEL, effort: 'high', tokenCount: 300_003, tokenSamples: [300_003],
+  startTime: USAGE_NOW - 10 * MIN, lastRequest: { at: USAGE_NOW - 2 * MIN, model: USAGE_MODEL, cacheTtl: '1h' },
+  hasRow: true, usage: [CACHE_READ, { ...CACHE_WRITE, model: 'claude-sonnet-5-5' }], cost: { usd: 1.27 },
+}
+const WARM_RUN = { ...finishedRun, startedAt: USAGE_NOW - 10 * MIN, endedAt: USAGE_NOW - 2 * MIN, lastAt: USAGE_NOW - 3 * MIN,
+  model: 'fixture-model', effort: 'high', contextTokens: 4_510, tokens: { input: 1_000, read: 3_500, write: 0, output: 10 },
+} as const
+
+test('opened token totals and warm candidates survive a transcript round trip and a subagent reuse logs once', async ($, on) => {
+  const files = savingsFiles(on)
+  const listed = [SUBAGENT]
+  const env = savingsSession(on, { agents: listed })
+  const replace = mockConversationState(on)
+  const transcript = new Map<string, unknown>([['keptMap', { finishedShown: 20, entries: [
+    { ...WARM_RUN, sandbox: 'workspace-write' },
+    { ...WARM_RUN, id: 'ephemeral', label: 'Temporary', resumable: false },
+    { ...WARM_RUN, id: 'no-id', label: 'Missing ID', session: undefined },
+    { ...WARM_RUN, id: 'expired', label: 'Expired', lastAt: USAGE_NOW - 61 * MIN },
+    { ...WARM_RUN, id: 'agy', type: 'Antigravity', family: 'antigravity', label: 'Other run' },
+  ] }]])
+  replace(transcript)
+  let permissionChecks = 0
+  on('tool.check', { tool: WARM_TOOL }, () => { permissionChecks++; return { decision: 'allow' } })
+  await $.session.start(restartStart)
+  expect(env.specs).toMatchObject([{ isDeferred: false, description: expect.stringContaining('tell it what changed') }])
+  const result = await $.tool.call({ tool: WARM_TOOL })
+  const warm = result.result as { kind: string; label: string; continueWith: string; warmUntil: string }[]
+  expect(warm).toHaveLength(4)
+  expect(warm.find(a => a.kind === 'Explore')).toMatchObject({ label: 'Read hooks', model: USAGE_MODEL, effort: 'high',
+    finished: new Date(USAGE_NOW - 2 * MIN).toISOString(), warmUntil: new Date(USAGE_NOW + 58 * MIN).toISOString(),
+    contextTokens: 300_003, continueWith: 'SendMessage to a1' })
+  expect(warm.find(a => a.label === WARM_RUN.label)?.continueWith).toBe(`codex --sandbox workspace-write exec resume ${WARM_RUN.session} -m fixture-model -c model_reasoning_effort="high"`)
+  expect(warm.filter(a => a.continueWith === 'not resumable')).toHaveLength(2)
+  expect(permissionChecks).toBe(0)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /cache read$/ })).toBeUndefined()
+  for (const id of ['a1', WARM_RUN.id, 'agy']) await pane.press({ key: `open:${id}` })
+  expect((await pane.findAll({ type: 'Text', text: /cache read$/ })).map(e => e.text?.trim()).sort()).toEqual([
+    '1,000 input · 3,500 cache read', '30 input · 300,000 cache read',
+  ])
+  expect(await pane.find({ type: 'Text', text: /276,132 cache write · 6 output/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Engine estimate \$1\.27/ })).toBeDefined()
+  await pane.unmount()
+  const saved = transcript.get('keptMap')
+  expect(saved).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ id: 'a1', open: true,
+    tokens: { input: 30, read: 300_000, write: 276_132, output: 6 }, cost: { source: 'engine', usd: 1.27 } })]) })
+  expect(JSON.stringify(saved)).not.toContain('samples')
+
+  await savingsStep($, 'continue-a1', 0, 'a1')
+  await savingsStep($, 'continue-a1', 1, 'a1')
+  await savingsStep($, 'continue-a1', 0, 'a1')
+  expect(files.events()).toMatchObject([{ kind: 'reuse', family: 'claude', agent: 'a1', cacheRead: 300_000, cacheWrite: 0, usd: 2.34 }])
+  listed.length = 0
+  replace(new Map([['keptMap', saved]]))
+  await $.session.start(restartStart)
+  expect(env.specs[1]?.description).toBe(env.specs[0]?.description)
+  const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const sources = (await desktop.findAll({ type: 'Svg' })).map(e => String(e.props.source)).join('\n')
+  expect(sources).toContain('30 input · 300,000 cache read')
+  expect(sources).toContain('1,000 input · 3,500 cache read')
+  expect(sources).toContain('Engine estimate $1.27')
+  await desktop.unmount()
+})
+
+test('an explicit shell resume logs reuse from the first request and the card takes only that run’s cumulative delta', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on)
+  const h = (USAGE_NOW - 10 * MIN).toString(16).padStart(12, '0')
+  const session = `${h.slice(0, 8)}-${h.slice(8)}-7000-8000-000000000001`
+  mockConversationState(on)(new Map([['keptMap', { entries: [{ ...WARM_RUN, session }], finishedShown: 0 }]]))
+  mock.env(on, { CODEX_HOME: '/codex' })
+  const day = new Date(USAGE_NOW - 10 * MIN)
+  const dir = `/codex/sessions/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
+  const name = `rollout-${session}.jsonl`
+  on('fs.list', (_, e) => ({ value: fixturePath(e.path) === dir ? [{ name, kind: 'file', isLink: false, size: 0, mtimeMs: USAGE_NOW }] : [] }))
+  const row = (at: number, input: number, read: number, output: number, firstRead: number) => JSON.stringify({ timestamp: new Date(at).toISOString(),
+    type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: input, cached_input_tokens: read, output_tokens: output },
+      last_token_usage: { input_tokens: 500, cached_input_tokens: firstRead, output_tokens: 10 },
+    } } })
+  const before = row(USAGE_NOW - 2 * MIN, 1_000, 700, 100, 350)
+  on('tool.run', { tool: 'Bash' }, () => {
+    const first = row(USAGE_NOW + 1_000, 1_500, 1_100, 110, 400)
+    const last = row(USAGE_NOW + 2_000, 2_000, 1_550, 120, 450)
+    const later = row(USAGE_NOW + 10_000, 8_000, 7_000, 450, 490)
+    files.put(`${dir}/${name}`, [before, first, last, later].join('\n'))
+    env.at(USAGE_NOW + 3_000)
+    return { result: { stdout: '', stderr: '', interrupted: false } }
+  })
+  await $.session.start(restartStart)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'resume-call', command: `codex --sandbox=workspace-write exec resume ${session} -m fixture-model -c model_reasoning_effort=high follow-up`, description: 'Continue' })
+  await savingsMeasure($)
+  await savingsMeasure($)
+  expect(files.events()).toMatchObject([{ kind: 'reuse', family: 'codex', agent: WARM_RUN.id, cacheRead: 400, cacheWrite: 0 }])
+  expect(files.events()[0]?.usd).toBeUndefined()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'open:resume-call' })
+  expect(await pane.find({ type: 'Text', text: /150 input · 850 cache read/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /0 cache write · 20 output/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /codex --sandbox workspace-write exec resume/ })).toBeDefined()
+  await pane.unmount()
+})
 
 for (const reason of ['clear', 'resume'] as const) {
   test(`an in-process ${reason} starts with the destination conversation's state`, async ($, on) => {
@@ -2445,6 +2786,7 @@ test('a desktop gauge without Client uses strong red while the terminal uses its
         const engine = {
           ui: { resolve: () => ({ Box, Button, Text }) },
           clock: { now: async () => NOW },
+          store: { get: async () => undefined },
           state: { get: async ({ key }: { key: string }) => ({ value: key === 'gauges' ? { model: 'claude-opus-5-5', cache: null, contextTokens: 92_000, contextWindow: 100_000, limits: [] } : undefined }) },
         } as unknown as EngineInterface
         return hook(engine, e)

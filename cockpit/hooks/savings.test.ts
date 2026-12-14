@@ -1,0 +1,76 @@
+import type { ReturnStretch } from '../types'
+import { expect, test } from 'claude-code/testing'
+import { readSaving, requestUsd, writePremium, writeTokens } from './prices'
+import { coldCause, dayKey, inTurnEvent, pingEvent, returnEvent, savingsLine, savingsReport, updateSavings } from './savings'
+import type { Savings } from './savings'
+import { codexRunUsage } from './view'
+
+const MIN = 60_000
+const NOW = new Date(2026, 11, 14, 12).getTime()
+const MODEL = 'claude-opus-5-5[1m]'
+const BASE = { id: 'one/turn', at: NOW, session: 'one', model: MODEL }
+const use = { input_tokens: 100, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 6_000, output_tokens: 10 }
+const split = { ...use, ephemeral_5m_input_tokens: 1_000, ephemeral_1h_input_tokens: 3_000 }
+const stretch: ReturnStretch = { idleSince: NOW - 90 * MIN, pings: 1, ttl: '1h', isOn: true, tokens: 80_000 }
+
+test('list rates price input, output, reads, both write tiers and provider remainder', () => {
+  expect(writeTokens(split, '1h')).toEqual({ write5m: 3_000, write1h: 3_000 })
+  expect(writeTokens(use, '1h')).toEqual({ write5m: 0, write1h: 6_000 })
+  expect(writeTokens(use, '5m')).toEqual({ write5m: 6_000, write1h: 0 })
+  expect(requestUsd(MODEL, split, '1h')?.toFixed(4)).toBe('0.0556')
+  expect(writePremium(MODEL, split, '1h')?.toFixed(4)).toBe('0.0378')
+  expect(writePremium(MODEL, use, '1h')?.toFixed(4)).toBe('0.0468')
+  expect(readSaving('claude-sonnet-5-5', 100_000, '5m')?.toFixed(2)).toBe('0.24')
+  expect(requestUsd('other-model', split, '1h')).toBeUndefined()
+  expect(writePremium('other-model', split, '1h')).toBeUndefined()
+  expect(readSaving('other-model', 100_000, '1h')).toBeUndefined()
+  expect(returnEvent({ ...BASE, model: 'other-model' }, stretch, use, true)).toMatchObject({ usage: { read: 80_000 }, result: 'kept' })
+})
+
+test('cold cause precedence uses the missed expiry after a renewal and an engine prefix change', () => {
+  const causes = ['effort_changed'] as const
+  const missed = { ...stretch, plannedExpiry: NOW - MIN }
+  const stopped = { ...missed, idleSince: NOW - 9 * 60 * MIN, stopped: 'fork missed', tokens: 100 }
+  expect(coldCause({ ...stopped, isOn: false }, NOW, causes)).toEqual({ cause: 'off' })
+  expect(coldCause(stopped, NOW, causes)).toEqual({ cause: 'stopped', why: 'fork missed' })
+  expect(coldCause({ ...stopped, stopped: undefined }, NOW, causes)).toEqual({ cause: 'small' })
+  expect(coldCause({ ...missed, idleSince: stopped.idleSince }, NOW, causes)).toEqual({ cause: 'cap' })
+  expect(coldCause(missed, NOW, causes)).toEqual({ cause: 'asleep-or-closed' })
+  expect(coldCause({ ...missed, plannedExpiry: NOW + MIN }, NOW, causes)).toEqual({ cause: 'prefix-changed' })
+  expect(coldCause(stretch, NOW, ['ttl_expired_1h'])).toEqual({ cause: 'unknown' })
+})
+
+test('cumulative usage subtracts the last total before a resumed run and excludes the next run', () => {
+  const usage = (input_tokens: number, cached_input_tokens: number, output_tokens: number) => ({ input_tokens, cached_input_tokens, output_tokens })
+  const row = (at: number, total: ReturnType<typeof usage>, last: ReturnType<typeof usage>) => JSON.stringify({ timestamp: new Date(at).toISOString(),
+    type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total, last_token_usage: last } } })
+  const prior = usage(1_000, 700, 100)
+  const repeat = row(NOW, prior, prior)
+  const first = row(NOW + MIN, usage(1_500, 1_100, 110), usage(500, 400, 10))
+  const second = row(NOW + 2 * MIN, usage(2_000, 1_550, 120), usage(500, 450, 10))
+  const later = row(NOW + 3 * MIN, usage(10_000, 8_000, 450), usage(8_000, 6_450, 330))
+  expect(codexRunUsage(['truncated', row(NOW - MIN, prior, prior), repeat, first, second, later].join('\n'), NOW, NOW + 2 * MIN, false))
+    .toEqual({ baseline: true, first: { at: NOW + MIN, cacheRead: 400 }, tokens: { input: 150, read: 850, write: 0, output: 20 } })
+  expect(codexRunUsage([first, second].join('\n'), NOW, Infinity, false).tokens).toBeUndefined()
+})
+
+test('day totals deduct pings in a cold stretch, give no credit without pings, and show 14 days', () => {
+  const prev = NOW - 24 * 60 * MIN
+  const cold = returnEvent({ ...BASE, at: prev, id: 'cold' }, { ...stretch, idleSince: prev - 90 * MIN, stopped: 'fork missed', pingUsd: 0.05 }, split, false)
+  const ping = pingEvent({ ...BASE, at: prev, id: 'ping' }, '1h', split, false)
+  const noPings = returnEvent({ ...BASE, id: 'kept without pings' }, { ...stretch, pings: 0 }, use, true)
+  const days = [cold, ping, noPings,
+    { ...BASE, kind: 'reuse' as const, agent: 'one', family: 'codex' as const, cacheRead: 500, cacheWrite: 0 },
+    inTurnEvent({ ...BASE, id: 'step', model: 'other-model' }, 62 * MIN, '1h', use, false),
+    returnEvent({ ...BASE, id: 'old', at: NOW - 30 * 24 * 60 * MIN }, stretch, use, true),
+  ].reduce<Savings>((days, event) => updateSavings(days, event, NOW) ?? days, {})
+  expect(days[dayKey(prev)]).toMatchObject({ pingUsd: ping.usd, missed: 6_000, cold: 1, causes: { stopped: 1 } })
+  expect(days[dayKey(NOW)]).toMatchObject({ saved: 0, kept: 1, inTurn: 1, reuse: 500 })
+  expect(Object.keys(days)).toHaveLength(2)
+  const report = savingsReport(days, NOW).split('\n')
+  expect(report).toHaveLength(17)
+  expect(report[2]).toContain(dayKey(NOW, -13))
+  expect(report.at(-1)).toContain('Total  net saved 0 tok (list est. -$0.06) · missed 12,000 tok (list est. $0.04) · reuse 500 tok')
+  expect(savingsLine(days, NOW, 20)).toBe('this week: saved 0 …')
+  expect(savingsLine({}, NOW, 100)).toBe('')
+})

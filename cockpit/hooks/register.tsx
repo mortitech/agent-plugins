@@ -1,21 +1,27 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, StateRead, Timer } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register, StateRead, Timer, TurnStepInput, TurnStepResult } from 'claude-code'
 
-import type { Agent, Gauges, KeptCache, Warm } from '../types'
+import type { Agent, Gauges, KeptCache, MainTurn, ResumeCache, ReturnStretch, Stretch, Warm } from '../types'
 import { restoreCache, restoreMap, snapshot } from './history'
 import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
+import { readSaving, requestUsd, usageTotals } from './prices'
+import { inTurnEvent, pingEvent, recordSavings, returnEvent, savingsLine, savingsReport, savingsValue } from './savings'
 import {
   agentParts,
+  agentExpiry,
+  agentTokenLines,
   antigravityLog,
   familyGlyph,
+  familyName,
   cacheRow,
   cacheView,
   clockTime,
   codexActivity,
   codexHeader,
   codexLastRequest,
+  codexRunUsage,
   contextRow,
   firstLine,
   glyphs,
@@ -63,6 +69,8 @@ const minute = atom({ plugin: 'cockpit', key: 'minute' } as const, 0)
 const warnedFor = atom({ plugin: 'cockpit', key: 'warnedFor' } as const, null)
 const IDLE: Warm = { busy: false, pings: 0 }
 const warm = atom({ plugin: 'cockpit', key: 'warm' } as const, IDLE)
+const pendingTurn = atom({ plugin: 'cockpit', key: 'mainTurn' } as const, null)
+const resumed = atom({ plugin: 'cockpit', key: 'resumeCache' } as const, null)
 const keepWarm = atom({ plugin: 'cockpit', key: 'keepWarm' } as const, false)
 const opened = atom({ plugin: 'cockpit', key: 'opened' } as const, {})
 const finishedShown = atom({ plugin: 'cockpit', key: 'finishedShown' } as const, 0)
@@ -117,6 +125,7 @@ const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 let conversationGeneration = 0
+const returningAgents = new Map<string, Agent>()
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
 let last = { gauges: '', agents: '', runsVersion: -1 }
 // When the context breakdown was last asked for: it names the window auto-compact empties, which moves only with the
@@ -197,11 +206,43 @@ async function saveCache($: EngineInterface, generation: number, held: StateRead
 }
 
 function idleStart(g: Gauges | null, w: Warm) {
-  return w.idleSince ?? g?.keptCache?.idleSince ?? g?.keptCache?.requestAt
+  return w.idleSince ?? g?.keptCache?.stretch?.idleSince ?? g?.keptCache?.idleSince ?? g?.keptCache?.requestAt
 }
 
 function planWarm(g: Gauges | null, w: Warm, now: number) {
-  return warmPlan(g?.cache ?? null, { ...w, idleSince: idleStart(g, w) }, g?.keptCache?.tokens ?? g?.contextTokens, now)
+  const cache = g?.cache ?? null
+  const idleSince = idleStart(g, w) ?? (cache?.expiresAt === undefined ? undefined : cache.expiresAt - LIFETIME[cache.ttl])
+  return warmPlan(cache, { ...w, idleSince }, g?.keptCache?.tokens ?? g?.contextTokens, now)
+}
+
+const isCurrent = (generation: number) => generation === conversationGeneration
+
+async function currentCards($: EngineInterface) {
+  const [listed, shell, past] = await Promise.all([
+    $.state.get({ plugin: 'cockpit', key: 'agents' }), $.state.get({ plugin: 'cockpit', key: 'runs' }),
+    $.state.get({ plugin: 'cockpit', key: 'history' }),
+  ])
+  return withHistory([...(listed.value ?? []), ...(shell.value ?? []).filter(r => !r.conditional)], past.value ?? [])
+}
+
+const finishedSubagent = async ($: EngineInterface, id: string) =>
+  (await currentCards($)).find(a => a.id === id && a.family === 'claude' && a.type !== 'Claude CLI' && isEnded(a))
+
+function agentUsage(a: AgentInfo, ttl?: KeptCache['ttl']): Pick<Agent, 'tokens' | 'cost'> {
+  if (!a.usage?.length) return {}
+  const tokens = { input: 0, read: 0, write: 0, output: 0 }
+  let usd = 0
+  let priced = true
+  for (const use of a.usage) {
+    const u = usageTotals(use)
+    for (const key of ['input', 'read', 'write', 'output'] as const) tokens[key] += u[key]
+    const estimate = requestUsd(use.model, use, a.lastRequest?.cacheTtl ?? ttl)
+    if (estimate === undefined) priced = false
+    else usd += estimate
+  }
+  const cost = a.cost && !a.cost.hasUnknownPrice ? { usd: a.cost.usd, source: 'engine' as const }
+    : priced ? { usd, source: 'list' as const } : undefined
+  return { tokens, cost }
 }
 
 // Reads a watched call's scripts again. When the runs they start have changed, the call's cards are replaced by the new
@@ -343,6 +384,7 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
       model: f.model,
       effort: f.effort,
       ...(f.family === 'antigravity' ? { launchModel: f.launchModel, launchEffort: f.launchEffort, launchSession: f.session } : {}),
+      ...(f.family === 'codex' ? { sandbox: f.sandbox, bypassSandbox: f.bypassSandbox, approveForMe: f.approveForMe, resumeSession: f.resumeSession } : {}),
       label: (found.length === 1 && call.description ? firstLine(call.description) : (f.name ?? stem(f.output))) ?? `${type} run`,
       outputPath: f.output,
       ...(f.log ? { logPath: f.log } : {}),
@@ -455,7 +497,7 @@ async function finish($: EngineInterface, generation: number, { call, watch }: S
 }
 
 // What makes a card the same run as when its output was read.
-const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.launchModel, r.launchEffort, r.launchSession, r.resolvedModel, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session].join('|') : '')
+const sameRun = (r?: Agent) => (r ? [r.family, r.logPath, r.logShared, r.launchModel, r.launchEffort, r.launchSession, r.resolvedModel, r.outputPath, r.callOutputPath, r.outputFrom, r.outputMark, r.outputHeadMark, r.toCall, r.outputFileShared, r.outputShared, r.model, r.effort, r.session, r.resumeSession, r.sandbox, r.bypassSandbox, r.approveForMe].join('|') : '')
 
 // A run in a branch that may not have run: its output written while its call ran shows it ran; a call that ended
 // without that never started it. Where a Codex run and a Claude CLI run of one call write the same file, its start says
@@ -549,7 +591,7 @@ async function watchRun($: EngineInterface, generation: number, r: Agent): Promi
   const path = (card.session === r.session ? was : undefined) ?? (await sessionFile($, card.family, card.session).catch(() => undefined))
   if (path === undefined) return was === undefined ? card : rest
   const linked = path === was ? card : { ...rest, sessionPath: path }
-  return watchSession($, linked, path).catch(() => linked)
+  return watchSession($, generation, linked, path).catch(() => linked)
 }
 // Per-card read cursors stay in memory, not in rendered state. The incomplete last record is reread, not stored.
 type LogCursor = { size: number; mtime: number; offset: number; head: string; parsed: AntigravityLog }
@@ -614,25 +656,57 @@ async function watchOutput($: EngineInterface, r: Agent, outputPath: string): Pr
 }
 
 // A running run's session file: its model, effort and latest step from the file's end, read when it grew.
-async function watchSession($: EngineInterface, r: Agent, path: string): Promise<Agent> {
+async function watchSession($: EngineInterface, generation: number, r: Agent, path: string): Promise<Agent> {
   const { size } = await $.fs.stat(path)
   if (size === r.sessionSize) return r
-  const read = await readSession($, r, path, size)
+  const read = await readSession($, generation, r, path, size)
   return { ...read.card, activity: read.activity ?? r.activity, sessionSize: size }
+}
+
+// The engine caps each read at 4 MiB. A long run can put its first request and preceding total beyond that tail.
+async function codexUsageByRanges($: EngineInterface, path: string, size: number, from: number, until: number) {
+  const counts: string[] = []
+  let carry = ''
+  for (let offset = 0; offset < size; offset += BACK) {
+    const text = carry + await $.fs.read(path, { offset, length: Math.min(BACK, size - offset) })
+    const lines = text.split('\n')
+    carry = lines.pop() ?? ''
+    for (const line of lines) if (line.includes('"token_count"')) counts.push(line)
+  }
+  if (carry.includes('"token_count"')) counts.push(carry)
+  return codexRunUsage(counts.join('\n'), from, until, true)
 }
 // What the run's own records in its session file say: those written while it ran. A Claude CLI run's model is the
 // one its answers name; an alias it was launched with (`opus`) is no other model, and a context suffix it was launched
 // with (`opus[1m]`), which the answers leave out, stays on the model they name. A finished run's read goes further
 // back while it finds no model, up to BACK bytes: a CLI can write a large record after the answer (a Claude CLI
 // attachment of over 100 KB).
-async function readSession($: EngineInterface, r: Agent, path: string, size: number) {
+async function readSession($: EngineInterface, generation: number, r: Agent, path: string, size: number) {
   for (let length = ROLLOUT; ; length *= 4) {
     const offset = Math.max(0, size - length)
     const text = await $.fs.read(path, { offset, length: size - offset })
-    const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, r.endedAt ?? Infinity)
+    const until = r.endedAt ?? Infinity
+    const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, until)
+    let use = r.family === 'codex' ? codexRunUsage(text, r.startedAt, until, offset === 0) : undefined
+    if (use && !use.baseline && offset > 0) {
+      if (length < BACK) continue
+      use = await codexUsageByRanges($, path, size, r.startedAt, until)
+    }
     if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
-    const card = r.family === 'codex' ? withHeader(r, { model, effort }) : { ...r, model: model === undefined ? r.model : model + suffix }
+    const card = r.family === 'codex' ? { ...withHeader(r, { model, effort }), tokens: use?.tokens }
+      : { ...r, model: model === undefined ? r.model : model + suffix }
+    if (use?.first && r.resumeSession && r.session === r.resumeSession && isCurrent(generation)) {
+      const { at, cacheRead } = use.first
+      const past = (await currentCards($)).filter(a => a.family === 'codex' && a.id !== r.id && a.session === r.resumeSession
+        && a.resumable !== false && isEnded(a) && a.endedAt !== undefined && a.endedAt <= r.startedAt)
+        .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
+      if (past && isCurrent(generation)) {
+        const session = await $.session.id()
+        if (isCurrent(generation)) await recordSavings($, { id: `${session}/reuse/${r.id}`, at, session, kind: 'reuse',
+          family: 'codex', agent: past.id, model: card.model ?? '', cacheRead, cacheWrite: 0 }).catch(() => undefined)
+      }
+    }
     return { card, activity, text }
   }
 }
@@ -681,7 +755,7 @@ async function settle($: EngineInterface, generation: number, r: Agent, endedAt:
     const path = done.sessionPath ?? (await sessionFile($, done.family, done.session))
     // Not there yet: a failed read, tried again as one is.
     if (path === undefined) throw new Error(`no session file for ${done.session}`)
-    const { card, text } = await readSession($, { ...done, sessionPath: path }, path, (await $.fs.stat(path)).size)
+    const { card, text } = await readSession($, generation, { ...done, sessionPath: path }, path, (await $.fs.stat(path)).size)
     return card.family === 'codex' ? { ...card, ...codexLastRequest(text, r.startedAt, endedAt) } : card
   } catch (e) {
     if (generation !== conversationGeneration) return r
@@ -759,13 +833,14 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
   if (liveCache) {
     const { expiresAt, ttl } = liveCache
     const tokens = liveCache.recacheTokens ?? g.contextTokens
-    const newExpiry = old?.keptCache !== undefined || expiresAt !== old?.cache?.expiresAt || ttl !== old?.cache?.ttl
-    if (!saved || newExpiry || tokens !== saved.tokens) {
-      // The engine can still report the original expiry when a ping has already renewed it.
-      const requestAt = expiresAt !== undefined ? expiresAt - LIFETIME[ttl] : (!newExpiry ? saved?.requestAt ?? now : now)
-      const record = !newExpiry && saved?.idleSince !== undefined ? { ...saved, tokens } : { expiresAt, ttl, requestAt, tokens }
+    // The engine can still report the original expiry after a fork renewed it.
+    const requestAt = expiresAt === undefined ? saved?.requestAt ?? now : expiresAt - LIFETIME[ttl]
+    const keepRenewal = saved?.idleSince !== undefined && saved.ttl === ttl && requestAt < saved.requestAt
+      && expiresAt === old?.cache?.expiresAt
+    const record = keepRenewal ? { ...saved, tokens } : { expiresAt, ttl, requestAt, tokens,
+      ...(saved?.requestAt === requestAt && saved.ttl === ttl && saved.stretch ? { stretch: saved.stretch } : {}) }
+    if (!saved || record.requestAt !== saved.requestAt || record.expiresAt !== saved.expiresAt || record.ttl !== saved.ttl || record.tokens !== saved.tokens)
       await saveCache($, generation, heldCache, record).catch(() => undefined)
-    }
   }
   const m = Math.floor(now / MINUTE)
   if ((await $.state.get({ plugin: 'cockpit', key: 'minute' })).value !== m)
@@ -796,6 +871,7 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
       ...(a.lastRequest ? { lastAt: a.lastRequest.at } : {}),
       ...(a.lastRequest?.cacheTtl ? { ttl: a.lastRequest.cacheTtl } : {}),
       ...(a.tokenCount > 0 ? { contextTokens: a.tokenCount } : {}),
+      ...agentUsage(a, g.cache?.ttl),
     }
   })
   // An agent gone from the engine's list stays as finished.
@@ -848,9 +924,9 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
           if (r.endedAt !== undefined) settled.add(version(r)).add(version(card))
           return card
         }
-        const { model, effort, session, asked, lastAt, contextTokens } = w.read
+        const { model, effort, session, asked, lastAt, contextTokens, tokens } = w.read
         const { asked: _, sessionPath: _linked, ...was } = r
-        const heard = { ...was, model, effort, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
+        const heard = { ...was, model, effort, tokens, outputFrom: w.read.outputFrom, outputMark: w.read.outputMark, outputHeadMark: w.read.outputHeadMark, ...(session ? { session } : {}), ...(asked ? { asked } : {}), ...(w.read.sessionPath ? { sessionPath: w.read.sessionPath } : {}) }
         if (r.endedAt === undefined) return { ...heard, activity: w.read.activity, outputSize: w.read.outputSize, sessionSize: w.read.sessionSize }
         // A read begun while it ran, ended meanwhile, may hold what was written after its end: the next tick gives it
         // its finished read, bounded by that end.
@@ -876,7 +952,8 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
     await updateFor(generation, guard => update($, keepWarm, guard(() => isOn)))
   const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
   if (generation !== conversationGeneration) return
-  const plan = planWarm(g, w, now)
+  const plan = planWarm(g, { ...w, idleSince: w.idleSince ?? saved?.stretch?.idleSince ?? saved?.idleSince }, now)
+  if (!w.busy) await rememberStretch($, generation, w, now, isOn && 'expiry' in plan ? plan.expiry : undefined).catch(() => undefined)
   if (isOn && pingDue(plan, w, now) && 'expiry' in plan) void ping($, generation, plan.expiry, g).catch(() => undefined)
 
   // The toast warns of an expiry nothing will prevent; a planned ping prevents it.
@@ -889,40 +966,73 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
   $.ui.toast(`The prompt cache expires at ${clockTime(at)}, in ${Math.ceil((at - now) / MINUTE)} min`)
 }
 
+async function changeStretch($: EngineInterface, generation: number, now: number,
+  change: (saved: KeptCache) => KeptCache | undefined) {
+  for (let attempt = 0; attempt < 16 && isCurrent(generation); attempt++) {
+    const held = await $.state.get(cacheRef)
+    const saved = restoreCache(held.value, now)
+    const next = saved && change(saved)
+    if (!next || JSON.stringify(held.value) === JSON.stringify(next) || !isCurrent(generation)) return
+    if ((await $.state.set(cacheRef, next, { lasts: 'transcript', ifVersion: held.version })).isSet) return
+  }
+}
+
+async function rememberStretch($: EngineInterface, generation: number, w: Warm, now: number, plannedExpiry?: number) {
+  await changeStretch($, generation, now, saved => {
+    const idleSince = w.idleSince ?? saved.stretch?.idleSince ?? saved.idleSince ?? saved.requestAt
+    const prior = saved.stretch?.idleSince === idleSince ? saved.stretch : undefined
+    const stretch: Stretch = { idleSince, pings: prior?.pings ?? w.pings, pingUsd: prior?.pingUsd,
+      plannedExpiry: plannedExpiry ?? prior?.plannedExpiry, stopped: w.stopped ?? prior?.stopped }
+    return { ...saved, stretch }
+  })
+}
+
 // One keep-warm ping: a fork over the session's transcript reads the cached prefix, which renews it, and adds nothing to the chat.
 async function ping($: EngineInterface, generation: number, expiry: number, g: Gauges) {
   if (generation !== conversationGeneration || pinging || g.cache === null) return
   const { ttl } = g.cache
   pinging = true
+  let event: ReturnType<typeof pingEvent> | undefined
   try {
-    const start = await $.clock.now()
-    await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, pingedFor: expiry }))))
-    if (generation !== conversationGeneration) return
+    const [start, session] = await Promise.all([$.clock.now(), $.session.id().catch(() => undefined)])
+    const marked = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, pingedFor: expiry }))))
+    if (!marked || !isCurrent(generation)) return
+    const idleSince = idleStart(g, marked) ?? restoreCache((await $.state.get(cacheRef)).value, start)?.stretch?.idleSince
+    if (!isCurrent(generation)) return
+    const base = session === undefined ? undefined : { id: `${session}/ping/${expiry}/${start}`, at: start, session, model: g.model }
+    if (base) event = pingEvent(base, ttl, undefined, false)
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
-    if (generation !== conversationGeneration) return
-    // An interrupted ping gives way to the new turn, whatever it used before it stopped.
-    if (!r.isAnswered && r.reason === 'aborted') return
-    if (!r.isAnswered && r.reason === 'nothing-to-fork') {
-      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, waitingForTurn: true as const }))))
-      return
-    }
     const u = 'usage' in r ? r.usage : undefined
-    if (u !== undefined && pingHeld(u)) {
-      const expiresAt = start + LIFETIME[ttl]
-      const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, pings: w.pings + 1, warmUntil: expiresAt }))))
-      if (!w) return
-      const held = await $.state.get(cacheRef)
-      await saveCache($, generation, held, { ttl, expiresAt, requestAt: start, idleSince: idleStart(g, w),
-        tokens: g.cache.recacheTokens ?? g.keptCache?.tokens ?? g.contextTokens })
-    }
-    // A ping that wrote the conversation again would do so each time: stop for this session.
-    else if (u !== undefined && u.cache_creation_input_tokens > 0)
-      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, stopped: 'stopped after a ping missed the cache' }))))
-    // Any other ping that renewed nothing stops too, so the toast (which a planned ping holds back) warns of the expiry.
-    else await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, stopped: `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}` }))))
+    const held = u !== undefined && pingHeld(u)
+    if (base) event = pingEvent(base, ttl, u, held)
+    if (!isCurrent(generation)) return
+    const waiting = !r.isAnswered && r.reason === 'nothing-to-fork'
+    const aborted = !r.isAnswered && r.reason === 'aborted'
+    const expired = held && !aborted ? start + LIFETIME[ttl] : undefined
+    const stopped = held || waiting || aborted ? undefined : u && u.cache_creation_input_tokens > 0
+      ? 'stopped after a ping missed the cache'
+      : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
+    const w = await updateFor(generation, guard => update($, warm, guard(w => w.idleSince !== marked.idleSince ? w : ({ ...w,
+      ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
+      ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
+    }))))
+    if (!w) return
+    if (idleSince === undefined) return
+    const cost = event?.usd
+    const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.pings ?? 0) + 1,
+      pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
+      plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped })
+    await changeStretch($, generation, start, saved => {
+      if (saved.requestAt > start || (saved.stretch && saved.stretch.idleSince !== idleSince)) return
+      const stretch = takePing(saved.stretch)
+      return expired === undefined ? { ...saved, stretch } : { ttl, expiresAt: expired, requestAt: start, idleSince, tokens: saved.tokens, stretch }
+    })
+    if (w.busy) await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(turn =>
+      turn?.stretch?.idleSince === idleSince ? { ...turn, stretch: { ...turn.stretch, ...takePing(turn.stretch) } } : turn)))
   } finally {
     if (generation === conversationGeneration) pinging = false
+    if (event) await recordSavings($, event).catch(() => undefined)
   }
 }
 
@@ -931,7 +1041,85 @@ async function setKeepWarm($: EngineInterface, generation: number, isOn: boolean
   if (generation !== conversationGeneration) return
   await $.store.set(SWITCH, isOn)
   await updateFor(generation, guard => update($, keepWarm, guard(() => isOn)))
-  if (isOn) await updateFor(generation, guard => update($, warm, guard(({ stopped: _, ...w }) => w)))
+  if (isOn) {
+    await updateFor(generation, guard => update($, warm, guard(({ stopped: _, ...w }) => w)))
+    await changeStretch($, generation, await $.clock.now(), saved => saved.stretch?.stopped
+      ? { ...saved, stretch: { ...saved.stretch, stopped: undefined } } : undefined)
+  }
+}
+
+async function snapshotStretch($: EngineInterface, now: number): Promise<ReturnStretch | undefined> {
+  const [cache, live, resume, enabled] = await Promise.all([
+    $.state.get(cacheRef), $.state.get({ plugin: 'cockpit', key: 'warm' }),
+    $.state.get({ plugin: 'cockpit', key: 'resumeCache' }), $.store.get(SWITCH),
+  ])
+  const saved = restoreCache(cache.value, now)
+  const hint = resume.value
+  const w = live.value ?? IDLE
+  const old = saved?.stretch
+  const idleSince = old?.idleSince ?? w.idleSince ?? saved?.idleSince ?? hint?.idleSince ?? saved?.requestAt
+  if (idleSince === undefined) return undefined
+  const ttl = saved?.ttl ?? (hint?.expired && now - hint.idleSince <= LIFETIME['1h'] ? '5m' : undefined)
+  const expiry = saved?.expiresAt
+  const tokens = saved?.tokens ?? hint?.tokens
+  const isOn = enabled === true
+  const stopped = w.stopped ?? old?.stopped
+  // An older transcript has the expiry but never recorded its planned ping.
+  const plan = !old && isOn && ttl && expiry !== undefined
+    ? warmPlan({ ttl, expiresAt: expiry, isWarm: true }, { ...w, idleSince, stopped }, tokens, expiry - 1) : undefined
+  return { idleSince, isOn, ttl, tokens, stopped, expired: hint?.expired,
+    pings: old?.pings ?? w.pings, pingUsd: old?.pingUsd, plannedExpiry: old?.plannedExpiry ?? (plan && 'expiry' in plan ? plan.expiry : undefined) }
+}
+
+async function trackMainStep($: EngineInterface, generation: number, e: TurnStepInput, result: TurnStepResult, began: number) {
+  if (!result.usage || !isCurrent(generation)) return
+  const [reading, session, ended, state] = await Promise.all([
+    $.session.usage().catch(() => undefined), $.session.id(), $.clock.now(), $.state.get({ plugin: 'cockpit', key: 'mainTurn' }),
+  ])
+  if (!isCurrent(generation)) return
+  const report = reading?.promptCache
+  const started = report?.expiresAt === undefined ? undefined : report.expiresAt - LIFETIME[report.ttl]
+  // The main loop does not expose AgentRequest. Its cache expiry carries the start of the answered attempt.
+  const at = started !== undefined && started >= began && started <= ended ? started : began
+  const turn = state.value?.turnId === e.turnId ? state.value : undefined
+  const ttl = report?.ttl ?? turn?.previous?.ttl ?? turn?.stretch?.ttl
+  const previous = turn?.previous
+  if (!previous || previous.index < e.index) await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(current => {
+    if (current && (current.turnId !== e.turnId || (current.previous?.index ?? -1) >= e.index)) return current
+    return { ...current, turnId: e.turnId, previous: { index: e.index, at, ttl } }
+  })))
+  if (!isCurrent(generation)) return
+  const base = { id: `${session}/${e.turnId}/return`, at, session, model: result.usage.model }
+  const kept = pingHeld(result.usage)
+  if (e.index === 0 && turn?.stretch) {
+    const s = turn.stretch
+    if (s.ttl ? at - s.idleSince > LIFETIME[s.ttl] : s.expired)
+      await recordSavings($, returnEvent(base, s, result.usage, kept, report?.lastMissCauses, report?.ttl))
+  } else if (e.index > 0 && previous?.index === e.index - 1 && previous.ttl && at - previous.at > LIFETIME[previous.ttl]) {
+    await recordSavings($, inTurnEvent({ ...base, id: `${session}/${e.turnId}/step/${e.index}` }, at - previous.at,
+      previous.ttl, result.usage, kept, report?.lastMissCauses, report?.ttl))
+  }
+}
+
+async function logAgentReuse($: EngineInterface, generation: number, e: TurnStepInput, at: number, card: Agent, result: TurnStepResult) {
+  if (!result.usage || !isCurrent(generation)) return
+  const [session, gauge] = await Promise.all([$.session.id(), $.state.get({ plugin: 'cockpit', key: 'gauges' })])
+  if (!isCurrent(generation)) return
+  const { model, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite } = result.usage
+  await recordSavings($, { id: `${session}/${e.turnId}/reuse/${card.id}`, at, session, kind: 'reuse',
+    family: 'claude', agent: card.id, model, cacheRead, cacheWrite, usd: readSaving(model, cacheRead, card.ttl ?? gauge.value?.cache?.ttl) })
+}
+
+const WARM_AGENTS = 'warm_agents'
+async function warmAgents($: EngineInterface) {
+  const [all, now, gauge] = await Promise.all([currentCards($), $.clock.now(), $.state.get({ plugin: 'cockpit', key: 'gauges' })])
+  return all.flatMap(a => {
+    const expires = agentExpiry(a, gauge.value?.cache?.ttl)
+    if (!expires || expires.until <= now || a.endedAt === undefined) return []
+    return [{ kind: a.family === 'claude' && a.type !== 'Claude CLI' ? a.type : familyName(a), model: a.model ?? null,
+      effort: a.effort ?? null, label: a.label, finished: new Date(a.endedAt).toISOString(), warmUntil: new Date(expires.until).toISOString(),
+      contextTokens: a.contextTokens ?? null, continueWith: resumeHint(a) ?? 'not resumable' }]
+  })
 }
 
 // A run's end. The end a turn's close guesses, for a task it no longer lists, gives way to the task's own notice.
@@ -957,6 +1145,7 @@ export const register: Register = on => {
       last = { gauges: '', agents: '', runsVersion: -1 }
       windowReadAt = 0
       pinging = false
+      returningAgents.clear()
       for (const w of watches) w.isDenied = true
       watches = []
       logCursors.clear()
@@ -1007,7 +1196,10 @@ export const register: Register = on => {
       )))
     await loadMap($, generation, (await $.state.get(mapRef)).value).catch(() => undefined)
     if (generation !== conversationGeneration) return next(e)
-    await $.command.register({ name: 'cockpit', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
+    await $.command.register({ name: 'cockpit', argumentHint: '[savings]', description: 'Open the Cockpit: the agents Claude runs, the prompt cache, context and plan usage' })
+    await $.tool.register({ name: WARM_AGENTS, isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
+      description: 'List finished agents whose prompt caches are expected to be warm. Call this before starting a new agent for follow-up work on the same files or topic. A warm agent may hold out-of-date file contents, so tell it what changed.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false } }).catch(() => undefined)
     if (generation !== conversationGeneration) return next(e)
     tick?.cancel()
     tick = $.clock.every(TICK, () => void refresh($, conversationGeneration).catch(() => undefined))
@@ -1015,10 +1207,26 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('command.run', { command: 'cockpit' }, async $ => {
+  on('tool.call', { tool: 'mcp__cockpit__warm_agents' }, async $ => ({ result: await warmAgents($) }))
+
+  on('command.run', { command: 'cockpit' }, async ($, e) => {
+    if (e.args.trim() === 'savings') return {
+      text: savingsReport(savingsValue(await $.store.get('savings')), await $.clock.now()), isTextDisplayOnly: true as const,
+    }
     await openPane($)
     return { text: 'Cockpit opened.' }
-  }).catch(() => ({ text: 'The Cockpit could not open.' }))
+  }).catch((_, e) => e.args.trim() === 'savings'
+    ? { text: 'The savings report could not open.', isTextDisplayOnly: true } : { text: 'The Cockpit could not open.' })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    if ((e.source === 'resume' || e.source === 'fork') && e.seconds_since_last_response !== undefined && e.seconds_since_last_response >= 0) {
+      const generation = conversationGeneration
+      const idleSince = (await $.clock.now()) - e.seconds_since_last_response * 1_000
+      await updateFor(generation, guard => update($, resumed, guard<ResumeCache | null>(() => ({ idleSince,
+        tokens: e.context_tokens, expired: e.prompt_cache_likely_expired }))))
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('session.measure', async ($, e, next) => {
     await refresh($, conversationGeneration).catch(() => undefined)
@@ -1027,15 +1235,40 @@ export const register: Register = on => {
 
   // A main turn starting: the session is busy, and the next idle stretch counts its pings afresh.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined && !pinging)
-      await updateFor(conversationGeneration, guard => update($, warm, guard(w => ({ ...w, busy: true, pings: 0 }))))
+    if (e.agentId === undefined) {
+      const generation = conversationGeneration
+      const stretch = await snapshotStretch($, await $.clock.now()).catch(() => undefined)
+      await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(turn => turn?.turnId === e.turnId
+        ? turn : { turnId: e.turnId, stretch })))
+      await updateFor(generation, guard => update($, resumed, guard<ResumeCache | null>(() => null)))
+      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, busy: true, pings: 0 }))))
+    } else {
+      const generation = conversationGeneration
+      const card = await finishedSubagent($, e.agentId)
+      if (card && isCurrent(generation)) returningAgents.set(e.turnId, card)
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  on('turn.step', async function* ($, e, next) {
+    const generation = conversationGeneration
+    const began = await $.clock.now().catch(() => undefined)
+    const prior = e.agentId !== undefined && e.index === 0
+      ? returningAgents.get(e.turnId) ?? await finishedSubagent($, e.agentId).catch(() => undefined)
+      : undefined
+    const result = yield* next(e)
+    if (began !== undefined && isCurrent(generation)) {
+      if (prior) await logAgentReuse($, generation, e, began, prior, result).catch(() => undefined)
+      else if (e.agentId === undefined) await trackMainStep($, generation, e, result, began).catch(() => undefined)
+    }
+    return result
+  })
 
   // The main turn's share of its prompt the cache served; subagents' turns are left out. Its end starts an idle stretch.
   on('turn.complete', async ($, e, next) => {
     const generation = conversationGeneration
-    if (e.agentId === undefined && !pinging) {
+    returningAgents.delete(e.turnId)
+    if (e.agentId === undefined) {
       const now = await $.clock.now()
       await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, ...w }) => ({
         ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
@@ -1191,6 +1424,7 @@ export const register: Register = on => {
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
     const kept = keptCache(g?.cache ?? null, w)
+    const savedLine = savingsLine(savingsValue(await $.store.get('savings').catch(() => undefined)), now, e.props.bodyColumns)
     const plan = planWarm(g, w, now)
     const renewal: Renewal = { isOn, ...(isOn && 'at' in plan ? { at: plan.at } : {}), ...(isOn && 'why' in plan ? { why: plan.why } : {}) }
     const figures: SessionProps = {
@@ -1286,6 +1520,12 @@ export const register: Register = on => {
                       {isDone ? '' : `  ${spark(a.samples)}`}
                     </Text>
                   </Box>
+                  {r.isOpen && agentTokenLines(a).map(line => (
+                    <Box flexDirection="row">
+                      <Box width={GUTTER} flexShrink={0} />
+                      <Text dimColor wrap="wrap">{`${' '.repeat(r.prefix.length + 2)}${line}`}</Text>
+                    </Box>
+                  ))}
                   {hint && (
                     <Box flexDirection="row">
                       <Box width={GUTTER} flexShrink={0} />
@@ -1359,6 +1599,7 @@ export const register: Register = on => {
               </Button>
             )}
           </Box>
+          {savedLine && <Text dimColor wrap="truncate-end">{savedLine}</Text>}
           {e.surface === 'desktop' && 'Client' in els && !faulted.has('gauges') ? (
             <els.Client key="gauges" module="./gauges.tsx" props={figures} width="100%" />
           ) : (

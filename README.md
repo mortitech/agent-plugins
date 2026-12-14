@@ -29,8 +29,9 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 - **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts.
 - **Plan:** each usage window of your plan, and when it resets.
 - **Wakes:** the times Claude has scheduled itself to check back.
-- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex, Claude CLI and Antigravity CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents, Codex and Antigravity runs also show their current step. In a wide pane, a timeline sits beside the tree.
-- **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again.
+- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex, Claude CLI and Antigravity CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents, Codex and Antigravity runs also show their current step. Open a subagent or Codex card to see its input, cache read, cache write and output token totals when available. In a wide pane, a timeline sits beside the tree.
+- **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again. The line under the switch shows this week's savings and misses. `/cockpit savings` breaks down the last 14 days, including ping costs, missed cache writes and savings from reusing finished agents. Dollar figures are list-price estimates. Your subscription covers usage within its plan. The event log stays on your computer.
+- **Warm reuse:** the `warm_agents` tool lists finished agents whose caches are expected to be warm, with their context size and how to continue them. Tell a returning agent what changed in its files.
 
 It draws at the pane's width on the desktop, with smooth live bars. In the terminal, VS Code and the phone apps, the same figures are drawn in text, each bar's filled part in its colour and the rest dimmed. If the desktop fails to load the live bars or the switch, the pane shows them as text and tries again a minute later, up to three times.
 
