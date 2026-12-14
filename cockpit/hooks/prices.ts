@@ -36,11 +36,14 @@ export function requestUsd(model: string, u: Usage, tier?: Tier) {
     + rate.input * (writes.write5m * 1.25 + writes.write1h * 2)) / 1e6
 }
 
-export function writePremium(model: string, u: Usage, tier?: Tier) {
+export function writePremium(model: string, u: Usage, tier?: Tier, limit = u.cache_creation_input_tokens) {
   const rate = rates(model)
   const writes = writeTokens(u, tier)
   if (!rate || !writes) return undefined
-  return (writes.write5m * (1.25 * rate.input - rate.read) + writes.write1h * (2 * rate.input - rate.read)) / 1e6
+  // The split gives counts without positions. Use the lower write rate first for the affected prefix.
+  const write5m = Math.min(writes.write5m, limit)
+  const write1h = Math.min(writes.write1h, limit - write5m)
+  return (write5m * (1.25 * rate.input - rate.read) + write1h * (2 * rate.input - rate.read)) / 1e6
 }
 
 export function readSaving(model: string, tokens: number, tier?: Tier) {

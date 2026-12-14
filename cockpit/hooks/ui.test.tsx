@@ -91,7 +91,7 @@ function savingsFiles(on: On) {
   return { active, rotated, put, events, writes, firstWrite, conflicts, disableFolder: () => { hasFolder = false } }
 }
 
-function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[]; cache?: SessionPromptCache } = {}) {
+function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[]; cache?: SessionPromptCache; prefix?: number } = {}) {
   let now = USAGE_NOW
   let session = 'one'
   let u = CACHE_READ
@@ -131,7 +131,7 @@ function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[];
   on('turn.complete', () => ({ text: '' }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('turn.step', async function* (_, e) {
-    if (!e.agentId) cache = { ttl: '1h', expiresAt: now + 60 * MIN, isWarm: true, recacheTokens: 300_000,
+    if (!e.agentId) cache = { ttl: '1h', expiresAt: now + 60 * MIN, isWarm: true, recacheTokens: options.prefix ?? 300_000,
       ...(u.cache_creation_input_tokens ? { lastMissCauses: ['system_prompt_changed'] } : {}) }
     now += latency
     return { turnId: e.turnId, index: e.index, answer: 'done', usage: u, stopReason: 'end_turn', toolUses: [] }
@@ -389,6 +389,124 @@ test('an explicit shell resume logs reuse from the first request and the card ta
   expect(await pane.find({ type: 'Text', text: /0 cache write · 20 output/ })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /codex --sandbox workspace-write exec resume/ })).toBeDefined()
   await pane.unmount()
+})
+
+test('a large new suffix neither turns a prefix hit cold nor counts toward a missed prefix', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { isOn: true, prefix: 30_000 })
+  const replace = mockConversationState(on)
+  const kept = { ttl: '1h', requestAt: USAGE_NOW - 40 * MIN, expiresAt: USAGE_NOW + 20 * MIN,
+    tokens: 30_000, idleSince: USAGE_NOW - 70 * MIN, stretch: { idleSince: USAGE_NOW - 70 * MIN, pings: 1, renewals: 1 } }
+  replace(new Map([['keptCache', kept]]))
+  await $.session.start(restartStart)
+  env.usage({ ...CACHE_READ, cache_read_input_tokens: 30_000, cache_creation_input_tokens: 40_000 })
+  await savingsStart($, 'added-material')
+  await savingsStep($, 'added-material')
+  const saved = env.days()[dayKey(USAGE_NOW)]
+
+  env.clearCache()
+  replace(new Map([['keptCache', kept]]))
+  await $.session.start(restartStart)
+  env.usage({ ...CACHE_WRITE, cache_creation_input_tokens: 70_000, ephemeral_1h_input_tokens: 70_000 })
+  await savingsStart($, 'cold-material')
+  await savingsStep($, 'cold-material')
+
+  env.clearCache()
+  replace(new Map())
+  await $.session.start(restartStart)
+  env.usage({ ...CACHE_READ, cache_read_input_tokens: 30_000 })
+  await savingsStart($, 'with-gap')
+  await savingsStep($, 'with-gap')
+  env.at(USAGE_NOW + 61 * MIN)
+  env.usage({ ...CACHE_WRITE, cache_creation_input_tokens: 70_000, ephemeral_1h_input_tokens: 70_000 })
+  await savingsStep($, 'with-gap', 1)
+  const totals = env.days()[dayKey(USAGE_NOW)]
+  expect({ saved: saved?.saved, misses: totals?.missed, prices: files.events().map(e => e.usd?.toFixed(3)),
+    results: files.events().map(e => e.result) }).toEqual({ saved: 30_000, misses: 60_000,
+    prices: ['0.234', '0.234', '0.234'], results: ['kept', 'cold', 'cold'] })
+})
+
+test('a cache hit after a restart and an unanswered fork earns no credit', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { isOn: true })
+  mockConversationState(on)(new Map([['keptCache', { ttl: '1h', requestAt: USAGE_NOW - 57 * MIN + 5_000,
+    expiresAt: USAGE_NOW + 3 * MIN + 5_000, tokens: 300_000 }]]))
+  on('model.fork', () => ({ value: { isAnswered: false, reason: 'nothing-to-fork' } }))
+  await $.session.start(restartStart)
+  env.at(USAGE_NOW + 5_000)
+  await savingsMeasure($)
+  await files.firstWrite
+  env.at(USAGE_NOW + 5 * MIN)
+  await savingsStart($, 'hit-after-fork')
+  await savingsStep($, 'hit-after-fork')
+  expect({ events: files.events(), totals: env.days()[dayKey(USAGE_NOW)] }).toMatchObject({
+    events: [{ kind: 'ping', held: false }, { kind: 'return', result: 'kept', pings: 0 }],
+    totals: { kept: 1, saved: 0, savedCount: 0 },
+  })
+})
+
+test('a resumed transcript can pass both cache lifetimes before its first request', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on)
+  await $.session.start(restartStart)
+  await $.classic.SessionStart({ source: 'resume', seconds_since_last_response: 120, context_tokens: 300_000, prompt_cache_likely_expired: false })
+  env.at(USAGE_NOW + 70 * MIN)
+  env.usage(CACHE_WRITE)
+  await savingsStart($, 'later-request')
+  await savingsStep($, 'later-request')
+  expect(files.events()).toMatchObject([{ kind: 'return', result: 'cold', idleMin: 72, usage: { write: 276_132 } }])
+})
+
+test('a live resumed agent adds this process’s tokens to the restored card exactly once', async ($, on) => {
+  const listed: AgentInfo[] = []
+  savingsSession(on, { agents: listed })
+  const transcript = new Map<string, unknown>([['keptMap', { finishedShown: 0, entries: [{
+    id: SUBAGENT.id, family: 'claude', type: SUBAGENT.type, label: SUBAGENT.label, status: 'completed',
+    startedAt: USAGE_NOW - 10 * MIN, endedAt: USAGE_NOW - 2 * MIN, open: true,
+    tokens: { input: 50, read: 1_000, write: 2_000, output: 100 }, cost: { source: 'engine', usd: 1 },
+  }] }]])
+  mockConversationState(on)(transcript)
+  await $.session.start(restartStart)
+  listed.push({ ...SUBAGENT, status: 'running', taskStatus: 'running', usage: [{ ...CACHE_READ,
+    input_tokens: 10, cache_read_input_tokens: 500, cache_creation_input_tokens: 100, output_tokens: 20 }], cost: { usd: 0.25 } })
+  await savingsMeasure($)
+  await savingsMeasure($)
+  await $.session.start(restartStart)
+  const map = transcript.get('keptMap') as { entries: Agent[] }
+  expect(map.entries.find(a => a.id === SUBAGENT.id)).toMatchObject({ status: 'running',
+    tokens: { input: 60, read: 1_500, write: 2_100, output: 120 }, cost: { source: 'engine', usd: 1.25 } })
+})
+
+test('a shell resume that fails before its first request keeps the old cold expiry', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on)
+  const at = USAGE_NOW - 100 * MIN
+  const stamp = at.toString(16).padStart(12, '0')
+  const session = `${stamp.slice(0, 8)}-${stamp.slice(8)}-7000-8000-000000000001`
+  const transcript = new Map<string, unknown>([['keptMap', { finishedShown: 0, entries: [{
+    ...WARM_RUN, session, startedAt: at, lastAt: at + MIN, endedAt: at + 2 * MIN,
+  }] }]])
+  mockConversationState(on)(transcript)
+  mock.env(on, { CODEX_HOME: '/codex' })
+  const date = new Date(at)
+  const dir = `/codex/sessions/${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`
+  const name = `rollout-${session}.jsonl`
+  on('fs.list', (_, e) => ({ value: fixturePath(e.path) === dir ? [{ name, kind: 'file', isLink: false, size: 0, mtimeMs: at }] : [] }))
+  const previous = { input_tokens: 90, cached_input_tokens: 80, output_tokens: 10 }
+  files.put(`${dir}/${name}`, JSON.stringify({ timestamp: new Date(at + MIN).toISOString(), type: 'event_msg',
+    payload: { type: 'token_count', info: { last_token_usage: previous, total_token_usage: previous } } }))
+  on('tool.run', { tool: 'Bash' }, () => {
+    env.at(USAGE_NOW + 1_000)
+    return { result: { stdout: '', stderr: 'Failed to start', interrupted: false }, isError: true }
+  })
+  await $.session.start(restartStart)
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'failed-resume', command: `codex exec resume ${session} follow-up`, description: 'Failed resume' })
+  await savingsMeasure($)
+  const map = transcript.get('keptMap') as { entries: Agent[] }
+  const card = map.entries.find(a => a.id === 'failed-resume')
+  const warm = (await $.tool.call({ tool: WARM_TOOL })).result as { label: string }[]
+  expect({ status: card?.status, lastAt: card?.lastAt, listed: warm.some(a => a.label === 'Failed resume') })
+    .toEqual({ status: 'failed', lastAt: at + MIN, listed: false })
 })
 
 for (const reason of ['clear', 'resume'] as const) {

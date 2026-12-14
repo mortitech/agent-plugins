@@ -26,7 +26,7 @@ function card(value: unknown): KeptCard | undefined {
   if (!record(value)) return undefined
   const { id: key, parentId, family, type, model, effort, label, status, startedAt, endedAt, guessed: estimate,
     lastAt, ttl: tier, contextTokens, session, resumable, exitCode, asked, launchModel, launchEffort, resolvedModel, open,
-    tokens, cost, sandbox, bypassSandbox, approveForMe } = value
+    tokens, cost, sandbox, bypassSandbox, approveForMe, resumeSession } = value
   if (!id(key) || !optional(parentId, id) || parentId === key ||
       (family !== 'claude' && family !== 'codex' && family !== 'antigravity') ||
       !text(type) || !text(label) || !text(status) || !STATUS.has(status) ||
@@ -43,6 +43,7 @@ function card(value: unknown): KeptCard | undefined {
       && (cost.source === 'list' || cost.source === 'engine') ? { cost: { source: cost.source, usd: cost.usd } } : {}),
     ...(sandbox === 'read-only' || sandbox === 'workspace-write' || sandbox === 'danger-full-access' ? { sandbox } : {}),
     ...(bypassSandbox === true ? { bypassSandbox } : {}), ...(approveForMe === true ? { approveForMe } : {}),
+    ...(family === 'codex' && sessionId(resumeSession) ? { resumeSession } : {}),
   }
 }
 
@@ -116,7 +117,8 @@ export function restoreCache(value: unknown, now: number): KeptCache | undefined
   if (record(stretch) && time(stretch.idleSince) && stretch.idleSince <= now && count(stretch.pings)
       && optional(stretch.plannedExpiry, time) && optional(stretch.stopped, text)
       && (stretch.pingUsd === undefined || (typeof stretch.pingUsd === 'number' && Number.isFinite(stretch.pingUsd) && stretch.pingUsd >= 0))) {
-    result.stretch = { idleSince: stretch.idleSince, pings: stretch.pings, pingUsd: stretch.pingUsd,
+    const renewals = count(stretch.renewals) && stretch.renewals <= stretch.pings ? stretch.renewals : undefined
+    result.stretch = { idleSince: stretch.idleSince, pings: stretch.pings, renewals, pingUsd: stretch.pingUsd,
       plannedExpiry: stretch.plannedExpiry, stopped: stretch.stopped }
   }
   return result

@@ -154,8 +154,19 @@ async function updateFor<T>(generation: number, write: (guard: GuardChange) => P
 }
 
 function withHistory(live: Agent[], past: Agent[]) {
-  const ids = new Set(live.map(a => a.id))
-  return [...live, ...past.filter(a => !ids.has(a.id))]
+  const restored = new Map(past.map(a => [a.id, a]))
+  const cards = live.map(a => {
+    const old = restored.get(a.id)
+    restored.delete(a.id)
+    // The engine's live ledger starts over after a process restart. The restored card is the baseline.
+    if (a.family !== 'claude' || a.type === 'Claude CLI' || old?.family !== 'claude' || !old.tokens) return a
+    if (!a.tokens) return { ...a, tokens: old.tokens, cost: old.cost }
+    const { input, read, write, output } = old.tokens
+    const cost = a.cost && old.cost?.source === a.cost.source ? { ...a.cost, usd: a.cost.usd + old.cost.usd } : undefined
+    return { ...a, tokens: { input: input + a.tokens.input, read: read + a.tokens.read,
+      write: write + a.tokens.write, output: output + a.tokens.output }, cost }
+  })
+  return [...cards, ...restored.values()]
 }
 
 async function saveMap($: EngineInterface, generation: number) {
@@ -574,14 +585,14 @@ async function watchRun($: EngineInterface, generation: number, r: Agent): Promi
     if (!r.logPath || r.logShared || readingLogs.has(logKey(r))) return r
     if (r.endedAt !== undefined) {
       const v = version(r)
-      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, generation, r, r.endedAt)
+      return r.endedAt < loadedAt || settled.has(v) || settling.has(v) ? r : settle($, generation, r)
     }
     return watchAntigravity($, generation, r, r.logPath)
   }
   if (r.endedAt !== undefined) {
     const v = version(r)
     const readable = r.session !== undefined || (r.family === 'codex' && !r.outputShared && output !== undefined)
-    return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, generation, r, r.endedAt)
+    return r.endedAt < loadedAt || settled.has(v) || settling.has(v) || !readable ? r : settle($, generation, r)
   }
   const card = r.family === 'codex' && !r.outputShared && output !== undefined ? await watchOutput($, r, output) : r
   if (card.session === undefined || card.resumable === false || card.shared) return card
@@ -664,7 +675,7 @@ async function watchSession($: EngineInterface, generation: number, r: Agent, pa
 }
 
 // The engine caps each read at 4 MiB. A long run can put its first request and preceding total beyond that tail.
-async function codexUsageByRanges($: EngineInterface, path: string, size: number, from: number, until: number) {
+async function codexCountsByRanges($: EngineInterface, path: string, size: number) {
   const counts: string[] = []
   let carry = ''
   for (let offset = 0; offset < size; offset += BACK) {
@@ -674,7 +685,7 @@ async function codexUsageByRanges($: EngineInterface, path: string, size: number
     for (const line of lines) if (line.includes('"token_count"')) counts.push(line)
   }
   if (carry.includes('"token_count"')) counts.push(carry)
-  return codexRunUsage(counts.join('\n'), from, until, true)
+  return counts.join('\n')
 }
 // What the run's own records in its session file say: those written while it ran. A Claude CLI run's model is the
 // one its answers name; an alias it was launched with (`opus`) is no other model, and a context suffix it was launched
@@ -687,27 +698,37 @@ async function readSession($: EngineInterface, generation: number, r: Agent, pat
     const text = await $.fs.read(path, { offset, length: size - offset })
     const until = r.endedAt ?? Infinity
     const { model, effort, activity, isPastStart } = sessionTail(r.family === 'codex' ? 'codex' : 'claude', text, r.startedAt, until)
+    let counts = text
     let use = r.family === 'codex' ? codexRunUsage(text, r.startedAt, until, offset === 0) : undefined
     if (use && !use.baseline && offset > 0) {
       if (length < BACK) continue
-      use = await codexUsageByRanges($, path, size, r.startedAt, until)
+      counts = await codexCountsByRanges($, path, size)
+      use = codexRunUsage(counts, r.startedAt, until, true)
     }
     if (model === undefined && r.endedAt !== undefined && offset > 0 && length < BACK && !isPastStart) continue
     const suffix = r.model?.match(/\[[^\]]*\]$/)?.[0] ?? ''
-    const card = r.family === 'codex' ? { ...withHeader(r, { model, effort }), tokens: use?.tokens }
-      : { ...r, model: model === undefined ? r.model : model + suffix }
-    if (use?.first && r.resumeSession && r.session === r.resumeSession && isCurrent(generation)) {
-      const { at, cacheRead } = use.first
+    if (r.family !== 'codex') return { card: { ...r, model: model === undefined ? r.model : model + suffix }, activity }
+    let request = codexLastRequest(counts, r.startedAt, until)
+    if (r.resumeSession && r.session === r.resumeSession && isCurrent(generation)) {
       const past = (await currentCards($)).filter(a => a.family === 'codex' && a.id !== r.id && a.session === r.resumeSession
         && a.resumable !== false && isEnded(a) && a.endedAt !== undefined && a.endedAt <= r.startedAt)
         .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
-      if (past && isCurrent(generation)) {
+      if (use?.first && request.lastAt === undefined) request = { lastAt: use.first.at }
+      if (!use?.first && (use?.tokens !== undefined || request.lastAt === undefined)) {
+        request = codexLastRequest(counts, -Infinity, r.startedAt - 1)
+        if (request.lastAt === undefined && past) {
+          const expiry = agentExpiry(past)
+          if (expiry) request = { lastAt: expiry.until - LIFETIME[expiry.tier], contextTokens: past.contextTokens }
+        }
+      }
+      if (use?.first && past && isCurrent(generation)) {
+        const { at, cacheRead } = use.first
         const session = await $.session.id()
         if (isCurrent(generation)) await recordSavings($, { id: `${session}/reuse/${r.id}`, at, session, kind: 'reuse',
-          family: 'codex', agent: past.id, model: card.model ?? '', cacheRead, cacheWrite: 0 }).catch(() => undefined)
+          family: 'codex', agent: past.id, model: model ?? r.model ?? '', cacheRead, cacheWrite: 0 }).catch(() => undefined)
       }
     }
-    return { card, activity, text }
+    return { card: { ...withHeader(r, { model, effort }), tokens: use?.tokens, ...request }, activity }
   }
 }
 
@@ -724,7 +745,7 @@ let loadedAt = Infinity
 // A finished run: a Codex run's header if no tick read one, then its session file: the model and effort it ran on and,
 // for a Codex run, its last model request while it ran. A session a tick read is kept: once the run ended, a later call
 // may write the same output file.
-async function settle($: EngineInterface, generation: number, r: Agent, endedAt: number): Promise<Agent> {
+async function settle($: EngineInterface, generation: number, r: Agent): Promise<Agent> {
   const v = version(r)
   settling.add(v)
   let done = r
@@ -755,8 +776,7 @@ async function settle($: EngineInterface, generation: number, r: Agent, endedAt:
     const path = done.sessionPath ?? (await sessionFile($, done.family, done.session))
     // Not there yet: a failed read, tried again as one is.
     if (path === undefined) throw new Error(`no session file for ${done.session}`)
-    const { card, text } = await readSession($, generation, { ...done, sessionPath: path }, path, (await $.fs.stat(path)).size)
-    return card.family === 'codex' ? { ...card, ...codexLastRequest(text, r.startedAt, endedAt) } : card
+    return (await readSession($, generation, { ...done, sessionPath: path }, path, (await $.fs.stat(path)).size)).card
   } catch (e) {
     if (generation !== conversationGeneration) return r
     // A failed read is tried again on the next ticks, FAILS times in all; then the card keeps what was read.
@@ -981,7 +1001,8 @@ async function rememberStretch($: EngineInterface, generation: number, w: Warm, 
   await changeStretch($, generation, now, saved => {
     const idleSince = w.idleSince ?? saved.stretch?.idleSince ?? saved.idleSince ?? saved.requestAt
     const prior = saved.stretch?.idleSince === idleSince ? saved.stretch : undefined
-    const stretch: Stretch = { idleSince, pings: prior?.pings ?? w.pings, pingUsd: prior?.pingUsd,
+    const stretch: Stretch = { idleSince, pings: prior?.renewals === undefined ? 0 : prior.pings,
+      renewals: prior?.renewals ?? 0, pingUsd: prior?.pingUsd,
       plannedExpiry: plannedExpiry ?? prior?.plannedExpiry, stopped: w.stopped ?? prior?.stopped }
     return { ...saved, stretch }
   })
@@ -1004,8 +1025,8 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     // No effort named: a level of its own would make the fork write the whole conversation to the cache again.
     const r = await $.model.fork({ prompt: KEEP_ALIVE })
     const u = 'usage' in r ? r.usage : undefined
-    const held = u !== undefined && pingHeld(u)
-    if (base) event = pingEvent(base, ttl, u, held)
+    const held = r.isAnswered && u !== undefined && pingHeld(u)
+    if (base) event = pingEvent(base, ttl, u, held, r.isAnswered)
     if (!isCurrent(generation)) return
     const waiting = !r.isAnswered && r.reason === 'nothing-to-fork'
     const aborted = !r.isAnswered && r.reason === 'aborted'
@@ -1020,7 +1041,8 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     if (!w) return
     if (idleSince === undefined) return
     const cost = event?.usd
-    const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.pings ?? 0) + 1,
+    const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.renewals === undefined ? 0 : s.pings) + Number(r.isAnswered),
+      renewals: (s?.renewals ?? 0) + Number(held),
       pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
       plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped })
     await changeStretch($, generation, start, saved => {
@@ -1068,7 +1090,8 @@ async function snapshotStretch($: EngineInterface, now: number): Promise<ReturnS
   const plan = !old && isOn && ttl && expiry !== undefined
     ? warmPlan({ ttl, expiresAt: expiry, isWarm: true }, { ...w, idleSince, stopped }, tokens, expiry - 1) : undefined
   return { idleSince, isOn, ttl, tokens, stopped, expired: hint?.expired,
-    pings: old?.pings ?? w.pings, pingUsd: old?.pingUsd, plannedExpiry: old?.plannedExpiry ?? (plan && 'expiry' in plan ? plan.expiry : undefined) }
+    pings: old?.renewals === undefined ? 0 : old.pings, renewals: old?.renewals ?? 0,
+    pingUsd: old?.pingUsd, plannedExpiry: old?.plannedExpiry ?? (plan && 'expiry' in plan ? plan.expiry : undefined) }
 }
 
 async function trackMainStep($: EngineInterface, generation: number, e: TurnStepInput, result: TurnStepResult, began: number) {
@@ -1082,22 +1105,23 @@ async function trackMainStep($: EngineInterface, generation: number, e: TurnStep
   // The main loop does not expose AgentRequest. Its cache expiry carries the start of the answered attempt.
   const at = started !== undefined && started >= began && started <= ended ? started : began
   const turn = state.value?.turnId === e.turnId ? state.value : undefined
+  const u = result.usage
   const ttl = report?.ttl ?? turn?.previous?.ttl ?? turn?.stretch?.ttl
+  const tokens = report?.recacheTokens ?? (u.cache_read_input_tokens + u.cache_creation_input_tokens)
   const previous = turn?.previous
   if (!previous || previous.index < e.index) await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(current => {
     if (current && (current.turnId !== e.turnId || (current.previous?.index ?? -1) >= e.index)) return current
-    return { ...current, turnId: e.turnId, previous: { index: e.index, at, ttl } }
+    return { ...current, turnId: e.turnId, previous: { index: e.index, at, ttl, tokens } }
   })))
   if (!isCurrent(generation)) return
   const base = { id: `${session}/${e.turnId}/return`, at, session, model: result.usage.model }
-  const kept = pingHeld(result.usage)
   if (e.index === 0 && turn?.stretch) {
     const s = turn.stretch
-    if (s.ttl ? at - s.idleSince > LIFETIME[s.ttl] : s.expired)
-      await recordSavings($, returnEvent(base, s, result.usage, kept, report?.lastMissCauses, report?.ttl))
+    if (at - s.idleSince > LIFETIME[s.ttl ?? '1h'] || (s.ttl === undefined && s.expired))
+      await recordSavings($, returnEvent(base, s, u, report?.lastMissCauses, report?.ttl))
   } else if (e.index > 0 && previous?.index === e.index - 1 && previous.ttl && at - previous.at > LIFETIME[previous.ttl]) {
     await recordSavings($, inTurnEvent({ ...base, id: `${session}/${e.turnId}/step/${e.index}` }, at - previous.at,
-      previous.ttl, result.usage, kept, report?.lastMissCauses, report?.ttl))
+      previous.ttl, u, previous.tokens, report?.lastMissCauses, report?.ttl))
   }
 }
 

@@ -10,6 +10,7 @@ export type CacheFigures = {
 export type Stretch = {
   idleSince: number
   pings: number
+  renewals?: number
   pingUsd?: number
   plannedExpiry?: number
   stopped?: string
@@ -17,7 +18,7 @@ export type Stretch = {
 export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number; stretch?: Stretch }
 
 export type ReturnStretch = Stretch & { isOn: boolean; tokens?: number; ttl?: CacheFigures['ttl']; expired?: boolean }
-export type MainTurn = { turnId: string; stretch?: ReturnStretch; previous?: { index: number; at: number; ttl?: CacheFigures['ttl'] } }
+export type MainTurn = { turnId: string; stretch?: ReturnStretch; previous?: { index: number; at: number; ttl?: CacheFigures['ttl']; tokens: number } }
 export type ResumeCache = { idleSince: number; tokens?: number; expired?: boolean }
 export type TokenTotals = { input: number; read: number; write: number; output: number }
 export type AgentCost = { usd: number; source: 'engine' | 'list' }
@@ -115,7 +116,7 @@ export type Agent = {
 export type KeptCard = Pick<Agent, 'id' | 'parentId' | 'family' | 'type' | 'model' | 'effort' | 'label' | 'status'
   | 'startedAt' | 'endedAt' | 'guessed' | 'lastAt' | 'ttl' | 'contextTokens' | 'session' | 'resumable'
   | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel' | 'tokens' | 'cost'
-  | 'sandbox' | 'bypassSandbox' | 'approveForMe'> & { open?: boolean }
+  | 'sandbox' | 'bypassSandbox' | 'approveForMe' | 'resumeSession'> & { open?: boolean }
 export type KeptMap = { entries: KeptCard[]; finishedShown: number }
 
 // A scheduled wake of this session: a cron task or a one-shot wakeup.

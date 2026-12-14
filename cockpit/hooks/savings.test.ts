@@ -24,7 +24,8 @@ test('list rates price input, output, reads, both write tiers and provider remai
   expect(requestUsd('other-model', split, '1h')).toBeUndefined()
   expect(writePremium('other-model', split, '1h')).toBeUndefined()
   expect(readSaving('other-model', 100_000, '1h')).toBeUndefined()
-  expect(returnEvent({ ...BASE, model: 'other-model' }, stretch, use, true)).toMatchObject({ usage: { read: 80_000 }, result: 'kept' })
+  expect(returnEvent({ ...BASE, model: 'other-model' }, stretch, use)).toMatchObject({ usage: { read: 80_000 }, result: 'kept' })
+  expect(writePremium(MODEL, split, '1h', 4_000)?.toFixed(4)).toBe('0.0222')
 })
 
 test('cold cause precedence uses the missed expiry after a renewal and an engine prefix change', () => {
@@ -56,13 +57,14 @@ test('cumulative usage subtracts the last total before a resumed run and exclude
 
 test('day totals deduct pings in a cold stretch, give no credit without pings, and show 14 days', () => {
   const prev = NOW - 24 * 60 * MIN
-  const cold = returnEvent({ ...BASE, at: prev, id: 'cold' }, { ...stretch, idleSince: prev - 90 * MIN, stopped: 'fork missed', pingUsd: 0.05 }, split, false)
+  const cold = returnEvent({ ...BASE, at: prev, id: 'cold' }, { ...stretch, idleSince: prev - 90 * MIN, stopped: 'fork missed', pingUsd: 0.05 }, { ...split, cache_read_input_tokens: 0 })
   const ping = pingEvent({ ...BASE, at: prev, id: 'ping' }, '1h', split, false)
-  const noPings = returnEvent({ ...BASE, id: 'kept without pings' }, { ...stretch, pings: 0 }, use, true)
+  const noPings = returnEvent({ ...BASE, id: 'kept without pings' }, { ...stretch, pings: 0 }, use)
+  expect(returnEvent(BASE, { ...stretch, renewals: 0 }, use)).toMatchObject({ result: 'kept', pings: 1, saved: 0 })
   const days = [cold, ping, noPings,
     { ...BASE, kind: 'reuse' as const, agent: 'one', family: 'codex' as const, cacheRead: 500, cacheWrite: 0 },
-    inTurnEvent({ ...BASE, id: 'step', model: 'other-model' }, 62 * MIN, '1h', use, false),
-    returnEvent({ ...BASE, id: 'old', at: NOW - 30 * 24 * 60 * MIN }, stretch, use, true),
+    inTurnEvent({ ...BASE, id: 'step', model: 'other-model' }, 62 * MIN, '1h', { ...use, cache_read_input_tokens: 0 }, 80_000),
+    returnEvent({ ...BASE, id: 'old', at: NOW - 30 * 24 * 60 * MIN }, stretch, use),
   ].reduce<Savings>((days, event) => updateSavings(days, event, NOW) ?? days, {})
   expect(days[dayKey(prev)]).toMatchObject({ pingUsd: ping.usd, missed: 6_000, cold: 1, causes: { stopped: 1 } })
   expect(days[dayKey(NOW)]).toMatchObject({ saved: 0, kept: 1, inTurn: 1, reuse: 500 })

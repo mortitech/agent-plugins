@@ -419,7 +419,7 @@ export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude
 export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
 export function agentExpiry(a: Agent, ttl: CacheFigures['ttl'] = '1h') {
   if (!isEnded(a) || a.family === 'antigravity') return undefined
-  const from = a.lastAt ?? a.endedAt
+  const from = a.lastAt ?? (a.resumeSession === undefined ? a.endedAt : undefined)
   const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
   return from === undefined ? undefined : { until: from + LIFETIME[tier], tier }
 }

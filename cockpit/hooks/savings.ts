@@ -30,28 +30,43 @@ const logUsage = (u: Usage) => ({ ...usageTotals(u), ...(u.cache_creation_input_
   : { write5m: u.ephemeral_5m_input_tokens, write1h: u.ephemeral_1h_input_tokens }) })
 type Base = { id: string; at: number; session: string; model: string }
 type Request = Base & { ttl?: Tier; usage: TokenTotals & { write5m?: number; write1h?: number } }
-type Outcome = { result: 'kept' } | ({ result: 'cold' } & Cold)
+type Outcome = { result: 'kept'; saved?: number } | ({ result: 'cold'; missed: number } & Cold)
 export type SavingsEvent =
-  | (Request & { kind: 'ping'; held: boolean; usd?: number })
-  | (Request & Outcome & { kind: 'return'; idleMin: number; pings: number; pingUsd?: number; usd?: number })
+  | (Request & { kind: 'ping'; held: boolean; sent: boolean; usd?: number })
+  | (Request & Outcome & { kind: 'return'; idleMin: number; pings: number; renewals: number; pingUsd?: number; usd?: number })
   | (Request & Outcome & { kind: 'in-turn'; gapMin: number; usd?: number })
   | (Base & { kind: 'reuse'; agent: string; family: 'claude' | 'codex'; cacheRead: number; cacheWrite: number; usd?: number })
 
-export function pingEvent(base: Base, ttl: Tier, u: Usage | undefined, held: boolean): SavingsEvent & { kind: 'ping' } {
-  return { ...base, kind: 'ping', ttl, held, usage: logUsage(u ?? emptyUsage), usd: requestUsd(base.model, u ?? emptyUsage, ttl) }
+export function pingEvent(base: Base, ttl: Tier, u: Usage | undefined, held: boolean, sent = u !== undefined): SavingsEvent & { kind: 'ping' } {
+  return { ...base, kind: 'ping', ttl, held, sent, usage: logUsage(u ?? emptyUsage), usd: requestUsd(base.model, u ?? emptyUsage, ttl) }
 }
 
-export function returnEvent(base: Base, stretch: ReturnStretch, u: Usage, kept: boolean, causes?: readonly PromptCacheMissCause[], writeTier = stretch.ttl): SavingsEvent {
-  const { ttl, pings, pingUsd, idleSince } = stretch
-  const details = { ...base, kind: 'return' as const, ttl, pings, pingUsd, idleMin: (base.at - idleSince) / 60_000, usage: logUsage(u) }
-  return kept ? { ...details, result: 'kept', usd: pings > 0 ? readSaving(base.model, u.cache_read_input_tokens, ttl) : undefined }
-    : { ...details, result: 'cold', ...coldCause(stretch, base.at, causes), usd: writePremium(base.model, u, writeTier) }
+function prefixHeld(u: Usage, prefix?: number) {
+  const read = u.cache_read_input_tokens
+  if (!prefix) return read > 0 && u.cache_creation_input_tokens === 0
+  const tolerance = Math.min(256, Math.floor(prefix / 100))
+  return read >= prefix - tolerance
 }
 
-export function inTurnEvent(base: Base, gap: number, ttl: Tier | undefined, u: Usage, kept: boolean, causes?: readonly PromptCacheMissCause[], writeTier = ttl): SavingsEvent {
+function missedPrefix(model: string, u: Usage, prefix?: number, tier?: Tier) {
+  const missed = Math.min(u.cache_creation_input_tokens, Math.max((prefix ?? 0) - u.cache_read_input_tokens, 0))
+  return { missed, usd: missed > 0 ? writePremium(model, u, tier, missed) : undefined }
+}
+
+export function returnEvent(base: Base, stretch: ReturnStretch, u: Usage, causes?: readonly PromptCacheMissCause[], writeTier = stretch.ttl): SavingsEvent {
+  const { ttl, pings, renewals = 0, pingUsd, idleSince, tokens: prefix } = stretch
+  const details = { ...base, kind: 'return' as const, ttl, pings, renewals, pingUsd, idleMin: (base.at - idleSince) / 60_000, usage: logUsage(u) }
+  if (prefixHeld(u, prefix)) {
+    const saved = renewals > 0 ? Math.min(u.cache_read_input_tokens, prefix ?? 0) : 0
+    return { ...details, result: 'kept', saved, usd: saved > 0 ? readSaving(base.model, saved, ttl) : undefined }
+  }
+  return { ...details, result: 'cold', ...coldCause(stretch, base.at, causes), ...missedPrefix(base.model, u, prefix, writeTier) }
+}
+
+export function inTurnEvent(base: Base, gap: number, ttl: Tier | undefined, u: Usage, prefix: number, causes?: readonly PromptCacheMissCause[], writeTier = ttl): SavingsEvent {
   const details = { ...base, kind: 'in-turn' as const, gapMin: gap / 60_000, ttl, usage: logUsage(u) }
-  return kept ? { ...details, result: 'kept' }
-    : { ...details, result: 'cold', cause: changedPrefix(causes) ? 'prefix-changed' : 'unknown', usd: writePremium(base.model, u, writeTier) }
+  return prefixHeld(u, prefix) ? { ...details, result: 'kept' }
+    : { ...details, result: 'cold', cause: changedPrefix(causes) ? 'prefix-changed' : 'unknown', ...missedPrefix(base.model, u, prefix, writeTier) }
 }
 
 export type Totals = {
@@ -75,7 +90,7 @@ function addUsd(a?: number, b?: number) {
 function addEvent(day: Day, event: SavingsEvent) {
   day.ids.push(event.id)
   if (event.kind === 'ping') {
-    day.pings++
+    if (event.sent) day.pings++
     day.pingUsd = addUsd(day.pingUsd, event.usd)
   } else if (event.kind === 'reuse') {
     day.reused++
@@ -87,12 +102,12 @@ function addEvent(day: Day, event: SavingsEvent) {
     else day.cold++
     if (event.result === 'cold') {
       day.missedCount++
-      day.missed += event.usage.write
+      day.missed += event.missed
       day.missedUsd = addUsd(day.missedUsd, event.usd)
       day.causes[event.cause] = (day.causes[event.cause] ?? 0) + 1
-    } else if (event.kind === 'return' && event.pings > 0) {
+    } else if (event.kind === 'return' && event.saved) {
       day.savedCount++
-      day.saved += event.usage.read
+      day.saved += event.saved
       day.savedUsd = addUsd(day.savedUsd, event.usd)
     }
   }
@@ -192,7 +207,7 @@ const exact = (n: number) => n.toLocaleString('en-US')
 export function savingsLine(days: Savings, now: number, columns: number) {
   const monday = dayKey(now, -((new Date(now).getDay() + 6) % 7))
   const week = Object.entries(days).filter(([day]) => day >= monday && day <= dayKey(now)).map(([, value]) => value)
-  if (!week.some(day => day.kept || day.cold || day.inTurn || day.pings)) return ''
+  if (!week.some(day => day.kept || day.cold || day.inTurn || day.pings || day.pingUsd)) return ''
   const s = sum(week)
   const compact = (n: number) => n >= 1000 ? `~${tokens(n)}` : String(n)
   const line = `this week: saved ${compact(s.saved)} tok${estimate(netUsd(s))} · missed ${compact(s.missed)} tok${estimate(s.missedUsd)}`
