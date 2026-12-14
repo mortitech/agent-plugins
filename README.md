@@ -35,7 +35,7 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 
 It draws at the pane's width on the desktop, with smooth live bars. In the terminal, VS Code and the phone apps, the same figures are drawn in text, each bar's filled part in its colour and the rest dimmed. If the desktop fails to load the live bars or the switch, the pane shows them as text and tries again a minute later, up to three times.
 
-The pane title shows the version and adds `dev` for a git checkout, with the branch and commit in the footer.
+The pane's footer shows the version and adds `dev`, the branch and the commit when cockpit runs from its own git checkout.
 
 ## Install
 

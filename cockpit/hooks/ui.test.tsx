@@ -193,29 +193,30 @@ function installationFiles(on: On, entries: Record<string, string | null>) {
 const openCockpit = ($: Engine) => $.command.run({ command: 'cockpit', args: '', origin: { kind: 'composer' }, presentation: { columns: 80, isFullscreen: false } })
 
 const installationCases: { name: string; entries: Record<string, string | null>; title: string; footer?: string }[] = [
-  { name: 'a release', entries: {}, title: 'Cockpit 1.0.9' },
+  { name: 'a release', entries: {}, title: 'Cockpit 1.0.9', footer: 'Cockpit 1.0.9' },
   { name: 'a release nested three folders inside another checkout', entries: {
     '../../../.git': null, '../../../.git/HEAD': 'ref: refs/heads/consumer', '../../../.git/refs/heads/consumer': DEV_OID,
-  }, title: 'Cockpit 1.0.9' },
+  }, title: 'Cockpit 1.0.9', footer: 'Cockpit 1.0.9' },
   { name: 'a release under a marketplace that points elsewhere', entries: {
     '../../../.git': null, '../../../.git/HEAD': DEV_OID, [`../../../${MARKETPLACE_PATH}`]: marketplace('./cockpit'),
-  }, title: 'Cockpit 1.0.9' },
+  }, title: 'Cockpit 1.0.9', footer: 'Cockpit 1.0.9' },
   { name: 'a loose ref in the checkout that lists this plugin', entries: { '../.git': null, '../.git/HEAD': `ref: refs/heads/${DEV_BRANCH}\n`,
     [`../${MARKETPLACE_PATH}`]: marketplace('./cockpit'), [`../.git/refs/heads/${DEV_BRANCH}`]: `${DEV_OID}\n` },
-    title: 'Cockpit 1.0.9 · dev', footer: `dev · ${DEV_BRANCH} @ 7314405` },
+    title: 'Cockpit 1.0.9 · dev', footer: `Cockpit 1.0.9 · dev · ${DEV_BRANCH} @ 7314405` },
   { name: 'packed refs', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': 'ref: refs/heads/main',
     '.git/packed-refs': `# pack-refs with: peeled\r\n${'c'.repeat(40)} refs/heads/main-old\r\n${DEV_OID} refs/heads/main\r\n` },
-    title: 'Cockpit 1.0.9 · dev', footer: 'dev · main @ 7314405' },
+    title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev · main @ 7314405' },
   { name: 'a detached HEAD', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': `${DEV_OID}\n` },
-    title: 'Cockpit 1.0.9 · dev', footer: 'dev · 7314405' },
+    title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev @ 7314405' },
   { name: 'a worktree with a common directory', entries: { [`../${MARKETPLACE_PATH}`]: marketplace('./cockpit'), '../.git': 'gitdir: ../git data/worktrees/pane\n',
     '../../git data/worktrees/pane/HEAD': 'ref: refs/heads/worktree', '../../git data/worktrees/pane/commondir': '../..\n',
-    '../../git data/refs/heads/worktree': DEV_OID }, title: 'Cockpit 1.0.9 · dev', footer: 'dev · worktree @ 7314405' },
-  { name: 'an unreadable manifest', entries: { [MARKETPLACE_PATH]: marketplace('.'), [MANIFEST_PATH]: null, '.git': null, '.git/HEAD': DEV_OID },
-    title: 'Cockpit', footer: 'dev · 7314405' },
-  { name: 'an unreadable HEAD', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null }, title: 'Cockpit 1.0.9 · dev', footer: 'dev' },
+    '../../git data/refs/heads/worktree': DEV_OID }, title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev · worktree @ 7314405' },
+  { name: 'a checkout with an unreadable manifest', entries: { [MARKETPLACE_PATH]: marketplace('.'), [MANIFEST_PATH]: null, '.git': null, '.git/HEAD': DEV_OID },
+    title: 'Cockpit', footer: 'dev @ 7314405' },
+  { name: 'a release with an unreadable manifest', entries: { [MANIFEST_PATH]: null }, title: 'Cockpit' },
+  { name: 'an unreadable HEAD', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null }, title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev' },
   { name: 'an unreadable branch ref', entries: { [MARKETPLACE_PATH]: marketplace('.'), '.git': null, '.git/HEAD': 'ref: refs/heads/topic' },
-    title: 'Cockpit 1.0.9 · dev', footer: 'dev · topic' },
+    title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev · topic' },
 ]
 
 for (const fixture of installationCases) test(`the pane identifies ${fixture.name}`, async ($, on) => {
@@ -224,7 +225,7 @@ for (const fixture of installationCases) test(`the pane identifies ${fixture.nam
   await openCockpit($)
   expect(titles).toEqual([fixture.title])
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const footer = await pane.find({ type: 'Text', text: /^dev(?: ·|$)/ })
+  const footer = await pane.find({ type: 'Text', text: /^(?:Cockpit|dev)\b/ })
   expect(footer?.text).toBe(fixture.footer)
   if (fixture.footer) expect(footer?.props.dimColor).toBe(true)
   await pane.unmount()
@@ -237,8 +238,8 @@ test('opening the pane again picks up a changed branch and shortens the footer a
   await openCockpit($)
   const columns = 21
   const narrow = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: columns } })
-  const footer = await narrow.find({ type: 'Text', text: /^dev ·/ })
-  expect(footer?.text).toBe(`dev · ${DEV_BRANCH}`.slice(0, columns - 1) + '…')
+  const footer = await narrow.find({ type: 'Text', text: /^Cockpit / })
+  expect(footer?.text).toBe(`Cockpit 1.0.9 · dev · ${DEV_BRANCH}`.slice(0, columns - 1) + '…')
   expect(footer?.props).toMatchObject({ dimColor: true, wrap: 'truncate-end' })
   await narrow.unmount()
   files.set('.git/HEAD', 'ref: refs/heads/next')
@@ -248,7 +249,7 @@ test('opening the pane again picks up a changed branch and shortens the footer a
   await band.press({ key: 'map' })
   expect(titles).toEqual(['Cockpit 1.0.9 · dev', 'Cockpit 1.0.9 · dev'])
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await pane.find({ type: 'Text', text: /^dev ·/ }))?.text).toBe('dev · next @ 9876543')
+  expect((await pane.find({ type: 'Text', text: /^Cockpit / }))?.text).toBe('Cockpit 1.0.9 · dev · next @ 9876543')
   await band.unmount()
   await pane.unmount()
 })

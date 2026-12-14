@@ -28,6 +28,6 @@ function mixedCaseCheckout(platform: SessionInfo['platform'], repo: string) {
 }
 
 test('checkout casing is ignored on Windows while other platforms require an exact source path', async () => {
-  expect(await mixedCaseCheckout('windows', 'C:/checkout')).toEqual({ title: 'Cockpit 1.0.9 · dev', footer: 'dev · feature @ 1234567' })
-  expect(await mixedCaseCheckout('linux', '/checkout')).toEqual({ title: 'Cockpit 1.0.9' })
+  expect(await mixedCaseCheckout('windows', 'C:/checkout')).toEqual({ title: 'Cockpit 1.0.9 · dev', footer: 'Cockpit 1.0.9 · dev · feature @ 1234567' })
+  expect(await mixedCaseCheckout('linux', '/checkout')).toEqual({ title: 'Cockpit 1.0.9', footer: 'Cockpit 1.0.9' })
 })

@@ -67,10 +67,12 @@ export async function readInstallation($: EngineInterface): Promise<Installation
     const root = $.plugin.root
     const version = await versionAt($, root)
     const checkout = await checkoutAt($, root)
-    const title = version ? `Cockpit ${version}${checkout ? ' · dev' : ''}` : 'Cockpit'
-    if (!checkout) return { title }
+    const versionLabel = version ? `Cockpit ${version}` : undefined
+    const title = versionLabel ? `${versionLabel}${checkout ? ' · dev' : ''}` : 'Cockpit'
+    if (!checkout) return { title, footer: versionLabel }
     const { branch, commit } = checkout
-    const detail = branch && commit ? `${branch} @ ${commit}` : branch ?? commit
-    return { title, footer: detail ? `dev · ${detail}` : 'dev' }
+    const label = versionLabel ? title : 'dev'
+    const footer = branch ? `${label} · ${branch}` : label
+    return { title, footer: commit ? `${footer} @ ${commit}` : footer }
   } catch { return { title: 'Cockpit' } }
 }
