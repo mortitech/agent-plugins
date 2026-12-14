@@ -4,6 +4,7 @@ import type { Engine, Mounted } from 'claude-code/testing'
 import { register } from './register'
 import type { Agent, KeptCache } from '../types'
 import { dayKey, savingsValue } from './savings'
+import { outputKey } from './shell'
 
 const fileRead = (e: { as?: string }, text: string) => ({
   value: e.as === 'bytes' ? { base64: btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('')) } : text,
@@ -150,6 +151,97 @@ async function savingsStep($: Engine, turnId: string, index = 0, agentId?: strin
 const savingsStart = ($: Engine, turnId: string) => $.turn.start({ text: 'continue', turnId })
 const savingsComplete = ($: Engine, turnId: string) => $.turn.complete({ turnId, answer: 'done', durationMs: 200, isAborted: false, reason: 'answer' })
 const savingsMeasure = ($: Engine) => $.session.measure({ changed: ['promptCache'], context: { tokens: 300_000, window: 1_000_000, percent: 30 }, rateLimits: [] })
+
+const DEV_BRANCH = 'feat/cache-savings-and-warm-reuse'
+const DEV_OID = `7314405${'a'.repeat(33)}`
+const MANIFEST_PATH = '.claude-plugin/plugin.json'
+const installationProbe = (path: string) => {
+  const key = outputKey(path)
+  return key.endsWith(`/${MANIFEST_PATH}`) || key.endsWith('/.git')
+}
+
+function installationFiles(on: On, entries: Record<string, string | null>) {
+  savingsSession(on)
+  const files = new Map<string, string | null>(Object.entries({ [MANIFEST_PATH]: JSON.stringify({ version: '1.0.9' }), ...entries }))
+  let root = ''
+  const titles: string[] = []
+  const fileAt = (path: string) => {
+    const key = outputKey(path)
+    for (const [file, contents] of files) if (outputKey(`${root}/${file}`) === key) return contents
+    return undefined
+  }
+  on('fs.read', (_, e) => {
+    const path = outputKey(e.path)
+    if (path.endsWith(`/${MANIFEST_PATH}`)) root = path.slice(0, -MANIFEST_PATH.length - 1)
+    const contents = fileAt(path)
+    return typeof contents === 'string' ? fileRead(e, contents) : { deny: 'File unavailable' }
+  })
+  on('fs.stat', (_, e) => {
+    const contents = fileAt(e.path)
+    return contents === undefined ? { deny: 'File unavailable' }
+      : { value: { kind: contents === null ? 'dir' : 'file', isLink: false, size: contents?.length ?? 0, mtimeMs: NOW } }
+  })
+  on('ui.open', (_, e) => {
+    if (e.title) titles.push(e.title)
+    return { value: { isPlaced: true } }
+  })
+  return { files, titles }
+}
+
+const openCockpit = ($: Engine) => $.command.run({ command: 'cockpit', args: '', origin: { kind: 'composer' }, presentation: { columns: 80, isFullscreen: false } })
+
+const installationCases: { name: string; entries: Record<string, string | null>; title: string; footer?: string }[] = [
+  { name: 'a release', entries: {}, title: 'Cockpit 1.0.9' },
+  { name: 'a loose ref three folders up', entries: { '../../../.git': null, '../../../.git/HEAD': `ref: refs/heads/${DEV_BRANCH}\n`,
+    [`../../../.git/refs/heads/${DEV_BRANCH}`]: `${DEV_OID}\n` }, title: 'Cockpit 1.0.9 · dev', footer: `dev · ${DEV_BRANCH} @ 7314405` },
+  { name: 'packed refs', entries: { '.git': null, '.git/HEAD': 'ref: refs/heads/main',
+    '.git/packed-refs': `# pack-refs with: peeled\r\n${'c'.repeat(40)} refs/heads/main-old\r\n${DEV_OID} refs/heads/main\r\n` },
+    title: 'Cockpit 1.0.9 · dev', footer: 'dev · main @ 7314405' },
+  { name: 'a detached HEAD', entries: { '.git': null, '.git/HEAD': `${DEV_OID}\n` },
+    title: 'Cockpit 1.0.9 · dev', footer: 'dev · 7314405' },
+  { name: 'a worktree with a common directory', entries: { '../.git': 'gitdir: ../git data/worktrees/pane\n',
+    '../../git data/worktrees/pane/HEAD': 'ref: refs/heads/worktree', '../../git data/worktrees/pane/commondir': '../..\n',
+    '../../git data/refs/heads/worktree': DEV_OID }, title: 'Cockpit 1.0.9 · dev', footer: 'dev · worktree @ 7314405' },
+  { name: 'an unreadable manifest', entries: { [MANIFEST_PATH]: null, '.git': null, '.git/HEAD': DEV_OID },
+    title: 'Cockpit', footer: 'dev · 7314405' },
+  { name: 'an unreadable HEAD', entries: { '.git': null }, title: 'Cockpit 1.0.9 · dev', footer: 'dev' },
+  { name: 'an unreadable branch ref', entries: { '.git': null, '.git/HEAD': 'ref: refs/heads/topic' },
+    title: 'Cockpit 1.0.9 · dev', footer: 'dev · topic' },
+]
+
+for (const fixture of installationCases) test(`the pane identifies ${fixture.name}`, async ($, on) => {
+  const { titles } = installationFiles(on, fixture.entries)
+  await $.session.start(restartStart)
+  await openCockpit($)
+  expect(titles).toEqual([fixture.title])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const footer = await pane.find({ type: 'Text', text: /^dev(?: ·|$)/ })
+  expect(footer?.text).toBe(fixture.footer)
+  if (fixture.footer) expect(footer?.props.dimColor).toBe(true)
+  await pane.unmount()
+})
+
+test('session start loads the footer and opening the pane again picks up a changed branch', async ($, on) => {
+  const { files, titles } = installationFiles(on, { '.git': null, '.git/HEAD': `ref: refs/heads/${DEV_BRANCH}`, [`.git/refs/heads/${DEV_BRANCH}`]: DEV_OID })
+  await $.session.start(restartStart)
+  const columns = 21
+  const narrow = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: columns } })
+  const footer = await narrow.find({ type: 'Text', text: /^dev ·/ })
+  expect(footer?.text).toBe(`dev · ${DEV_BRANCH}`.slice(0, columns - 1) + '…')
+  expect(footer?.props).toMatchObject({ dimColor: true, wrap: 'truncate-end' })
+  await narrow.unmount()
+  await openCockpit($)
+  files.set('.git/HEAD', 'ref: refs/heads/next')
+  files.set('.git/refs/heads/next', `9876543${'b'.repeat(33)}`)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Button', key: 'map' }))?.props.label).toBe('Cockpit')
+  await band.press({ key: 'map' })
+  expect(titles).toEqual(['Cockpit 1.0.9 · dev', 'Cockpit 1.0.9 · dev'])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /^dev ·/ }))?.text).toBe('dev · next @ 9876543')
+  await band.unmount()
+  await pane.unmount()
+})
 
 // Mimic the host discarding its state values while leaving the plugin module loaded.
 function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
@@ -851,8 +943,8 @@ test('a restored map ends interrupted cards, drops malformed cards and stays unr
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('agent.list', () => ({ value: [] }))
   const reads: string[] = []
-  on('fs.read', (_, e, next) => { reads.push(e.path); return next(e) })
-  on('fs.stat', (_, e, next) => { reads.push(e.path); return next(e) })
+  on('fs.read', (_, e, next) => { if (!installationProbe(e.path)) reads.push(e.path); return next(e) })
+  on('fs.stat', (_, e, next) => { if (!installationProbe(e.path)) reads.push(e.path); return next(e) })
   on('fs.list', (_, e, next) => { reads.push(e.path); return next(e) })
   on('fs.exists', (_, e, next) => { reads.push(e.path); return next(e) })
   const interrupted = {
@@ -1525,8 +1617,10 @@ test("after a reload a finished run's output file is not read again: a later run
   on('agent.list', () => ({ value: [] }))
   // The output path now holds a later run, whose header names its session.
   const reads: string[] = []
-  on('fs.stat', () => ({ value: { kind: 'file', size: 200, mtimeMs: now - 30_000, isLink: false, version: 1 } }))
+  on('fs.stat', (_, e) => installationProbe(e.path) ? { deny: 'No checkout in this fixture' }
+    : { value: { kind: 'file', size: 200, mtimeMs: now - 30_000, isLink: false, version: 1 } })
   on('fs.read', (_, e) => {
+    if (installationProbe(e.path)) return { deny: 'No manifest in this fixture' }
     reads.push(e.path)
     return { value: 'model: gpt-6.2-astra\nreasoning effort: high\nsession id: 01a24b4d-dd22-7000-8000-000000000002\n--------\n' }
   })
@@ -2984,8 +3078,10 @@ test('Antigravity uses its own log for model, conversation and progress without 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'agy1', backgroundOutputPath: 'C:/t/agy.output' } }))
-  on('fs.stat', () => ({ value: { kind: 'file', size: log.length, mtimeMs: mtime, isLink: false, version: 1 } }))
+  on('fs.stat', (_, e) => installationProbe(e.path) ? { deny: 'No checkout in this fixture' }
+    : { value: { kind: 'file', size: log.length, mtimeMs: mtime, isLink: false, version: 1 } })
   on('fs.read', (_, e) => {
+    if (installationProbe(e.path)) return { deny: 'No manifest in this fixture' }
     const path = e.path.replace(/\\/g, '/')
     const offset = e.offset ?? 0, length = e.length ?? log.length
     reads.push({ path, offset, length })
@@ -3266,12 +3362,17 @@ for (const mode of ['missing', 'outside window'] as const) {
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('prompt.submit', (_, e) => ({ text: e.text }))
     on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'done', backgroundOutputPath: 'D:/repo/task.output' } }))
-    on('fs.stat', () => {
+    on('fs.stat', (_, e) => {
+      if (installationProbe(e.path)) return { deny: 'No checkout in this fixture' }
       stats++
       if (mode === 'missing') throw new Error('not found')
       return { value: { kind: 'file', size: 100, mtimeMs: NOW + 60_000, isLink: false, version: 1 } }
     })
-    on('fs.read', (_, e) => { reads++; return fileRead(e, '') })
+    on('fs.read', (_, e) => {
+      if (installationProbe(e.path)) return { deny: 'No manifest in this fixture' }
+      reads++
+      return fileRead(e, '')
+    })
     await $.session.start({ cwd: 'D:/repo', surface: 'terminal', isInteractive: true })
     await $.tool.call({ tool: 'Bash', command: 'agy -p review --log-file absent.log', description: 'Review', run_in_background: true })
     await $.prompt.submit({ text: '<task-notification>\n<task-id>done</task-id>\n<status>completed</status>\n<summary>(exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })

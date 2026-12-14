@@ -325,7 +325,7 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
   return out
 }
 
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 // A quoted string's text, its escapes read as JSON's; left as written when they are not.
 const unquoted = (s: string) => {
   try {

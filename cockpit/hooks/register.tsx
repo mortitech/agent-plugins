@@ -3,6 +3,8 @@ import type { AgentInfo, EngineInterface, Register, StateRead, Timer, TurnStepIn
 
 import type { Agent, Gauges, KeptCache, MainTurn, ResumeCache, ReturnStretch, Stretch, Warm } from '../types'
 import { restoreCache, restoreMap, snapshot } from './history'
+import { readInstallation } from './installation'
+import type { Installation } from './installation'
 import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
 import type { Found, Shell } from './shell'
@@ -18,6 +20,7 @@ import {
   cacheRow,
   cacheView,
   clockTime,
+  clip,
   codexActivity,
   codexHeader,
   codexRunUsage,
@@ -134,7 +137,11 @@ let windowReadAt = 0
 const faulted = new Set<string>()
 const drawingRetries = new Map<string, number>()
 
-const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Cockpit', closeOnEscape: true })
+let installation: Installation = { title: 'Cockpit' }
+async function openPane($: EngineInterface) {
+  installation = await readInstallation($)
+  return $.ui.open({ id: PANE, title: installation.title, closeOnEscape: true })
+}
 
 const switched = Symbol('conversation switched')
 type GuardChange = <T>(change: (value: T) => T) => (value: T) => T
@@ -1194,6 +1201,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const generation = conversationGeneration
     cwd = e.cwd
+    installation = await readInstallation($)
     const now = await $.clock.now()
     if (generation !== conversationGeneration) return next(e)
     loadedAt = now
@@ -1412,7 +1420,7 @@ export const register: Register = on => {
             {glyphs(grp)} {grp.name}
           </Text>
         ))}
-        <Button key="map" label="Cockpit" onPress={() => void openPane($)} />
+        <Button key="map" label="Cockpit" onPress={async () => { await openPane($) }} />
       </Box>
     )
   }).catch(($, e, next) => next(e))
@@ -1623,6 +1631,9 @@ export const register: Register = on => {
           )}
         </Box>
         {agentsPart}
+        {installation.footer && e.props.bodyColumns > 0 && (
+          <Text dimColor wrap="truncate-end">{clip(installation.footer, e.props.bodyColumns)}</Text>
+        )}
       </Box>
     )
   }).catch(($, e) => {
