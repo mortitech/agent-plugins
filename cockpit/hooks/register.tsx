@@ -128,7 +128,6 @@ const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 let conversationGeneration = 0
-let compactedAt: number | undefined
 const returningAgents = new Map<string, Agent>()
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
 let last = { gauges: '', agents: '', runsVersion: -1 }
@@ -1114,17 +1113,23 @@ async function snapshotStretch($: EngineInterface, now: number): Promise<ReturnS
 
 async function trackMainStep($: EngineInterface, generation: number, e: TurnStepInput, result: TurnStepResult, began: number) {
   if ((!result.usage && result.stopReason === null) || !isCurrent(generation)) return
-  const [reading, session, ended, state] = await Promise.all([
+  const [reading, session, ended, state, warmState] = await Promise.all([
     $.session.usage().catch(() => undefined), $.session.id(), $.clock.now(), $.state.get({ plugin: 'cockpit', key: 'mainTurn' }),
+    $.state.get({ plugin: 'cockpit', key: 'warm' }),
   ])
   if (!isCurrent(generation)) return
   const report = reading?.promptCache
   const started = report?.expiresAt === undefined ? undefined : report.expiresAt - LIFETIME[report.ttl]
   // The main loop does not expose AgentRequest. Its cache expiry carries the start of the answered attempt.
   const at = started !== undefined && started >= began && started <= ended ? started : began
-  const compacted = compactedAt !== undefined && compactedAt <= at
   // The first request consumes the compaction even if this step has no savings event.
-  if (compacted) compactedAt = undefined
+  let compacted = false
+  const mark = warmState.value?.compactedAt
+  if (mark !== undefined && mark <= at) await updateFor(generation, guard => update($, warm, guard(w => {
+    const { compactedAt, ...rest } = w
+    compacted = compactedAt !== undefined && compactedAt <= at
+    return compacted ? rest : w
+  })))
   if (!result.usage) return
   const turn = state.value?.turnId === e.turnId ? state.value : undefined
   const u = result.usage
@@ -1192,7 +1197,6 @@ export const register: Register = (on, options) => {
       last = { gauges: '', agents: '', runsVersion: -1 }
       windowReadAt = 0
       pinging = false
-      compactedAt = undefined
       returningAgents.clear()
       for (const w of watches) w.isDenied = true
       watches = []
@@ -1289,7 +1293,9 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (result.messages !== undefined) {
       const at = await $.clock.now().catch(() => undefined)
-      if (at !== undefined && isCurrent(generation)) compactedAt = at
+      if (at !== undefined) await updateFor(generation, guard => update($, warm, guard(w => ({
+        ...w, compactedAt: Math.max(w.compactedAt ?? at, at),
+      }))))
     }
     return result
   }).catch(($, e, next) => next(e))

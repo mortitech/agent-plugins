@@ -98,3 +98,19 @@ test('the report includes compaction writes on an older stored day and in the to
   expect(days[day]).toMatchObject({ ...old, ids: ['older', BASE.id], compacted: 103_507, compactedCount: 1, compactedUsd: 0.8073546 })
   expect(savingsLine(days, NOW, 120)).toBe(savingsLine({ [day]: old }, NOW, 120))
 })
+
+test('zero cache reads at compaction report expiry without adding missed tokens', () => {
+  const u = { ...use, cache_read_input_tokens: 0, cache_creation_input_tokens: 103_507 }
+  const returned = returnEvent(BASE, { ...stretch, plannedExpiry: NOW - MIN }, u, [], '1h', true)
+  expect(returned).toMatchObject({ result: 'compacted', written: 103_507, cause: 'asleep-or-closed' })
+  const inTurn = inTurnEvent({ ...BASE, id: 'step' }, 62 * MIN, '1h', u, 80_000, ['tools_changed'], '1h', true)
+  expect(inTurn).toMatchObject({ result: 'compacted', written: 103_507, cause: 'prefix-changed' })
+  const day = dayKey(NOW)
+  const old = { saved: 0, missed: 42, reuse: 0, kept: 0, cold: 1, inTurn: 0, pings: 0, reused: 0,
+    savedCount: 0, missedCount: 1, causes: { 'asleep-or-closed': 1 }, ids: ['older'] }
+  const days = [returned, inTurn].reduce<Savings>((days, event) => updateSavings(days, event, NOW) ?? days, { [day]: old })
+  expect(days[day]).toMatchObject({ missed: 42, missedCount: 1, cold: 1, causes: { 'asleep-or-closed': 2, 'prefix-changed': 1 } })
+  const report = savingsReport(days, NOW).split('\n')
+  expect(report.find(row => row.startsWith(day))).toContain('after compaction 207,014 tok (list est. $1.61), 2 also expired')
+  expect(report.at(-1)).toContain('after compaction 207,014 tok (list est. $1.61), 2 also expired')
+})

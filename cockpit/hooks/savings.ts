@@ -30,7 +30,7 @@ const logUsage = (u: Usage) => ({ ...usageTotals(u), ...(u.cache_creation_input_
   : { write5m: u.ephemeral_5m_input_tokens, write1h: u.ephemeral_1h_input_tokens }) })
 type Base = { id: string; at: number; session: string; model: string }
 type Request = Base & { ttl?: Tier; usage: TokenTotals & { write5m?: number; write1h?: number } }
-type Outcome = { result: 'kept'; saved?: number } | ({ result: 'cold'; missed: number } & Cold) | { result: 'compacted'; written: number }
+type Outcome = { result: 'kept'; saved?: number } | ({ result: 'cold'; missed: number } & Cold) | ({ result: 'compacted'; written: number } & Partial<Cold>)
 export type SavingsEvent =
   | (Request & { kind: 'ping'; held: boolean; sent: boolean; usd?: number })
   | (Request & Outcome & { kind: 'return'; idleMin: number; pings: number; renewals: number; pingUsd?: number; usd?: number })
@@ -53,15 +53,16 @@ function missedPrefix(model: string, u: Usage, prefix?: number, tier?: Tier) {
   return { missed, usd: missed > 0 ? writePremium(model, u, tier, missed) : undefined }
 }
 
-function compactedWrite(model: string, u: Usage, tier?: Tier) {
+function compactedWrite(model: string, u: Usage, tier: Tier | undefined, cold: Cold) {
   const written = u.cache_creation_input_tokens
-  return { result: 'compacted' as const, written, usd: written > 0 ? writePremium(model, u, tier) : undefined }
+  return { result: 'compacted' as const, written, usd: written > 0 ? writePremium(model, u, tier) : undefined,
+    ...(u.cache_read_input_tokens === 0 ? cold : {}) }
 }
 
 export function returnEvent(base: Base, stretch: ReturnStretch, u: Usage, causes?: readonly PromptCacheMissCause[], writeTier = stretch.ttl, compacted = false): SavingsEvent {
   const { ttl, pings, renewals = 0, pingUsd, idleSince, tokens: prefix } = stretch
   const details = { ...base, kind: 'return' as const, ttl, pings, renewals, pingUsd, idleMin: (base.at - idleSince) / 60_000, usage: logUsage(u) }
-  if (compacted) return { ...details, ...compactedWrite(base.model, u, writeTier) }
+  if (compacted) return { ...details, ...compactedWrite(base.model, u, writeTier, coldCause(stretch, base.at, causes)) }
   if (prefixHeld(u, prefix)) {
     const saved = renewals > 0 ? Math.min(u.cache_read_input_tokens, prefix ?? 0) : 0
     return { ...details, result: 'kept', saved, usd: saved > 0 ? readSaving(base.model, saved, ttl) : undefined }
@@ -71,16 +72,17 @@ export function returnEvent(base: Base, stretch: ReturnStretch, u: Usage, causes
 
 export function inTurnEvent(base: Base, gap: number, ttl: Tier | undefined, u: Usage, prefix: number, causes?: readonly PromptCacheMissCause[], writeTier = ttl, compacted = false): SavingsEvent {
   const details = { ...base, kind: 'in-turn' as const, gapMin: gap / 60_000, ttl, usage: logUsage(u) }
-  if (compacted) return { ...details, ...compactedWrite(base.model, u, writeTier) }
+  const cause = changedPrefix(causes) ? 'prefix-changed' : 'unknown'
+  if (compacted) return { ...details, ...compactedWrite(base.model, u, writeTier, { cause }) }
   return prefixHeld(u, prefix) ? { ...details, result: 'kept' }
-    : { ...details, result: 'cold', cause: changedPrefix(causes) ? 'prefix-changed' : 'unknown', ...missedPrefix(base.model, u, prefix, writeTier) }
+    : { ...details, result: 'cold', cause, ...missedPrefix(base.model, u, prefix, writeTier) }
 }
 
 export type Totals = {
   saved: number; missed: number; reuse: number
   savedUsd?: number; pingUsd?: number; missedUsd?: number; reuseUsd?: number
   kept: number; cold: number; inTurn: number; pings: number; reused: number; savedCount: number; missedCount: number
-  compacted?: number; compactedUsd?: number; compactedCount?: number
+  compacted?: number; compactedUsd?: number; compactedCount?: number; alsoExpired?: number
   causes: Partial<Record<Cause, number>>
 }
 type Day = Totals & { ids: string[] }
@@ -108,15 +110,16 @@ function addEvent(day: Day, event: SavingsEvent) {
     if (event.kind === 'in-turn') day.inTurn++
     else if (event.result === 'kept') day.kept++
     else if (event.result === 'cold') day.cold++
+    if (event.result !== 'kept' && event.cause) day.causes[event.cause] = (day.causes[event.cause] ?? 0) + 1
     if (event.result === 'cold') {
       day.missedCount++
       day.missed += event.missed
       day.missedUsd = addUsd(day.missedUsd, event.usd)
-      day.causes[event.cause] = (day.causes[event.cause] ?? 0) + 1
     } else if (event.result === 'compacted') {
       day.compacted = (day.compacted ?? 0) + event.written
       day.compactedUsd = addUsd(day.compactedUsd, event.usd)
       day.compactedCount = (day.compactedCount ?? 0) + 1
+      if (event.cause) day.alsoExpired = (day.alsoExpired ?? 0) + 1
     } else if (event.kind === 'return' && event.saved) {
       day.savedCount++
       day.saved += event.saved
@@ -206,7 +209,7 @@ function sum(days: Totals[]) {
   const total = blank()
   for (const day of days) {
     for (const key of ['saved', 'missed', 'reuse', 'kept', 'cold', 'inTurn', 'savedCount', 'missedCount', 'pings', 'reused'] as const) total[key] += day[key]
-    for (const key of ['compacted', 'compactedCount'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
+    for (const key of ['compacted', 'compactedCount', 'alsoExpired'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
     for (const key of ['savedUsd', 'missedUsd', 'reuseUsd', 'pingUsd', 'compactedUsd'] as const) total[key] = addUsd(total[key], day[key])
     for (const cause of CAUSES) if (day.causes[cause]) total.causes[cause] = (total.causes[cause] ?? 0) + day.causes[cause]
   }
@@ -233,8 +236,9 @@ export function savingsReport(days: Savings, now: number) {
   const values = rows.map(day => days[day] ?? blank())
   const row = (label: string, t: Totals) => {
     const causes = CAUSES.flatMap(cause => t.causes[cause] ? [`${cause} ${t.causes[cause]}`] : []).join(', ')
-    const compacted = t.compacted ? ` · after compaction ${exact(t.compacted)} tok${estimate(t.compactedUsd)}` : ''
-    return `${label}  net saved ${exact(t.saved)} tok${estimate(netUsd(t))} · missed ${exact(t.missed)} tok${estimate(t.missedUsd)} · reuse ${exact(t.reuse)} tok${estimate(t.reuseUsd)}${compacted} · kept ${t.kept}, cold ${t.cold}, in-turn ${t.inTurn}${causes ? ` · ${causes}` : ''}`
+    const compacted = t.compacted || t.alsoExpired ? ` · after compaction ${exact(t.compacted ?? 0)} tok${estimate(t.compactedUsd)}` : ''
+    const expired = t.alsoExpired ? `, ${exact(t.alsoExpired)} also expired` : ''
+    return `${label}  net saved ${exact(t.saved)} tok${estimate(netUsd(t))} · missed ${exact(t.missed)} tok${estimate(t.missedUsd)} · reuse ${exact(t.reuse)} tok${estimate(t.reuseUsd)}${compacted}${expired} · kept ${t.kept}, cold ${t.cold}, in-turn ${t.inTurn}${causes ? ` · ${causes}` : ''}`
   }
   return [...report, ...rows.map((day, i) => row(day, values[i] ?? blank())), row('Total', sum(values))].join('\n')
 }

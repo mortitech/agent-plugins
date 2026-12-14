@@ -44,7 +44,7 @@ export type Gauges = {
 
 // Keep warm in this session: whether Claude is working, since when it sits idle, the pings of this idle stretch,
 // the expiry the last good ping set, the expiry already pinged for, and why it stopped.
-export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string; why?: string }
+export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string; why?: string; compactedAt?: number }
 
 // One agent on the map: a Claude subagent from the engine's list, or a Codex run Claude started in a shell.
 export type Agent = {

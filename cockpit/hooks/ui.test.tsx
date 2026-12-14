@@ -1,4 +1,4 @@
-import type { AgentInfo, EngineInterface, Next, On, RenderElement, RenderInput, SessionPromptCache, StateSetEvent, TurnUsage } from 'claude-code'
+import type { AgentInfo, EngineInterface, HookFor, Next, On, RenderElement, RenderInput, SessionPromptCache, StateSetEvent, TurnUsage } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, Mounted } from 'claude-code/testing'
 import { register } from './register'
@@ -172,12 +172,63 @@ test('a long idle return after an installed compaction accounts for the new pref
   await savingsMeasure($)
   env.at(USAGE_NOW + 71 * MIN)
   await $.session.compact({ trigger: 'auto', ...compactedPrefix })
-  env.usage(compactWrite)
+  env.usage({ ...compactWrite, cache_read_input_tokens: 8_000 })
   await savingsStart($, 'after-idle')
   await savingsStep($, 'after-idle')
   expect(files.events()).toMatchObject([{ kind: 'return', result: 'compacted', written: 103_507, pings: 0 }])
+  expect(files.events()[0]?.cause).toBeUndefined()
   expect(files.events()[0]?.usd.toFixed(5)).toBe('0.80735')
   expect(env.days()[dayKey(USAGE_NOW)]).toMatchObject({ missed: 0, missedCount: 0, cold: 0, causes: {}, compacted: 103_507, compactedCount: 1 })
+})
+
+test('a pending manual compaction survives a module reload until the first request', async ($, on) => {
+  // The kit loads this test's import separately from the active plugin. Replay its fresh hook with the saved atoms.
+  let step: HookFor<'turn.step'> | undefined
+  const capture = (event: string, hook: HookFor<'turn.step'>) => {
+    if (event === 'turn.step') step = hook
+    return { catch: () => undefined }
+  }
+  register(capture as unknown as On, {})
+  const state = new Map<string, { value: unknown; version: number }>()
+  const env = savingsSession(on, { cache: { ttl: '1h', expiresAt: USAGE_NOW + MIN, isWarm: true, recacheTokens: 300_000 } })
+  on('state.set', async (_, e, next) => {
+    const result = await next(e)
+    if (e.plugin === 'cockpit' && result.value?.isSet) state.set(e.key, { value: e.value, version: result.value.version })
+    return result
+  })
+  on('session.compact', () => compactedPrefix)
+  await $.session.start(restartStart)
+  await $.session.compact({ trigger: 'manual', ...compactedPrefix })
+  const now = USAGE_NOW + 2 * MIN
+  env.at(now)
+  await $.session.start(restartStart)
+  const turnId = 'after-reload'
+  await savingsStart($, turnId)
+  const events: unknown[] = []
+  const engine = {
+    clock: { now: async () => now },
+    session: { id: async () => 'one', usage: async () => undefined },
+    state: {
+      get: async (ref: { key: string }) => state.get(ref.key) ?? { value: undefined, version: 0 },
+      set: async (ref: { key: string }, value: unknown) => {
+        const version = (state.get(ref.key)?.version ?? 0) + 1
+        state.set(ref.key, { value, version })
+        return { isSet: true, version }
+      },
+    },
+    store: { get: async () => ({ value: undefined, version: 0 }), set: async () => ({ isSet: true, version: 1 }) },
+    process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/plugin-data' }) },
+    fs: { exists: async () => false, write: async (_: string, text: string) => {
+      events.push(JSON.parse(text))
+      return { isSet: true, version: 1 }
+    } },
+    ui: { invalidate: () => undefined },
+  } as unknown as EngineInterface
+  const next = (async function* () {
+    return { turnId, index: 0, answer: 'done', usage: compactWrite, stopReason: 'end_turn', toolUses: [] }
+  }) as unknown as Parameters<HookFor<'turn.step'>>[2]
+  for await (const _ of step!(engine, { turnId, index: 0, model: USAGE_MODEL, messageCount: 2 }, next)) { /* Consume the step. */ }
+  expect(events).toMatchObject([{ kind: 'return', result: 'compacted', written: 103_507 }])
 })
 
 for (const name of ['precomputed', 'skipped', 'subagent'] as const) test(`a ${name} compaction leaves the main return cold`, async ($, on) => {
