@@ -137,9 +137,11 @@ test('keep warm shows on the cache: when it renews, the tick there on the bar, o
 })
 
 test('the context fills the window auto-compact empties, as /context counts it; the plan names each window', async () => {
-  expect(contextRow(351_700, 400_000, 387_000)).toEqual({ key: 'context', label: 'Context', share: 0.88, tone: 'warning', detail: '352k / 400k · compacts at 387k' })
+  expect(contextRow(351_700, 400_000, 387_000)).toEqual({ key: 'context', label: 'Context', share: 0.88, tone: 'warning', detail: '352k / 400k · compacts at 387k', tick: 0.9675 })
   expect(contextRow(351_700, 1_000_000, null).detail).toBe('352k / 1M · auto-compact off')
+  expect(contextRow(351_700, 1_000_000, null)).not.toHaveProperty('tick')
   expect(contextRow(380_000, 400_000).detail).toBe('380k / 400k')
+  expect(contextRow(380_000, 400_000)).not.toHaveProperty('tick')
   expect(contextRow(380_000, 400_000).tone).toBe('error')
   const week = limitRow({ kind: 'seven_day', percentUsed: 40, resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString() }, NOW)
   expect([week.label, week.share, week.tone]).toEqual(['Plan · 7 days', 0.4, 'success'])

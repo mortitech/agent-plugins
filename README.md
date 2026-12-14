@@ -26,7 +26,7 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 **A pane beside the chat.** `/cockpit` or the Cockpit button opens it. It shows the session's figures first, then its agents:
 
 - **Cache:** minutes left before the prompt cache expires, when it renews, and how much of the last turn's prompt it served.
-- **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts.
+- **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts, which a tick on the bar marks.
 - **Plan:** each usage window of your plan, and when it resets.
 - **Wakes:** the times Claude has scheduled itself to check back.
 - **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex, Claude CLI and Antigravity CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents, Codex and Antigravity runs also show their current step. Open a subagent or Codex card to see its input, cache read, cache write and output token totals when available. In a wide pane, a timeline sits beside the tree.

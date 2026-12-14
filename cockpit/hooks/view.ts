@@ -83,7 +83,9 @@ export function contextRow(used: number, window: number, compactAt?: number | nu
   const pct = Math.round((used / window) * 100)
   const compacts = compactAt === null ? 'auto-compact off' : compactAt === undefined ? undefined : `compacts at ${tokens(compactAt)}`
   const detail = [`${tokens(used)} / ${tokens(window)}`, compacts].filter(Boolean).join(' · ')
-  return { key: 'context', label: 'Context', share: pct / 100, tone: percentTone(pct), detail }
+  // The tick marks where auto-compact empties the context, as the cache bar's marks its renewal.
+  const tick = typeof compactAt === 'number' ? Math.min(1, compactAt / window) : undefined
+  return { key: 'context', label: 'Context', share: pct / 100, tone: percentTone(pct), detail, ...(tick === undefined ? {} : { tick }) }
 }
 
 // The line under the Keep warm switch: what it does, and how often it renewed the cache this idle stretch.
