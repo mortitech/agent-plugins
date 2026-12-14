@@ -82,7 +82,7 @@ export type Totals = {
   saved: number; missed: number; reuse: number
   savedUsd?: number; pingUsd?: number; missedUsd?: number; reuseUsd?: number
   kept: number; cold: number; inTurn: number; pings: number; reused: number; savedCount: number; missedCount: number
-  compacted?: number; compactedUsd?: number; compactedCount?: number; alsoExpired?: number
+  compacted?: number; compactedUsd?: number; compactedCount?: number; noCacheRead?: number
   causes: Partial<Record<Cause, number>>
 }
 type Day = Totals & { ids: string[] }
@@ -119,7 +119,7 @@ function addEvent(day: Day, event: SavingsEvent) {
       day.compacted = (day.compacted ?? 0) + event.written
       day.compactedUsd = addUsd(day.compactedUsd, event.usd)
       day.compactedCount = (day.compactedCount ?? 0) + 1
-      if (event.cause) day.alsoExpired = (day.alsoExpired ?? 0) + 1
+      if (event.cause) day.noCacheRead = (day.noCacheRead ?? 0) + 1
     } else if (event.kind === 'return' && event.saved) {
       day.savedCount++
       day.saved += event.saved
@@ -209,7 +209,7 @@ function sum(days: Totals[]) {
   const total = blank()
   for (const day of days) {
     for (const key of ['saved', 'missed', 'reuse', 'kept', 'cold', 'inTurn', 'savedCount', 'missedCount', 'pings', 'reused'] as const) total[key] += day[key]
-    for (const key of ['compacted', 'compactedCount', 'alsoExpired'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
+    for (const key of ['compacted', 'compactedCount', 'noCacheRead'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
     for (const key of ['savedUsd', 'missedUsd', 'reuseUsd', 'pingUsd', 'compactedUsd'] as const) total[key] = addUsd(total[key], day[key])
     for (const cause of CAUSES) if (day.causes[cause]) total.causes[cause] = (total.causes[cause] ?? 0) + day.causes[cause]
   }
@@ -236,9 +236,9 @@ export function savingsReport(days: Savings, now: number) {
   const values = rows.map(day => days[day] ?? blank())
   const row = (label: string, t: Totals) => {
     const causes = CAUSES.flatMap(cause => t.causes[cause] ? [`${cause} ${t.causes[cause]}`] : []).join(', ')
-    const compacted = t.compacted || t.alsoExpired ? ` · after compaction ${exact(t.compacted ?? 0)} tok${estimate(t.compactedUsd)}` : ''
-    const expired = t.alsoExpired ? `, ${exact(t.alsoExpired)} also expired` : ''
-    return `${label}  net saved ${exact(t.saved)} tok${estimate(netUsd(t))} · missed ${exact(t.missed)} tok${estimate(t.missedUsd)} · reuse ${exact(t.reuse)} tok${estimate(t.reuseUsd)}${compacted}${expired} · kept ${t.kept}, cold ${t.cold}, in-turn ${t.inTurn}${causes ? ` · ${causes}` : ''}`
+    const compacted = t.compacted || t.noCacheRead ? ` · after compaction ${exact(t.compacted ?? 0)} tok${estimate(t.compactedUsd)}` : ''
+    const noRead = t.noCacheRead ? `, ${exact(t.noCacheRead)} with no cache read` : ''
+    return `${label}  net saved ${exact(t.saved)} tok${estimate(netUsd(t))} · missed ${exact(t.missed)} tok${estimate(t.missedUsd)} · reuse ${exact(t.reuse)} tok${estimate(t.reuseUsd)}${compacted}${noRead} · kept ${t.kept}, cold ${t.cold}, in-turn ${t.inTurn}${causes ? ` · ${causes}` : ''}`
   }
   return [...report, ...rows.map((day, i) => row(day, values[i] ?? blank())), row('Total', sum(values))].join('\n')
 }

@@ -99,7 +99,7 @@ test('the report includes compaction writes on an older stored day and in the to
   expect(savingsLine(days, NOW, 120)).toBe(savingsLine({ [day]: old }, NOW, 120))
 })
 
-test('zero cache reads at compaction report expiry without adding missed tokens', () => {
+test('zero cache reads at compaction keep their cause without adding missed tokens', () => {
   const u = { ...use, cache_read_input_tokens: 0, cache_creation_input_tokens: 103_507 }
   const returned = returnEvent(BASE, { ...stretch, plannedExpiry: NOW - MIN }, u, [], '1h', true)
   expect(returned).toMatchObject({ result: 'compacted', written: 103_507, cause: 'asleep-or-closed' })
@@ -111,6 +111,6 @@ test('zero cache reads at compaction report expiry without adding missed tokens'
   const days = [returned, inTurn].reduce<Savings>((days, event) => updateSavings(days, event, NOW) ?? days, { [day]: old })
   expect(days[day]).toMatchObject({ missed: 42, missedCount: 1, cold: 1, causes: { 'asleep-or-closed': 2, 'prefix-changed': 1 } })
   const report = savingsReport(days, NOW).split('\n')
-  expect(report.find(row => row.startsWith(day))).toContain('after compaction 207,014 tok (list est. $1.61), 2 also expired')
-  expect(report.at(-1)).toContain('after compaction 207,014 tok (list est. $1.61), 2 also expired')
+  expect(report.find(row => row.startsWith(day))).toContain('after compaction 207,014 tok (list est. $1.61), 2 with no cache read')
+  expect(report.at(-1)).toContain('after compaction 207,014 tok (list est. $1.61), 2 with no cache read')
 })
