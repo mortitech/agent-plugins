@@ -6,8 +6,8 @@ import { restoreCache, restoreMap, snapshot } from './history'
 import { readInstallation } from './installation'
 import type { Installation } from './installation'
 import { COLORS, glyphBar, sessionBody } from './rows'
-import { antigravityModel, findRuns, outputKey, stem, UUID } from './shell'
-import type { Found, Shell } from './shell'
+import { antigravityModel, findRuns, outputKey, parseLaunchers, stem, UUID } from './shell'
+import type { Found, Launchers, Shell } from './shell'
 import { readSaving, requestUsd, usageTotals } from './prices'
 import { inTurnEvent, pingEvent, recordSavings, returnEvent, savingsLine, savingsReport, savingsValue } from './savings'
 import {
@@ -105,6 +105,7 @@ type Watch = Call & {
   command: string
   cwd: string
   tool: Shell
+  launchers: Launchers
   // Each script the call runs and what it last held (undefined: not there yet). A script a later call runs is frozen
   // at what it held when that call started: what the later call writes there is its own.
   texts: Map<string, string | undefined>
@@ -290,7 +291,7 @@ async function recheck($: EngineInterface, generation: number, w: Watch) {
         if (text !== undefined || !w.texts.has(path)) w.texts.set(path, text)
       }
       return w.texts.get(path)
-    }, w.tool)
+    }, w.tool, w.launchers)
     if (generation !== conversationGeneration || JSON.stringify(found) === JSON.stringify(w.found)) return
     const ofThis = ofCall(w.id)
     const previous = (await $.state.get({ plugin: 'cockpit', key: 'runs' })).value ?? []
@@ -438,7 +439,7 @@ const cards = ($: EngineInterface, found: Found[], call: Call, previous: Agent[]
 // A shell call about to run: the runs its scripts start as they stand go on the map, and a call that runs scripts is
 // watched, as it may write them itself.
 type Start = { call: Call; watch?: Watch }
-async function begin($: EngineInterface, generation: number, e: { tool_use_id: string; agentId?: string; description?: string; command: string; tool: Shell }): Promise<Start | undefined> {
+async function begin($: EngineInterface, generation: number, e: { tool_use_id: string; agentId?: string; description?: string; command: string; tool: Shell }, launchers: Launchers): Promise<Start | undefined> {
   const folder = await $.session.cwd().catch(() => cwd)
   const texts = new Map<string, string | undefined>()
   const found = await findRuns(e.command, folder, async path => {
@@ -446,7 +447,7 @@ async function begin($: EngineInterface, generation: number, e: { tool_use_id: s
     // A program started as ./x, which findRuns skips, is not watched.
     if (!text?.includes('\0')) texts.set(path, text)
     return text
-  }, e.tool).catch((): Found[] => [])
+  }, e.tool, launchers).catch((): Found[] => [])
   if (generation !== conversationGeneration) return
   for (const w of watches)
     for (const [path, text] of texts)
@@ -462,7 +463,7 @@ async function begin($: EngineInterface, generation: number, e: { tool_use_id: s
   }
   if (generation !== conversationGeneration) return
   if (texts.size === 0) return { call }
-  const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
+  const watch: Watch = { ...call, command: e.command, cwd: folder, tool: e.tool, launchers, texts, frozen: new Set(), found, nextAt: call.startedAt + TICK, reading: Promise.resolve(), isReading: false }
   watches.push(watch)
   return { call, watch }
 }
@@ -1182,7 +1183,8 @@ const noteEffort = async ($: EngineInterface, generation: number, e: { agent_id?
     await updateFor(generation, guard => update($, effort, guard<string | null>(() => level)))
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  const launchers = parseLaunchers(options.launchers)
   on('session.end', (_, e, next) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       // The host clears atoms after this event. The loaded module and its tick stay.
@@ -1345,7 +1347,7 @@ export const register: Register = on => {
   on('tool.run', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
     const generation = conversationGeneration
-    const start = await begin($, generation, e).catch(() => undefined)
+    const start = await begin($, generation, e, launchers).catch(() => undefined)
     if (start) await saveMap($, generation).catch(() => undefined)
     const result = await next(e)
     if (start) {

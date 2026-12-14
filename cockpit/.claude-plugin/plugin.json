@@ -7,5 +7,13 @@
   },
   "homepage": "https://github.com/mortitech/agent-plugins",
   "license": "MIT",
+  "userConfig": {
+    "launchers": {
+      "type": "string",
+      "title": "Launchers",
+      "description": "Comma-separated script file names and families, such as my-launcher.mjs=antigravity, run-task.py=codex. Families are codex, antigravity and claude.",
+      "default": ""
+    }
+  },
   "types": "./types/index.d.ts"
 }

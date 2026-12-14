@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { expand, findRuns as readRuns, resolve, statements, words } from './shell'
+import { expand, findRuns as readRuns, parseLaunchers, resolve, statements, words } from './shell'
 
 // Earlier reader tests compare the original fields exactly; the destination metadata is tested separately below.
 const findRuns = async (...args: Parameters<typeof readRuns>) =>
@@ -39,6 +39,34 @@ const FILES: Record<string, string> = {
 }
 const read = async (path: string) => FILES[path]
 const LOG = 'D:/code/shop/.runs'
+
+test('configured launcher names match across interpreters and through a shell script', async () => {
+  const launchers = parseLaunchers('notes.mjs=antigravity, index.py=codex, summary.ts=claude')
+  const script = async (path: string) => path === 'D:/repo/wrap.sh' ? 'nohup node ./scripts/NOTES.MJS --model sample-high\n' : undefined
+  expect(await readRuns('./wrap.sh', 'D:/repo', script, 'Bash', launchers)).toMatchObject([
+    { family: 'antigravity', model: 'sample', effort: 'high' },
+  ])
+  for (const program of ['python', 'python3', 'py']) {
+    expect(await readRuns(`${program} ./index.py --model sample --effort=low 2> index.log`, 'D:/repo', read, 'Bash', launchers))
+      .toEqual([{ family: 'codex', model: 'sample', effort: 'low', output: undefined }])
+  }
+  for (const program of ['bun', 'deno']) {
+    expect(await readRuns(`${program} summary.ts --model sample --effort medium`, 'D:/repo', read, 'Bash', launchers))
+      .toMatchObject([{ family: 'claude', model: 'sample', effort: 'medium' }])
+  }
+})
+
+test('empty settings, unconfigured names and launcher help start no run', async () => {
+  const launchers = parseLaunchers('notes.mjs=antigravity')
+  for (const command of ['node other.mjs', 'node notes.mjs --help', 'node notes.mjs -h', 'node --help notes.mjs'])
+    expect(await readRuns(command, 'D:/repo', read, 'Bash', launchers)).toEqual([])
+  expect(await readRuns('node notes.mjs', 'D:/repo', read, 'Bash', parseLaunchers(''))).toEqual([])
+})
+
+test('a malformed launcher entry leaves its valid neighbours available', () => {
+  expect([...parseLaunchers(' notes.mjs = antigravity , missing, =claude, wrong.py=other, folder/index.py=codex, extra.py=codex=claude, INDEX.py=codex, empty= ')])
+    .toEqual([['notes.mjs', 'antigravity'], ['index.py', 'codex']])
+})
 
 test('Codex runs are found inside the scripts a command runs, whatever the scripts are called', async () => {
   // A batch started from PowerShell through Git Bash: two runs, each named, with the model, effort and log its runner

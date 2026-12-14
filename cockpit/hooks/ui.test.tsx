@@ -1968,6 +1968,33 @@ test("a Codex run warns when another model answers than its launch asked for; fi
   await drawn.unmount()
 })
 
+test('the configured launcher gets a card when a background script is reread', { options: { launchers: 'index.py=codex' } }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'main' }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  let script = 'echo starting'
+  on('fs.read', (_, e, next) => fixturePath(e.path) === '/repo/wrap.sh' ? { value: script } : next(e))
+  on('tool.run', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'launcher-task', backgroundOutputPath: 'C:/t/run.output' } }))
+  let cards: Agent[] = []
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'cockpit' && e.key === 'runs') cards = e.value as Agent[]
+    return next(e)
+  })
+
+  await $.session.start({ ...restartStart, cwd: 'D:/repo' })
+  await $.tool.call({ tool: 'Bash', command: './wrap.sh', description: 'Build index', run_in_background: true })
+  expect(cards).toEqual([])
+  script = 'python tools/INDEX.py --model sample --effort high 2> index.log'
+  await clock.advance(5_000)
+  expect(cards).toMatchObject([{ family: 'codex', model: 'sample', effort: 'high', label: 'Build index', taskId: 'launcher-task', status: 'running' }])
+  expect([cards[0]?.outputPath, cards[0]?.session]).toEqual([undefined, undefined])
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>launcher-task</task-id>\n<status>completed</status>\n<summary>Build index completed (exit code 0)</summary>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  expect(cards).toMatchObject([{ status: 'completed', exitCode: 0 }])
+})
+
 test('a run whose launcher the command writes itself is on the map once the command has written it', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const now = clock.now()

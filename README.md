@@ -93,7 +93,9 @@ A shell command that runs a script is read the way the shell would run it. The c
 
 A command may write the launcher it runs. So the cockpit reads a call's scripts again every few seconds for half a minute, and once more when a foreground call returns, and when the runs they start have changed, it changes the call's cards to match: a new launcher's runs appear, and a rewritten one's card shows its new run. When a background task ends within that half minute, its scripts are read a last time, so its cards show the runs it started, with its end. A launcher another call runs later counts as that call's from then on. A launcher written later than the half minute is not read, and a plugin reload stops the reading for the calls it was following. A run that ended before a reload keeps what the cockpit had read of it, as a later run may have written over its output file since.
 
-Some cases are not followed: `eval` and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show. A shell function's runs show once, where the function is defined, however often it is called. A run the command detaches with a trailing `&`, with or without `nohup`, is marked done when the shell call returns; run it as a background task instead to follow it to its end.
+If you use your own launcher scripts, set **Launchers** under Cockpit in `/config`. Enter comma-separated file names and families, for example `build-notes.mjs=antigravity, check-index.py=codex`. The families are `codex`, `antigravity` and `claude`. The file name match ignores case. The card shows the model and effort passed to the launcher, and there is no session or log to open from the card. Leave the field blank to use the built-in detection alone.
+
+Cockpit does not follow `eval` or read the contents of non-shell launchers. A shell function's runs show once, where the function is defined, however often it is called. A run the command detaches with a trailing `&`, with or without `nohup`, is marked done when the shell call returns; run it as a background task instead to follow it to its end.
 
 </details>
 

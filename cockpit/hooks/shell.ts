@@ -2,6 +2,18 @@ import type { SandboxMode } from '../types'
 
 // A Codex or Claude CLI run found in a command: what its line says, and the file its output goes to.
 export type Found = { family: 'codex' | 'claude' | 'antigravity'; log?: string; launchModel?: string; launchEffort?: string; model?: string; effort?: string; name?: string; output?: string; append?: true; toCall?: true; session?: string; resumable?: false; conditional?: true; resumeSession?: string; sandbox?: SandboxMode; bypassSandbox?: true; approveForMe?: true }
+export type Launchers = ReadonlyMap<string, Found['family']>
+
+export function parseLaunchers(value: unknown): Launchers {
+  const launchers = new Map<string, Found['family']>()
+  if (typeof value !== 'string') return launchers
+  for (const entry of value.split(',')) {
+    const [name, family, extra] = entry.split('=').map(part => part.trim())
+    if (!name || extra !== undefined || name === '.' || name === '..' || /[\\/\u0000-\u001f]/.test(name)) continue
+    if (family === 'codex' || family === 'claude' || family === 'antigravity') launchers.set(name.toLowerCase(), family)
+  }
+  return launchers
+}
 // A session id as the CLIs write one.
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type Read = (path: string) => Promise<string | undefined>
@@ -14,7 +26,7 @@ type Exports = Record<string, boolean>
 // unsure: text whose words the reader cannot split as its shell does (a batch file, or one with a CR, which bash keeps
 // in a word), so it finds no call for help in it.
 // allexport: Bash's set -a, which exports every later assignment; null is unknown, after a branch that may have set it.
-type Ctx = { cwd: string | undefined; vars: Vars; exported: Exports; allexport?: boolean | null; args?: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Dialect }
+type Ctx = { cwd: string | undefined; vars: Vars; exported: Exports; allexport?: boolean | null; args?: string[]; depth: number; reads: { left: number }; unsure: boolean; shell: Dialect; launchers?: Launchers }
 
 // shortcut: a small reader of shell text, enough for scripts that call scripts that run codex or claude; eval,
 // functions and loops over files are not followed. Upgrade only if a real launcher goes unseen.
@@ -615,7 +627,8 @@ const SHELL = /^(?:.*[\\/])?(?:ba|z)?sh(?:\.exe)?$|^(?:.*[\\/])?(?:pwsh|powershe
 const isPrefix = (w: string) => /^\w+=/.test(w) || LEAD.has(w)
 
 // A program's name from the word that starts it: C:\Program Files\x\claude.exe and @openai/codex alike.
-const program = (w = '') => (w.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd)$/, '')
+const fileName = (w = '') => (w.split(/[\\/]/).pop() ?? '').toLowerCase()
+const program = (w?: string) => fileName(w).replace(/\.(?:exe|cmd)$/, '')
 // An option's value, `--model x` or `--model=x`, when it is a plain name.
 const option = (args: string[], ...names: string[]) => {
   for (let k = 0; k < args.length; k++) {
@@ -770,7 +783,7 @@ function unwrap(raw: string[], ctx: Ctx): { raw: string[]; cwd: Ctx['cwd']; env:
 // `exec`, or a help word as the companion's subcommand. Only the first `plain` words are read for it (`walk` passes
 // the count it is sure of): a run is never hidden by a word that may not reach the program as a flag, and a flag that
 // is another option's value asks for nothing.
-export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'output'> | null {
+export function runOf(w: string[], certain = w.length, launchers?: Launchers): (Omit<Found, 'name' | 'output'> & { launcher?: true }) | null {
   let i = 0
   while (w[i] !== undefined && (isPrefix(w[i] ?? '') || program(w[i]) === 'bunx')) i++
   const name = program(w[i])
@@ -778,6 +791,16 @@ export function runOf(w: string[], certain = w.length): Omit<Found, 'name' | 'ou
   const args = w.slice(i + 1, end === -1 ? undefined : end)
   const asked = args.slice(0, Math.max(0, certain - i - 1))
   const kept = (flag: string) => (args.includes(flag) ? { resumable: false as const } : {})
+  if (launchers?.size && /^(?:node|bun|deno|python|python3|py)$/.test(name) && args[0] && !args[0].startsWith('-')) {
+    const family = launchers.get(fileName(args[0]))
+    if (family) {
+      const launcherArgs = args.slice(1)
+      if (/^(?:-h|--help)$/.test(launcherArgs[0] ?? '')) return null
+      const model = option(launcherArgs, '--model')
+      const effort = option(launcherArgs, '--effort')
+      return { family, launcher: true, ...(family === 'antigravity' ? antigravityModel(model, effort) : { model, effort }) }
+    }
+  }
   if (name === 'codex' && args.includes('exec')) {
     const { help, others } = parse(asked, VALUED_BY.codex, /^(?:-h|--help|-V|--version)$/)
     if (help || others[0] === 'help' || (others[0] === 'exec' && others[1] === 'help')) return null
@@ -926,8 +949,8 @@ function forgetVariable(w: string[], vars: Vars) {
 }
 
 // The runs a command starts, `codex … exec` and `claude -p`, itself or inside the scripts it runs, followed a few levels down.
-export async function findRuns(command: string, cwd: string, read: Read, shell: Shell = 'Bash'): Promise<Found[]> {
-  const found = await walk(command, { cwd, vars: {}, exported: {}, depth: 0, reads: { left: READS }, unsure: command.includes('\r'), shell }, read)
+export async function findRuns(command: string, cwd: string, read: Read, shell: Shell = 'Bash', launchers?: Launchers): Promise<Found[]> {
+  const found = await walk(command, { cwd, vars: {}, exported: {}, depth: 0, reads: { left: READS }, unsure: command.includes('\r'), shell, launchers }, read)
   return found.map(({ output, ...f }) => ({ ...f, output: typeof output === 'object' ? output.path : undefined, ...(typeof output === 'object' && output.append ? { append: true as const } : {}), ...(toCall(output) ? { toCall: true as const } : {}) }))
 }
 
@@ -1013,13 +1036,13 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
         continue
       }
       // The words before the first unsure one are the same as written and expanded.
-      const run = runOf(runWords, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)))
+      const run = runOf(runWords, ctx.unsure ? 0 : Math.max(0, sure(part, ctx.shell, wrapper) - (wrapper?.skipped ?? 0)), ctx.launchers)
       if (run) {
         // Codex writes its header to stderr; Claude writes its answer to stdout.
-        const { log, ...details } = run
+        const { log, launcher, ...details } = run
         const logArg = log === undefined ? undefined : argv.find((a, k) => (a.value === log && argv[k - 1]?.value === '--log-file') || a.value === `--log-file=${log}`)
         const logPath = logArg && log !== undefined ? knownPath({ raw: logArg.raw.replace(/^--log-file=/, ''), value: log }, stageCtx, true) : undefined
-        found.push({ ...details, ...(logPath ? { log: logPath } : {}), output: streams[run.family === 'codex' ? 1 : 0] })
+        found.push({ ...details, ...(logPath ? { log: logPath } : {}), output: launcher ? undefined : streams[run.family === 'codex' ? 1 : 0] })
         continue
       }
       if (ctx.shell === 'Bash' && w[0] === 'unset') {
@@ -1087,7 +1110,8 @@ async function walk(text: string, parent: Ctx, read: Read, isCode = false): Prom
       const args = w.slice(at + 1)
       const shell = sh?.shell ?? (/\.(?:cmd|bat)$/i.test(script ?? '') ? 'Batch' : /\.ps1$/i.test(script ?? '') ? 'PowerShell' : 'Bash')
       const unsure = body.includes('\r') || shell === 'Batch'
-      const got = await walk(body, { cwd: stageCtx.cwd, vars: env, exported: exportMarks(env), args, depth: ctx.depth + 1, reads: ctx.reads, unsure, shell }, read)
+      const got = await walk(body, { cwd: stageCtx.cwd, vars: env, exported: exportMarks(env), args,
+        depth: ctx.depth + 1, reads: ctx.reads, unsure, shell, launchers: ctx.launchers }, read)
       if (got.length !== 1) {
         found.push(...got.map(f => ({ ...f, output: inherited(f.output, streams) })))
         continue
