@@ -317,6 +317,49 @@ test('only the newer pane open uses its title when the older read finishes last'
   expect(titles).toEqual(['Cockpit 1.0.9'])
 })
 
+async function mountSessionGauges($: Engine, on: On, autoCompactThreshold?: number) {
+  mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('session.model', () => ({ value: 'main' }))
+  on('agent.list', () => ({ value: [] }))
+  on('store.get', (_, e) => ({ value: e.key === 'keepWarm' ? true : undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: {
+    startedAt: NOW,
+    context: { window: 400_000, tokens: 387_000, percent: 97, breakdown: {
+      categories: [], totalTokens: 387_000, maxTokens: 400_000, rawMaxTokens: 400_000,
+      autocompactSource: 'settings', percentage: 97, gridRows: [], model: 'main', memoryFiles: [], mcpTools: [], agents: [],
+      isAutoCompactEnabled: true, apiUsage: null,
+      ...(autoCompactThreshold === undefined ? {} : { autoCompactThreshold }),
+    } },
+    rateLimits: [],
+    promptCache: { isWarm: true, expiresAt: NOW + 42 * MIN, ttl: '1h' },
+  } }))
+  await $.session.start(restartStart)
+  return $.ui.mount({ ...PANE, surface: 'terminal' })
+}
+
+const gaugeBars = async (pane: Mounted<'terminal', 'Pane'>) =>
+  (await pane.findAll({ type: 'Text', text: /^[▰┃]+$/ })).filter(part => part.props.maxLines === 1)
+
+test('terminal bars mark cache renewal and context compaction at their cells', async ($, on) => {
+  const pane = await mountSessionGauges($, on, 387_000)
+  const bars = await gaugeBars(pane)
+  // The pane is 69 cells across. Cache renewal is 3 minutes before its 1-hour expiry.
+  expect(bars.map(bar => [bar.text?.length, bar.text?.indexOf('┃')])).toEqual([[69, 3], [69, 66]])
+  expect(bars.map(bar => bar.text?.lastIndexOf('┃'))).toEqual([3, 66])
+  const ticks = await pane.findAll({ type: 'Text', text: '┃' })
+  expect(ticks.length > 0 && ticks.every(tick => tick.props.color === undefined && !tick.props.dimColor)).toBe(true)
+  await pane.unmount()
+})
+
+test('a missing compaction threshold leaves the context bar and detail unmarked', async ($, on) => {
+  const pane = await mountSessionGauges($, on)
+  expect((await pane.find({ type: 'Text', text: /^387k \/ 400k/ }))?.text).toBe('387k / 400k')
+  expect((await gaugeBars(pane))[1]?.text).toBe('▰'.repeat(69))
+  await pane.unmount()
+})
+
 // Mimic the host discarding its state values while leaving the plugin module loaded.
 function mockConversationState(on: On, beforeRead?: (key: string) => Promise<void> | undefined) {
   let replacement: Map<string, unknown> | undefined

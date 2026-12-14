@@ -848,7 +848,7 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
     readPct: readPct ?? old?.readPct,
     contextTokens: usage?.context.tokens ?? old?.contextTokens,
     contextWindow: b?.rawMaxTokens ?? old?.contextWindow ?? usage?.context.window,
-    compactAt: b === undefined ? old?.compactAt : b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? b.rawMaxTokens) : null,
+    compactAt: b === undefined ? old?.compactAt : b.isAutoCompactEnabled ? b.autoCompactThreshold : null,
     limits: usage?.rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt })) ?? old?.limits ?? [],
   }
   if (generation !== conversationGeneration) return
@@ -1477,7 +1477,7 @@ export const register: Register = on => {
     const asText = () =>
       sessionBody(els, [...(kept ? [cacheRow(kept, now, renewal)] : []), ...figures.rows], figures.wakes, {
         shareOf: r => r.share,
-        bar: (r, share) => glyphBar(Text, share, across, r.tone === 'error' && e.surface === 'desktop' ? COLORS.full : r.tone),
+        bar: (r, share) => glyphBar(Text, share, across, r.tone === 'error' && e.surface === 'desktop' ? COLORS.full : r.tone, r.tick),
         rule: () => (
           <Text color={COLORS.rule} wrap="clip" maxLines={1}>
             {'─'.repeat(across)}

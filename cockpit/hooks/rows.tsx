@@ -29,12 +29,20 @@ export function square(Box: ElementConstructor<BoxProps>, px: number, color: str
 
 // A bar in block glyphs, where no drawing is: the filled part in its colour, the rest the same glyph dim. One glyph for
 // both, as a Mac font draws ▱ taller than ▰; one colour for both would hide how far the bar is.
-export function glyphBar(Text: ElementConstructor<TextProps>, share: number, width: number, color: TextProps['color']) {
+export function glyphBar(Text: ElementConstructor<TextProps>, share: number, width: number, color: TextProps['color'], tick?: number) {
   const n = filled(share, width)
+  const tickCell = tick === undefined ? width : Math.min(width - 1, Math.floor(tick * width))
+  const filledBefore = Math.min(n, tickCell)
+  const after = Math.min(width, tickCell + 1)
+  const filledAfter = Math.max(0, n - after)
+  const dimAfter = width - Math.max(n, after)
   return (
     <Text wrap="clip" maxLines={1}>
-      <Text color={color}>{'▰'.repeat(n)}</Text>
-      <Text dimColor>{'▰'.repeat(width - n)}</Text>
+      <Text color={color}>{'▰'.repeat(filledBefore)}</Text>
+      <Text dimColor>{'▰'.repeat(tickCell - filledBefore)}</Text>
+      {tick !== undefined && <Text>┃</Text>}
+      {filledAfter > 0 && <Text color={color}>{'▰'.repeat(filledAfter)}</Text>}
+      {dimAfter > 0 && <Text dimColor>{'▰'.repeat(dimAfter)}</Text>}
     </Text>
   )
 }
