@@ -119,7 +119,7 @@ export function restoreCache(value: unknown, now: number): KeptCache | undefined
       && (stretch.pingUsd === undefined || (typeof stretch.pingUsd === 'number' && Number.isFinite(stretch.pingUsd) && stretch.pingUsd >= 0))) {
     const renewals = count(stretch.renewals) && stretch.renewals <= stretch.pings ? stretch.renewals : undefined
     result.stretch = { idleSince: stretch.idleSince, pings: stretch.pings, renewals, pingUsd: stretch.pingUsd,
-      plannedExpiry: stretch.plannedExpiry, stopped: stretch.stopped }
+      plannedExpiry: stretch.plannedExpiry, stopped: stretch.stopped, why: text(stretch.why) ? stretch.why : undefined }
   }
   return result
 }

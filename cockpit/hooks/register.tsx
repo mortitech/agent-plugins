@@ -127,6 +127,7 @@ const unwatch = (w: Watch) => (watches = watches.filter(x => x !== w))
 // A keep-warm ping in flight: its own turn events, if the engine raises any, are not the person's.
 let pinging = false
 let conversationGeneration = 0
+let compactedAt: number | undefined
 const returningAgents = new Map<string, Agent>()
 // The last values written, so an unchanged reading redraws nothing (a reload starts them over: one extra write).
 let last = { gauges: '', agents: '', runsVersion: -1 }
@@ -981,7 +982,7 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
   const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
   if (generation !== conversationGeneration) return
   const plan = planWarm(g, { ...w, idleSince: w.idleSince ?? saved?.stretch?.idleSince ?? saved?.idleSince }, now)
-  if (!w.busy) await rememberStretch($, generation, w, now, isOn && 'expiry' in plan ? plan.expiry : undefined).catch(() => undefined)
+  if (!w.busy) await rememberStretch($, generation, w, now, isOn ? plan : undefined).catch(() => undefined)
   if (isOn && pingDue(plan, w, now) && 'expiry' in plan) void ping($, generation, plan.expiry, g).catch(() => undefined)
 
   // The toast warns of an expiry nothing will prevent; a planned ping prevents it.
@@ -1005,13 +1006,19 @@ async function changeStretch($: EngineInterface, generation: number, now: number
   }
 }
 
-async function rememberStretch($: EngineInterface, generation: number, w: Warm, now: number, plannedExpiry?: number) {
+async function rememberStretch($: EngineInterface, generation: number, w: Warm, now: number, plan?: ReturnType<typeof warmPlan>) {
+  const why = plan && 'why' in plan ? plan.why : undefined
+  const plannedExpiry = plan && 'expiry' in plan ? plan.expiry : undefined
+  // There may be no cache record yet in a resumed conversation.
+  if (why !== undefined && why !== w.why)
+    await updateFor(generation, guard => update($, warm, guard(current =>
+      current.busy || current.idleSince !== w.idleSince ? current : { ...current, why })))
   await changeStretch($, generation, now, saved => {
     const idleSince = w.idleSince ?? saved.stretch?.idleSince ?? saved.idleSince ?? saved.requestAt
     const prior = saved.stretch?.idleSince === idleSince ? saved.stretch : undefined
     const stretch: Stretch = { idleSince, pings: prior?.renewals === undefined ? 0 : prior.pings,
       renewals: prior?.renewals ?? 0, pingUsd: prior?.pingUsd,
-      plannedExpiry: plannedExpiry ?? prior?.plannedExpiry, stopped: w.stopped ?? prior?.stopped }
+      plannedExpiry: plannedExpiry ?? prior?.plannedExpiry, stopped: w.stopped ?? prior?.stopped, why: why ?? w.why ?? prior?.why }
     return { ...saved, stretch }
   })
 }
@@ -1054,7 +1061,7 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.renewals === undefined ? 0 : s.pings) + Number(sent),
       renewals: (s?.renewals ?? 0) + Number(sent && held),
       pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
-      plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped })
+      plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped, why: s?.why })
     await changeStretch($, generation, start, saved => {
       if (saved.requestAt > start || (saved.stretch && saved.stretch.idleSince !== idleSince)) return
       const stretch = takePing(saved.stretch)
@@ -1099,13 +1106,13 @@ async function snapshotStretch($: EngineInterface, now: number): Promise<ReturnS
   // An older transcript has the expiry but never recorded its planned ping.
   const plan = !old && isOn && ttl && expiry !== undefined
     ? warmPlan({ ttl, expiresAt: expiry, isWarm: true }, { ...w, idleSince, stopped }, tokens, expiry - 1) : undefined
-  return { idleSince, isOn, ttl, tokens, stopped, expired: hint?.expired,
+  return { idleSince, isOn, ttl, tokens, stopped, why: w.why ?? old?.why, expired: hint?.expired,
     pings: old?.renewals === undefined ? 0 : old.pings, renewals: old?.renewals ?? 0,
     pingUsd: old?.pingUsd, plannedExpiry: old?.plannedExpiry ?? (plan && 'expiry' in plan ? plan.expiry : undefined) }
 }
 
 async function trackMainStep($: EngineInterface, generation: number, e: TurnStepInput, result: TurnStepResult, began: number) {
-  if (!result.usage || !isCurrent(generation)) return
+  if ((!result.usage && result.stopReason === null) || !isCurrent(generation)) return
   const [reading, session, ended, state] = await Promise.all([
     $.session.usage().catch(() => undefined), $.session.id(), $.clock.now(), $.state.get({ plugin: 'cockpit', key: 'mainTurn' }),
   ])
@@ -1114,6 +1121,10 @@ async function trackMainStep($: EngineInterface, generation: number, e: TurnStep
   const started = report?.expiresAt === undefined ? undefined : report.expiresAt - LIFETIME[report.ttl]
   // The main loop does not expose AgentRequest. Its cache expiry carries the start of the answered attempt.
   const at = started !== undefined && started >= began && started <= ended ? started : began
+  const compacted = compactedAt !== undefined && compactedAt <= at
+  // The first request consumes the compaction even if this step has no savings event.
+  if (compacted) compactedAt = undefined
+  if (!result.usage) return
   const turn = state.value?.turnId === e.turnId ? state.value : undefined
   const u = result.usage
   const ttl = report?.ttl ?? turn?.previous?.ttl ?? turn?.stretch?.ttl
@@ -1128,10 +1139,10 @@ async function trackMainStep($: EngineInterface, generation: number, e: TurnStep
   if (e.index === 0 && turn?.stretch) {
     const s = turn.stretch
     if (at - s.idleSince > LIFETIME[s.ttl ?? '1h'] || (s.ttl === undefined && s.expired))
-      await recordSavings($, returnEvent(base, s, u, report?.lastMissCauses, report?.ttl))
+      await recordSavings($, returnEvent(base, s, u, report?.lastMissCauses, report?.ttl, compacted))
   } else if (e.index > 0 && previous?.index === e.index - 1 && previous.ttl && at - previous.at > LIFETIME[previous.ttl]) {
     await recordSavings($, inTurnEvent({ ...base, id: `${session}/${e.turnId}/step/${e.index}` }, at - previous.at,
-      previous.ttl, u, previous.tokens, report?.lastMissCauses, report?.ttl))
+      previous.ttl, u, previous.tokens, report?.lastMissCauses, report?.ttl, compacted))
   }
 }
 
@@ -1179,6 +1190,7 @@ export const register: Register = on => {
       last = { gauges: '', agents: '', runsVersion: -1 }
       windowReadAt = 0
       pinging = false
+      compactedAt = undefined
       returningAgents.clear()
       for (const w of watches) w.isDenied = true
       watches = []
@@ -1269,6 +1281,17 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  on('session.compact', async ($, e, next) => {
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const generation = conversationGeneration
+    const result = await next(e)
+    if (result.messages !== undefined) {
+      const at = await $.clock.now().catch(() => undefined)
+      if (at !== undefined && isCurrent(generation)) compactedAt = at
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
   // A main turn starting: the session is busy, and the next idle stretch counts its pings afresh.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
@@ -1306,7 +1329,7 @@ export const register: Register = on => {
     returningAgents.delete(e.turnId)
     if (e.agentId === undefined) {
       const now = await $.clock.now()
-      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, ...w }) => ({
+      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, why: _, ...w }) => ({
         ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
       }))))
     }

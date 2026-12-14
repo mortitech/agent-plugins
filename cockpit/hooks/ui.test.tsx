@@ -92,7 +92,8 @@ function savingsFiles(on: On) {
   return { active, rotated, put, events, writes, firstWrite, conflicts, disableFolder: () => { hasFolder = false } }
 }
 
-function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[]; cache?: SessionPromptCache; prefix?: number } = {}) {
+function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[]; cache?: SessionPromptCache; prefix?: number;
+  missCauses?: SessionPromptCache['lastMissCauses'] } = {}) {
   let now = USAGE_NOW
   let session = 'one'
   let u = CACHE_READ
@@ -133,13 +134,14 @@ function savingsSession(on: On, options: { isOn?: boolean; agents?: AgentInfo[];
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('turn.step', async function* (_, e) {
     if (!e.agentId) cache = { ttl: '1h', expiresAt: now + 60 * MIN, isWarm: true, recacheTokens: options.prefix ?? 300_000,
-      ...(u.cache_creation_input_tokens ? { lastMissCauses: ['system_prompt_changed'] } : {}) }
+      ...(u.cache_creation_input_tokens ? { lastMissCauses: options.missCauses ?? ['system_prompt_changed'] } : {}) }
     now += latency
     return { turnId: e.turnId, index: e.index, answer: 'done', usage: u, stopReason: 'end_turn', toolUses: [] }
   })
   return { specs, storeMisses, days: () => savingsValue(store.get('savings')?.value),
     hint: () => hint, session: (value: string) => { session = value }, at: (value: number) => { now = value },
-    latency: (ms: number) => { latency = ms }, usage: (usage: TurnUsage) => { u = usage }, clearCache: () => { cache = undefined } }
+    latency: (ms: number) => { latency = ms }, usage: (usage: TurnUsage) => { u = usage },
+    setCache: (value: SessionPromptCache) => { cache = value }, clearCache: () => { cache = undefined } }
 }
 
 async function savingsStep($: Engine, turnId: string, index = 0, agentId?: string) {
@@ -151,6 +153,82 @@ async function savingsStep($: Engine, turnId: string, index = 0, agentId?: strin
 const savingsStart = ($: Engine, turnId: string) => $.turn.start({ text: 'continue', turnId })
 const savingsComplete = ($: Engine, turnId: string) => $.turn.complete({ turnId, answer: 'done', durationMs: 200, isAborted: false, reason: 'answer' })
 const savingsMeasure = ($: Engine) => $.session.measure({ changed: ['promptCache'], context: { tokens: 300_000, window: 1_000_000, percent: 30 }, rateLimits: [] })
+
+const compactedPrefix = { messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }] }
+const compactWrite: TurnUsage = { ...CACHE_WRITE, cache_creation_input_tokens: 103_507, ephemeral_1h_input_tokens: 103_507 }
+
+test('a long idle return after an installed compaction accounts for the new prefix separately', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { isOn: true, missCauses: [] })
+  on('session.compact', () => compactedPrefix)
+  await $.session.start(restartStart)
+  await savingsStart($, 'before-idle')
+  await savingsStep($, 'before-idle')
+  await savingsComplete($, 'before-idle')
+
+  env.at(USAGE_NOW + 54 * MIN)
+  await $.session.compact({ trigger: 'precompute', ...compactedPrefix })
+  env.setCache({ ttl: '1h', expiresAt: USAGE_NOW + 114 * MIN, isWarm: true, recacheTokens: 300_000 })
+  await savingsMeasure($)
+  env.at(USAGE_NOW + 71 * MIN)
+  await $.session.compact({ trigger: 'auto', ...compactedPrefix })
+  env.usage(compactWrite)
+  await savingsStart($, 'after-idle')
+  await savingsStep($, 'after-idle')
+  expect(files.events()).toMatchObject([{ kind: 'return', result: 'compacted', written: 103_507, pings: 0 }])
+  expect(files.events()[0]?.usd.toFixed(5)).toBe('0.80735')
+  expect(env.days()[dayKey(USAGE_NOW)]).toMatchObject({ missed: 0, missedCount: 0, cold: 0, causes: {}, compacted: 103_507, compactedCount: 1 })
+})
+
+for (const name of ['precomputed', 'skipped', 'subagent'] as const) test(`a ${name} compaction leaves the main return cold`, async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { cache: { ttl: '1h', expiresAt: USAGE_NOW + MIN, isWarm: true, recacheTokens: 300_000 } })
+  on('session.compact', () => name === 'skipped' ? { skip: 'skipped' } : compactedPrefix)
+  await $.session.start(restartStart)
+  env.at(USAGE_NOW + 2 * MIN)
+  await $.session.compact({ trigger: name === 'precomputed' ? 'precompute' : 'auto', ...compactedPrefix, ...(name === 'subagent' ? { agentId: 'side' } : {}) })
+  env.usage(compactWrite)
+  await savingsStart($, 'return')
+  await savingsStep($, 'return')
+  expect(files.events()).toMatchObject([{ kind: 'return', result: 'cold', missed: 103_507 }])
+})
+
+test('an installed compaction applies only to the first main request across in-turn gaps', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on)
+  on('session.compact', () => compactedPrefix)
+  await $.session.start(restartStart)
+  await savingsStart($, 'long-turn')
+  await savingsStep($, 'long-turn')
+  env.at(USAGE_NOW + MIN)
+  await $.session.compact({ trigger: 'plugin', ...compactedPrefix })
+  await savingsStep($, 'long-turn', 1)
+  env.at(USAGE_NOW + 65 * MIN)
+  env.usage(compactWrite)
+  await savingsStep($, 'long-turn', 2)
+  env.at(USAGE_NOW + 66 * MIN)
+  await $.session.compact({ trigger: 'auto', ...compactedPrefix })
+  env.at(USAGE_NOW + 130 * MIN)
+  await savingsStep($, 'long-turn', 3)
+  env.at(USAGE_NOW + 195 * MIN)
+  await savingsStep($, 'long-turn', 4)
+  expect(files.events()).toMatchObject([
+    { kind: 'in-turn', result: 'cold', gapMin: 64 },
+    { kind: 'in-turn', result: 'compacted', gapMin: 65, written: 103_507 },
+    { kind: 'in-turn', result: 'cold', gapMin: 65 },
+  ])
+})
+
+test('an unknown cold return includes the latest reason no ping was planned', async ($, on) => {
+  const files = savingsFiles(on)
+  const env = savingsSession(on, { isOn: true, missCauses: [],
+    cache: { ttl: '1h', expiresAt: USAGE_NOW - MIN, isWarm: false, recacheTokens: 300_000 } })
+  await $.session.start(restartStart)
+  env.usage(CACHE_WRITE)
+  await savingsStart($, 'unknown-cold')
+  await savingsStep($, 'unknown-cold')
+  expect(files.events()).toMatchObject([{ kind: 'return', result: 'cold', cause: 'unknown', why: 'the cache is cold; the next message warms it' }])
+})
 
 const DEV_BRANCH = 'feat/cache-savings-and-warm-reuse'
 const DEV_OID = `7314405${'a'.repeat(33)}`

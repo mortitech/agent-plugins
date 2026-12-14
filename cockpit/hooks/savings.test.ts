@@ -84,3 +84,17 @@ test('day totals deduct pings in a cold stretch, give no credit without pings, a
   expect(savingsLine(days, NOW, 20)).toBe('this week: saved 0 …')
   expect(savingsLine({}, NOW, 100)).toBe('')
 })
+
+test('the report includes compaction writes on an older stored day and in the total', () => {
+  const day = dayKey(NOW)
+  const old = { saved: 0, missed: 42, reuse: 0, kept: 0, cold: 1, inTurn: 0, pings: 0, reused: 0,
+    savedCount: 0, missedCount: 1, causes: { unknown: 1 }, ids: ['older'] }
+  const days = updateSavings({ [day]: old }, { ...BASE, kind: 'return', result: 'compacted', written: 103_507, usd: 0.8073546,
+    usage: { input: 10, read: 0, write: 103_507, output: 5 }, idleMin: 71, pings: 0, renewals: 0 }, NOW) ?? {}
+  const report = savingsReport(days, NOW).split('\n')
+  expect(report.find(row => row.startsWith(day))).toContain('after compaction 103,507 tok (list est. $0.81)')
+  expect(report.at(-1)).toContain('after compaction 103,507 tok (list est. $0.81)')
+  expect(report.filter(row => row.includes('after compaction'))).toHaveLength(2)
+  expect(days[day]).toMatchObject({ ...old, ids: ['older', BASE.id], compacted: 103_507, compactedCount: 1, compactedUsd: 0.8073546 })
+  expect(savingsLine(days, NOW, 120)).toBe(savingsLine({ [day]: old }, NOW, 120))
+})

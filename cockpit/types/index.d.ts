@@ -14,6 +14,7 @@ export type Stretch = {
   pingUsd?: number
   plannedExpiry?: number
   stopped?: string
+  why?: string
 }
 export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number; stretch?: Stretch }
 
@@ -43,7 +44,7 @@ export type Gauges = {
 
 // Keep warm in this session: whether Claude is working, since when it sits idle, the pings of this idle stretch,
 // the expiry the last good ping set, the expiry already pinged for, and why it stopped.
-export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string }
+export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string; why?: string }
 
 // One agent on the map: a Claude subagent from the engine's list, or a Codex run Claude started in a shell.
 export type Agent = {
