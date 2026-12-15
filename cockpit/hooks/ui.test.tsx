@@ -1739,23 +1739,26 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await hours(2)
   expect(forks.length).toBe(4)
 
-  // A miss still counts when a whole turn ran while the ping was on its way.
-  const flip = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await flip.press({ key: 'keepWarm' })
-  await flip.press({ key: 'keepWarm' })
-  await flip.unmount()
-  forks.length = 0
-  await turn('t3c')
-  let answer = () => {}
-  answering = new Promise(resolve => { answer = resolve })
-  await hours(1)
-  expect(forks.length).toBe(1)
-  await turn('t3d')
-  answer()
-  answering = undefined
-  await hours(1)
-  expect(forks.length).toBe(2)
-  expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
+  // Both misses count when a whole turn ran while the first or the second ping was on its way.
+  for (const slow of [1, 2]) {
+    const flip = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await flip.press({ key: 'keepWarm' })
+    await flip.press({ key: 'keepWarm' })
+    await flip.unmount()
+    forks.length = 0
+    await turn(`before-${slow}`)
+    if (slow === 2) await hours(1)
+    let answer = () => {}
+    answering = new Promise(resolve => { answer = resolve })
+    await hours(1)
+    expect(forks.length).toBe(slow)
+    await turn(`during-${slow}`)
+    answer()
+    answering = undefined
+    await hours(2)
+    expect(forks.length).toBe(2)
+    expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
+  }
 
   // A ping that fails stops keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })

@@ -1053,10 +1053,12 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     const expired = renewed ? start + LIFETIME[ttl] : undefined
     const stopped = missed && marked.missed ? 'stopped after two pings in a row missed the cache'
       : renewed || waiting || aborted ? undefined : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
-    const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, ...(renewed ? { missed } : {}),
+    // A turn may have run meanwhile: the miss and the stop hold for the conversation, the rest only for the pinged idle stretch.
+    const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w,
+      ...(renewed ? { missed } : {}), ...(stopped ? { stopped } : {}),
       ...(w.idleSince !== marked.idleSince ? {} : {
         ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
-        ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
+        ...(waiting ? { waitingForTurn: true as const } : {}),
       }),
     }))))
     if (!w) return
