@@ -551,6 +551,9 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(keptCache(big, idle)).toBe(big)
   const shorter = { ...big, ttl: '5m' as const, expiresAt: NOW + 46 * MIN }
   expect(keptCache(shorter, pinged)).toBe(shorter)
+  const uncached = { ttl: '1h' as const, isWarm: false, recacheTokens: 300_000 }
+  expect(keptCache(uncached, pinged)).toBe(uncached)
+  expect(warmPlan(uncached, pinged, undefined, NOW + 40 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
 
   expect(warmPlan(big, { ...idle, busy: true }, undefined, NOW)).toEqual({ why: 'waiting while Claude works' })
   expect(warmPlan(big, { busy: false, pings: 0 }, undefined, NOW)).toEqual({ why: 'starts after Claude replies' })
