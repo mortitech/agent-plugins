@@ -1345,7 +1345,8 @@ export const register: Register = (on, options) => {
     returningAgents.delete(e.turnId)
     if (e.agentId === undefined) {
       const now = await $.clock.now()
-      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, why: _, ...w }) => ({
+      // The turn's own request set the expiry now, perhaps with a shorter lifetime than the last ping's.
+      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, why: _, warmUntil: _until, ...w }) => ({
         ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
       }))))
     }

@@ -854,6 +854,30 @@ test('pings stay counted when the engine reports each renewal moments after the 
   expect(stretch()).toMatchObject({ idleSince: now + 5 * MIN, pings: 0, renewals: 0 })
 })
 
+test('a turn that moves the cache to a shorter lifetime ends the expiry the last ping set', async ($, on) => {
+  const files = savingsFiles(on)
+  const start = USAGE_NOW + 5_000
+  const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: start + 3 * MIN, isWarm: true, recacheTokens: 300_000 } })
+  const transcript = new Map<string, unknown>()
+  mockConversationState(on)(transcript)
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }))
+  await $.session.start(restartStart)
+  env.at(start)
+  await savingsMeasure($)
+  await files.firstWrite
+  const turnAt = start + 2 * MIN
+  env.at(turnAt)
+  await savingsStart($, 'shorter')
+  await savingsStep($, 'shorter')
+  env.setCache({ ttl: '5m', expiresAt: turnAt + 5 * MIN, isWarm: true, recacheTokens: 300_000 })
+  await savingsComplete($, 'shorter')
+  expect(transcript.get('keptCache')).toMatchObject({ ttl: '5m', stretch: { plannedExpiry: turnAt + 5 * MIN } })
+  env.at(turnAt + 4 * MIN)
+  await savingsMeasure($)
+  for (let i = 0; i < 1_000 && files.events().length < 2; i++) await Promise.resolve()
+  expect(files.events().map(e => [e.kind, e.ttl, e.at])).toEqual([['ping', '1h', start], ['ping', '5m', turnAt + 4 * MIN]])
+})
+
 test('a cache hit after a restart and an unanswered fork earns no credit', async ($, on) => {
   const files = savingsFiles(on)
   const env = savingsSession(on, { isOn: true })

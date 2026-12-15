@@ -109,10 +109,10 @@ The prompt cache lapses when a session sits idle past its lifetime (1 hour or 5 
 - **Switching it:** click the Keep warm switch at the top of the pane; after a click, Return or Space also flips it on the desktop. It is off by default and is one setting for the computer: turning it on covers every session there, and turning it off stops all of them within seconds.
 - **What it shows:** the line under the switch says how often it has renewed the cache in this idle stretch. The cache's details say when it renews next, or why it waits, and a tick on the cache bar marks that point.
 - **When it pings:** only while Claude is idle, and only for a conversation of 20k tokens or more.
-- **When it pauses:** after 16 idle hours (1 idle hour for a 5-minute cache), or once a ping fails or two in a row miss the cache. Your next message starts it again. A single miss doesn't pause it: that ping caches the conversation again, and Keep warm carries on from there.
+- **When it pauses:** after 16 idle hours (1 idle hour for a 5-minute cache), or once a ping fails or two in a row miss the cache. Your next message starts it again, and so does switching it off and on. A single miss doesn't pause it: that ping caches the conversation again, and Keep warm carries on from there.
 - **Cost:** each ping is billed as a cache read of the conversation, a small share of what caching it again costs, plus a one-word reply. A ping that misses is billed as caching it again.
 
-When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits and rules for pausing.
+When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits.
 
 </details>
 
