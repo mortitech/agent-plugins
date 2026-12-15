@@ -1049,14 +1049,15 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     if (!isCurrent(generation)) return
     // A ping that misses writes the conversation to the cache again, which renews it too. Two in a row: pings don't help here.
     const missed = !held && !aborted && u !== undefined && u.cache_creation_input_tokens > 0
-    const renewed = held || (missed && !marked.missed)
+    const renewed = held || missed
     const expired = renewed ? start + LIFETIME[ttl] : undefined
-    const stopped = renewed || waiting || aborted ? undefined : missed
-      ? 'stopped after two pings in a row missed the cache'
-      : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
-    const w = await updateFor(generation, guard => update($, warm, guard(w => w.idleSince !== marked.idleSince ? w : ({ ...w,
-      ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
-      ...(held || missed ? { missed } : {}), ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
+    const stopped = missed && marked.missed ? 'stopped after two pings in a row missed the cache'
+      : renewed || waiting || aborted ? undefined : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
+    const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, ...(renewed ? { missed } : {}),
+      ...(w.idleSince !== marked.idleSince ? {} : {
+        ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
+        ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
+      }),
     }))))
     if (!w) return
     if (idleSince === undefined) return

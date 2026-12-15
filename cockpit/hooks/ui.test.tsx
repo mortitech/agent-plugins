@@ -1617,6 +1617,7 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   const toasts: string[] = []
   let failing = false
   let aborting = false
+  let answering: Promise<void> | undefined
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
     return { value: undefined }
@@ -1636,8 +1637,9 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
     store.set(e.key, e.value)
     return { value: undefined }
   })
-  on('model.fork', () => {
+  on('model.fork', async () => {
     forks.push(clock.now())
+    await answering
     const usage = { input_tokens: 20, output_tokens: 2, cache_read_input_tokens: read, cache_creation_input_tokens: read > 0 ? 300 : 300_000 }
     // The next turn interrupts it after it wrote the conversation to the cache again.
     if (aborting) return { value: { isAnswered: false as const, reason: 'aborted' as const, usage: { ...usage, cache_read_input_tokens: 0, cache_creation_input_tokens: 300_000 } } }
@@ -1728,12 +1730,32 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
 
   // A second miss in a row stops it, also when a turn came between; the next idle stretch stays stopped.
   await turn('t3a')
-  await hours(2)
+  await hours(1)
   expect(forks.length).toBe(4)
-  expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
+  const stopped = await pane()
+  expect(stopped.cache).toMatch(/^until \d\d:\d\d · .*keep warm: stopped after two pings in a row missed the cache$/)
+  expect(stopped.note).toMatch(/ · renewed 1×$/)
   await turn('t3b')
   await hours(2)
   expect(forks.length).toBe(4)
+
+  // A miss still counts when a whole turn ran while the ping was on its way.
+  const flip = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await flip.press({ key: 'keepWarm' })
+  await flip.press({ key: 'keepWarm' })
+  await flip.unmount()
+  forks.length = 0
+  await turn('t3c')
+  let answer = () => {}
+  answering = new Promise(resolve => { answer = resolve })
+  await hours(1)
+  expect(forks.length).toBe(1)
+  await turn('t3d')
+  answer()
+  answering = undefined
+  await hours(1)
+  expect(forks.length).toBe(2)
+  expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
 
   // A ping that fails stops keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
