@@ -103,10 +103,11 @@ export const toastDue = (cache: CacheFigures | null, now: number, warnedFor?: nu
 // Keep warm: one cache read shortly before an idle session's cache expires renews it at a small share of a re-cache.
 export const KEEP_ALIVE = 'Keep-alive check from the cockpit plugin. Reply with the single word ok. You have no tools; answer straight away without thinking it over.'
 const LEAD = { '1h': 3 * MINUTE, '5m': MINUTE }
-// How long an idle stretch is kept warm: past it, the pings would cost more than the re-cache they save.
+// How long an idle stretch is kept warm, so that its pings cost less than the one re-cache they save.
 // On Opus 5.5 and Sonnet 5.5 a 1-hour read costs about 1/40 of its re-cache; a 5-minute one is read every 4 minutes, so it stops sooner.
-export const IDLE_CAP = { '1h': 8 * 60 * MINUTE, '5m': 60 * MINUTE }
+export const IDLE_CAP = { '1h': 16 * 60 * MINUTE, '5m': 60 * MINUTE }
 export const MIN_CONTEXT = 20_000
+export const pausedFor = (why: string) => `paused until your next message: ${why}`
 
 // When the cache expires: the engine's figure, or a ping's if that is later.
 export const warmExpiry = (cache: CacheFigures | null, w: Warm) => {
@@ -129,7 +130,7 @@ export function warmPlan(cache: CacheFigures | null, w: Warm, contextTokens: num
   if (cache === null || expiry === undefined || expiry <= now) return { why: COLD }
   if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping` }
   const at = expiry - LEAD[cache.ttl]
-  if (at - w.idleSince >= IDLE_CAP[cache.ttl]) return { why: `stopped after ${cache.ttl === '1h' ? '8 idle hours' : '1 idle hour'}` }
+  if (at - w.idleSince >= IDLE_CAP[cache.ttl]) return { why: pausedFor(cache.ttl === '1h' ? '16 idle hours' : '1 idle hour') }
   return { at, expiry }
 }
 export const pingDue = (plan: WarmPlan, w: Warm, now: number) => 'at' in plan && now >= plan.at && w.pingedFor !== plan.expiry

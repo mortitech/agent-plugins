@@ -535,7 +535,7 @@ test('activity and wakes', async () => {
   expect(wakeWhen({ id: '5', schedule: '0 9 * * 1-5', recurring: true, prompt: 'x' })).toBe('0 9 * * 1-5')
 })
 
-test('keep warm pings an idle, large, warm cache 3 minutes before it expires, once per expiry, for up to 8 idle hours', () => {
+test('keep warm pings an idle, large, warm cache 3 minutes before it expires, once per expiry, for up to 16 idle hours', () => {
   const big = { ...warm, recacheTokens: 300_000 }
   const idle = { busy: false, pings: 0, idleSince: NOW }
   const plan = warmPlan(big, idle, undefined, NOW)
@@ -554,9 +554,9 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(warmPlan(big, { busy: false, pings: 0 }, undefined, NOW)).toEqual({ why: 'starts after Claude replies' })
   expect(warmPlan(warm, idle, 12_000, NOW)).toEqual({ why: 'under 20k tokens, not worth a ping' })
   expect(warmPlan(big, idle, undefined, NOW + 43 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
-  expect(warmPlan(big, { ...idle, idleSince: NOW - 8 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 8 idle hours' })
-  expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 1 idle hour' })
-  expect(warmPlan(big, { ...idle, stopped: 'stopped after two pings in a row missed the cache' }, undefined, NOW)).toEqual({ why: 'stopped after two pings in a row missed the cache' })
+  expect(warmPlan(big, { ...idle, idleSince: NOW - 16 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'paused until your next message: 16 idle hours' })
+  expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'paused until your next message: 1 idle hour' })
+  expect(warmPlan(big, { ...idle, stopped: 'paused until your next message: two missed pings' }, undefined, NOW)).toEqual({ why: 'paused until your next message: two missed pings' })
 
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 400 })).toBe(true)
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 3_000, cache_creation_input_tokens: 297_000 })).toBe(false)

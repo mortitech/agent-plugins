@@ -43,6 +43,7 @@ import {
   MINUTE,
   modelWithEffort,
   notice,
+  pausedFor,
   pingDue,
   pingHeld,
   resumeHint,
@@ -866,8 +867,11 @@ async function refresh($: EngineInterface, generation: number, readPct?: number)
     const requestAt = expiresAt === undefined ? saved?.requestAt ?? now : expiresAt - LIFETIME[ttl]
     const keepRenewal = saved?.idleSince !== undefined && saved.ttl === ttl && requestAt < saved.requestAt
       && expiresAt === old?.cache?.expiresAt
+    // The engine reports a ping's renewal a few milliseconds after cockpit's own time: the same idle stretch, so it keeps its pings.
+    const w = (await $.state.get({ plugin: 'cockpit', key: 'warm' })).value ?? IDLE
+    const isSameIdle = !w.busy && (w.idleSince ?? saved?.stretch?.idleSince) === saved?.stretch?.idleSince
     const record = keepRenewal ? { ...saved, tokens } : { expiresAt, ttl, requestAt, tokens,
-      ...(saved?.requestAt === requestAt && saved.ttl === ttl && saved.stretch ? { stretch: saved.stretch } : {}) }
+      ...(saved?.stretch && saved.ttl === ttl && (isSameIdle || saved.requestAt === requestAt) ? { stretch: saved.stretch } : {}) }
     if (!saved || record.requestAt !== saved.requestAt || record.expiresAt !== saved.expiresAt || record.ttl !== saved.ttl || record.tokens !== saved.tokens)
       await saveCache($, generation, heldCache, record).catch(() => undefined)
   }
@@ -1051,16 +1055,14 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     const missed = !held && !aborted && u !== undefined && u.cache_creation_input_tokens > 0
     const renewed = held || missed
     const expired = renewed ? start + LIFETIME[ttl] : undefined
-    const stopped = missed && marked.missed ? 'stopped after two pings in a row missed the cache'
-      : renewed || waiting || aborted ? undefined : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
-    // A turn may have run meanwhile: the miss and the stop hold for the conversation, the rest only for the pinged idle stretch.
-    const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w,
-      ...(renewed ? { missed } : {}), ...(stopped ? { stopped } : {}),
-      ...(w.idleSince !== marked.idleSince ? {} : {
-        ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
-        ...(waiting ? { waitingForTurn: true as const } : {}),
-      }),
-    }))))
+    const stopped = missed && marked.missed ? pausedFor('two missed pings')
+      : renewed || waiting || aborted ? undefined : pausedFor(`a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`)
+    // A turn may have started meanwhile: the ping then belongs to an idle stretch that is over.
+    const w = await updateFor(generation, guard => update($, warm, guard(w => w.idleSince !== marked.idleSince ? w : { ...w,
+      ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired, missed } : {}),
+      ...(stopped && !w.busy ? { stopped } : {}),
+      ...(waiting ? { waitingForTurn: true as const } : {}),
+    })))
     if (!w) return
     if (idleSince === undefined) return
     const cost = event?.usd
@@ -1068,10 +1070,10 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
       renewals: (s?.renewals ?? 0) + Number(sent && renewed),
       pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
       plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped, why: s?.why })
-    await changeStretch($, generation, start, saved => {
-      if (saved.requestAt > start || (saved.stretch && saved.stretch.idleSince !== idleSince)) return
+    await changeStretch($, generation, await $.clock.now(), saved => {
+      if (saved.stretch ? saved.stretch.idleSince !== idleSince : saved.requestAt > start) return
       const stretch = takePing(saved.stretch)
-      return expired === undefined ? { ...saved, stretch } : { ttl, expiresAt: expired, requestAt: start, idleSince, tokens: saved.tokens, stretch }
+      return expired === undefined || saved.requestAt > start ? { ...saved, stretch } : { ttl, expiresAt: expired, requestAt: start, idleSince, tokens: saved.tokens, stretch }
     })
     if (w.busy) await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(turn =>
       turn?.stretch?.idleSince === idleSince ? { ...turn, stretch: { ...turn.stretch, ...takePing(turn.stretch) } } : turn)))
@@ -1306,7 +1308,7 @@ export const register: Register = (on, options) => {
     return result
   }).catch(($, e, next) => next(e))
 
-  // A main turn starting: the session is busy, and the next idle stretch counts its pings afresh.
+  // A main turn starting: the session is busy, and the next idle stretch counts its pings and misses afresh.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const generation = conversationGeneration
@@ -1314,7 +1316,7 @@ export const register: Register = (on, options) => {
       await updateFor(generation, guard => update($, pendingTurn, guard<MainTurn | null>(turn => turn?.turnId === e.turnId
         ? turn : { turnId: e.turnId, stretch })))
       await updateFor(generation, guard => update($, resumed, guard<ResumeCache | null>(() => null)))
-      await updateFor(generation, guard => update($, warm, guard(w => ({ ...w, busy: true, pings: 0 }))))
+      await updateFor(generation, guard => update($, warm, guard(({ stopped: _, missed: _missed, ...w }) => ({ ...w, busy: true, pings: 0 }))))
     } else {
       const generation = conversationGeneration
       const card = await finishedSubagent($, e.agentId)

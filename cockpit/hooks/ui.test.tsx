@@ -811,6 +811,49 @@ test('a ping that writes the cache again counts as its renewal, at the price of 
   expect(files.events()[1]?.pingUsd).toBeGreaterThan(2)
 })
 
+test('pings stay counted when the engine reports each renewal moments after the ping', async ($, on) => {
+  const files = savingsFiles(on)
+  const reported = (expiresAt: number): SessionPromptCache => ({ ttl: '1h', expiresAt, isWarm: true, recacheTokens: 300_000 })
+  let now = USAGE_NOW + 5_000
+  const env = savingsSession(on, { isOn: true, cache: reported(now + 3 * MIN) })
+  const transcript = new Map<string, unknown>()
+  mockConversationState(on)(transcript)
+  const stretch = () => (transcript.get('keptCache') as KeptCache).stretch
+  // The second renewal shows in the session's figures before the ping has its answer.
+  let isEarly = false
+  on('model.fork', async () => {
+    env.at(now + 2_000)
+    if (isEarly) {
+      env.setCache(reported(now + 60 * MIN + 14))
+      await savingsMeasure($)
+    }
+    return { value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }
+  })
+  await $.session.start(restartStart)
+  env.at(now)
+  await savingsMeasure($)
+  await files.firstWrite
+  env.setCache(reported(now + 60 * MIN + 14))
+  await savingsMeasure($)
+  expect(stretch()).toMatchObject({ pings: 1, renewals: 1, plannedExpiry: now + 60 * MIN + 14 })
+  isEarly = true
+  now += 57 * MIN + 14
+  env.at(now)
+  await savingsMeasure($)
+  for (let i = 0; i < 1_000 && files.events().length < 2; i++) await Promise.resolve()
+  await savingsMeasure($)
+  expect(stretch()).toMatchObject({ pings: 2, renewals: 2, plannedExpiry: now + 60 * MIN + 14 })
+  env.at(now + 5 * MIN)
+  await savingsStart($, 'return')
+  await savingsStep($, 'return')
+  await savingsComplete($, 'return')
+  expect(files.events()[2]).toMatchObject({ kind: 'return', result: 'kept', pings: 2, renewals: 2, saved: 300_000, usd: 2.34 })
+  expect(files.events()[2]?.pingUsd?.toFixed(5)).toBe('0.12024')
+  expect(env.days()[dayKey(USAGE_NOW)]).toMatchObject({ pings: 2, savedCount: 1, saved: 300_000 })
+  // The next idle stretch starts from nothing.
+  expect(stretch()).toMatchObject({ idleSince: now + 5 * MIN, pings: 0, renewals: 0 })
+})
+
 test('a cache hit after a restart and an unanswered fork earns no credit', async ($, on) => {
   const files = savingsFiles(on)
   const env = savingsSession(on, { isOn: true })
@@ -1102,7 +1145,7 @@ test('Keep warm waits for a main turn after nothing to fork and then rearms', as
 test('a successful renewal survives restart with the original idle limit', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const replace = mockConversationState(on)
-  const idleSince = NOW - 440 * MIN
+  const idleSince = NOW - 920 * MIN
   const original: KeptCache = { ttl: '1h', expiresAt: NOW + 3 * MIN + 5_000, requestAt: NOW - 57 * MIN + 5_000, tokens: 25_000 }
   const saved = new Map<string, unknown>([['keptCache', original], ['warm', { busy: false, pings: 0, idleSince }]])
   replace(saved)
@@ -1134,7 +1177,7 @@ test('a successful renewal survives restart with the original idle limit', async
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await band.find({ type: 'Text', text: '56m' })).toBeDefined()
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: /stopped after 8 idle hours/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /paused until your next message: 16 idle hours/ })).toBeDefined()
   await pane.unmount()
   await band.unmount()
 })
@@ -1605,8 +1648,8 @@ test('the drawings stay the same through the redraws of one minute, so the deskt
   await pane.unmount()
 })
 
-// Thirteen simulated hours of 5-second ticks take a few seconds.
-test('keep warm: off by default, one switch for the computer, pings an idle session before expiry, stops after 8 idle hours or two misses in a row', { timeoutMs: 30_000 }, async ($, on) => {
+// A simulated day and a half of 5-second ticks takes a few seconds.
+test('keep warm: off by default, one switch for the computer, pings an idle session before expiry, pauses after 16 idle hours or two misses in a row until the next message', { timeoutMs: 60_000 }, async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const store = new Map<string, unknown>()
   const forks: number[] = []
@@ -1679,7 +1722,7 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await hours(1)
   expect(forks).toEqual([])
 
-  // On: a ping 3 minutes before each expiry, each renewing the cache for an hour, until 8 idle hours have passed.
+  // On: a ping 3 minutes before each expiry, each renewing the cache for an hour, until 16 idle hours have passed.
   await turn('t2')
   const idleFrom = clock.now()
   const p = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1695,8 +1738,8 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   const kept = await pane()
   expect(kept.cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
   expect(kept.note).toBe("Renews an idle session's cache before it expires · renewed 1×")
-  await hours(9)
-  expect(forks.map(t => (t - idleFrom) / MIN)).toEqual([57, 114, 171, 228, 285, 342, 399, 456])
+  await hours(17)
+  expect(forks.map(t => (t - idleFrom) / MIN)).toEqual(Array.from({ length: 16 }, (_, i) => 57 * (i + 1)))
   expect((await pane()).cache).toMatch(/^at \d\d:\d\d · next message re-caches 300k tokens$/)
 
   // A ping the next turn interrupts gives way to it, whatever it used first: the next idle stretch pings again.
@@ -1706,7 +1749,7 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await hours(1)
   aborting = false
   expect(forks.length).toBe(1)
-  expect((await pane()).cache).not.toMatch(/stopped/)
+  expect((await pane()).cache).not.toMatch(/paused/)
   await turn('t2b')
   await hours(1)
   expect(forks.length).toBe(2)
@@ -1728,23 +1771,22 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   expect(forks.map(t => (t - missedFrom) / MIN)).toEqual([57, 114, 171])
   expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
 
-  // A second miss in a row stops it, also when a turn came between; the next idle stretch stays stopped.
-  await turn('t3a')
-  await hours(1)
-  expect(forks.length).toBe(4)
-  const stopped = await pane()
-  expect(stopped.cache).toMatch(/^until \d\d:\d\d · .*keep warm: stopped after two pings in a row missed the cache$/)
-  expect(stopped.note).toMatch(/ · renewed 1×$/)
-  await turn('t3b')
-  await hours(2)
-  expect(forks.length).toBe(4)
+  // A second miss in a row pauses it. The next message starts it again, with two tries of its own.
+  for (const id of ['t3a', 't3b']) {
+    await hours(1)
+    expect((await pane()).cache).toMatch(/^until \d\d:\d\d · .*keep warm: paused until your next message: two missed pings$/)
+    await hours(2)
+    expect(forks.length).toBe(id === 't3a' ? 4 : 2)
+    expect((await pane()).cache).toMatch(/^at /)
+    forks.length = 0
+    await turn(id)
+    expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
+    await hours(1)
+    expect(forks.length).toBe(1)
+  }
 
-  // Both misses count when a whole turn ran while the first or the second ping was on its way.
+  // A miss whose answer comes after the next turn says nothing about the idle stretch that turn began.
   for (const slow of [1, 2]) {
-    const flip = await $.ui.mount({ ...PANE, surface: 'terminal' })
-    await flip.press({ key: 'keepWarm' })
-    await flip.press({ key: 'keepWarm' })
-    await flip.unmount()
     forks.length = 0
     await turn(`before-${slow}`)
     if (slow === 2) await hours(1)
@@ -1755,16 +1797,14 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
     await turn(`during-${slow}`)
     answer()
     answering = undefined
+    await hours(1)
+    expect(forks.length).toBe(slow + 1)
+    expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
     await hours(2)
-    expect(forks.length).toBe(2)
-    expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
+    expect(forks.length).toBe(slow + 2)
   }
 
-  // A ping that fails stops keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
-  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await again.press({ key: 'keepWarm' })
-  await again.press({ key: 'keepWarm' })
-  await again.unmount()
+  // A ping that fails pauses keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
   forks.length = 0
   toasts.length = 0
   read = 300_000
@@ -1772,9 +1812,12 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   await turn('t4')
   await hours(2)
   expect(forks.length).toBe(1)
-  expect((await pane()).cache).toMatch(/ · keep warm: stopped after a ping failed \(api-error\)$/)
+  expect((await pane()).cache).toMatch(/ · keep warm: paused until your next message: a ping failed \(api-error\)$/)
   expect(toasts).toEqual([expect.stringMatching(/^The prompt cache expires at \d\d:\d\d, in 3 min$/)])
   failing = false
+  await turn('t5')
+  await hours(1)
+  expect(forks.length).toBe(2)
 
   // Another session switches it off: this one follows within a tick.
   store.set('keepWarm', false)

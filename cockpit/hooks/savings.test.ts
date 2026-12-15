@@ -37,7 +37,7 @@ test('a mixed-tier return prices the missed prefix at the one-hour write rate fi
 test('cold cause precedence uses the missed expiry after a renewal and an engine prefix change', () => {
   const causes = ['effort_changed'] as const
   const missed = { ...stretch, plannedExpiry: NOW - MIN }
-  const stopped = { ...missed, idleSince: NOW - 9 * 60 * MIN, stopped: 'fork missed', tokens: 100 }
+  const stopped = { ...missed, idleSince: NOW - 17 * 60 * MIN, stopped: 'fork missed', tokens: 100 }
   expect(coldCause({ ...stopped, isOn: false }, NOW, causes)).toEqual({ cause: 'off' })
   expect(coldCause(stopped, NOW, causes)).toEqual({ cause: 'stopped', why: 'fork missed' })
   expect(coldCause({ ...stopped, stopped: undefined }, NOW, causes)).toEqual({ cause: 'small' })
