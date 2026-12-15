@@ -1057,12 +1057,15 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     const expired = renewed ? start + LIFETIME[ttl] : undefined
     const stopped = missed && marked.missed ? pausedFor('two missed pings')
       : renewed || waiting || aborted ? undefined : pausedFor(`a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`)
-    // A turn may have started meanwhile: the ping then belongs to an idle stretch that is over.
-    const w = await updateFor(generation, guard => update($, warm, guard(w => w.idleSince !== marked.idleSince ? w : { ...w,
-      ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired, missed } : {}),
-      ...(stopped && !w.busy ? { stopped } : {}),
-      ...(waiting ? { waitingForTurn: true as const } : {}),
-    })))
+    // A turn may have started meanwhile: the renewal still stands, but the count and the pause belong to an idle stretch that is over.
+    const w = await updateFor(generation, guard => update($, warm, guard(w => ({ ...w,
+      ...(expired !== undefined ? { renewed: { at: start, until: expired } } : {}),
+      ...(w.idleSince !== marked.idleSince ? {} : {
+        ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, missed } : {}),
+        ...(stopped && !w.busy ? { stopped } : {}),
+        ...(waiting ? { waitingForTurn: true as const } : {}),
+      }),
+    }))))
     if (!w) return
     if (idleSince === undefined) return
     const cost = event?.usd
@@ -1139,11 +1142,6 @@ async function trackMainStep($: EngineInterface, generation: number, e: TurnStep
     return compacted ? rest : w
   })))
   if (!result.usage) return
-  // An answered request sets the expiry itself, perhaps with a shorter lifetime than the last ping's.
-  await updateFor(generation, guard => update($, warm, guard(w => {
-    const { warmUntil, ...rest } = w
-    return warmUntil === undefined ? w : rest
-  })))
   const turn = state.value?.turnId === e.turnId ? state.value : undefined
   const u = result.usage
   const ttl = report?.ttl ?? turn?.previous?.ttl ?? turn?.stretch?.ttl

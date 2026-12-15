@@ -854,21 +854,34 @@ test('pings stay counted when the engine reports each renewal moments after the 
   expect(stretch()).toMatchObject({ idleSince: now + 5 * MIN, pings: 0, renewals: 0 })
 })
 
-test('the expiry the last ping set outlives an interrupted turn and ends with an answered request', async ($, on) => {
+for (const answered of ['before', 'during', 'after']) test(`the expiry a ping sets, answered ${answered} an interrupted turn, stands until a later request is answered`, async ($, on) => {
   const files = savingsFiles(on)
   const start = USAGE_NOW + 5_000
   const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: start + 3 * MIN, isWarm: true, recacheTokens: 300_000 } })
   const transcript = new Map<string, unknown>()
   mockConversationState(on)(transcript)
-  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }))
+  let answer = () => {}
+  const reply = new Promise<void>(done => { answer = done })
+  on('model.fork', async () => {
+    await reply
+    return { value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }
+  })
+  const pingAnswers = async (when: string) => {
+    if (when !== answered) return
+    answer()
+    await files.firstWrite
+  }
   await $.session.start(restartStart)
   env.at(start)
   await savingsMeasure($)
-  await files.firstWrite
+  await pingAnswers('before')
   // The session still reports the expiry from before the ping, and this turn ends before its first request.
   env.at(start + MIN)
   await savingsStart($, 'interrupted')
+  await pingAnswers('during')
   await savingsComplete($, 'interrupted')
+  await pingAnswers('after')
+  await savingsMeasure($)
   expect(transcript.get('keptCache')).toMatchObject({ ttl: '1h', stretch: { idleSince: start + MIN, plannedExpiry: start + 60 * MIN } })
   // The next turn's request moves the cache to a shorter lifetime.
   const turnAt = start + 2 * MIN

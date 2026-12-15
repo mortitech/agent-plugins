@@ -544,11 +544,13 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(pingDue(plan, idle, NOW + 39 * MIN)).toBe(true)
   expect(pingDue(plan, { ...idle, pingedFor: NOW + 42 * MIN }, NOW + 40 * MIN)).toBe(false)
 
-  // A ping's later expiry wins over the engine's, in the plan and in what the row shows.
-  const pinged = { ...idle, warmUntil: NOW + 99 * MIN }
+  // The latest request decides the expiry, in the plan and in what the row shows: here a ping's, then a later one with a shorter lifetime.
+  const pinged = { ...idle, renewed: { at: NOW + 39 * MIN, until: NOW + 99 * MIN } }
   expect(warmPlan(big, pinged, undefined, NOW)).toEqual({ at: NOW + 96 * MIN, expiry: NOW + 99 * MIN })
   expect(keptCache(big, pinged)?.expiresAt).toBe(NOW + 99 * MIN)
   expect(keptCache(big, idle)).toBe(big)
+  const shorter = { ...big, ttl: '5m' as const, expiresAt: NOW + 46 * MIN }
+  expect(keptCache(shorter, pinged)).toBe(shorter)
 
   expect(warmPlan(big, { ...idle, busy: true }, undefined, NOW)).toEqual({ why: 'waiting while Claude works' })
   expect(warmPlan(big, { busy: false, pings: 0 }, undefined, NOW)).toEqual({ why: 'starts after Claude replies' })

@@ -109,12 +109,12 @@ export const IDLE_CAP = { '1h': 16 * 60 * MINUTE, '5m': 60 * MINUTE }
 export const MIN_CONTEXT = 20_000
 export const pausedFor = (why: string) => `paused until your next message: ${why}`
 
-// When the cache expires: the engine's figure, or a ping's if that is later.
-export const warmExpiry = (cache: CacheFigures | null, w: Warm) => {
-  const at = Math.max(cache?.expiresAt ?? 0, w.warmUntil ?? 0)
-  return at === 0 ? undefined : at
+// When the cache expires. The latest request decides: the engine's figure, or a ping's while no later request has been answered.
+export const warmExpiry = (cache: CacheFigures | null, { renewed }: Warm) => {
+  const requestAt = cache?.expiresAt === undefined ? undefined : cache.expiresAt - LIFETIME[cache.ttl]
+  return renewed && (requestAt === undefined || requestAt < renewed.at) ? renewed.until : cache?.expiresAt
 }
-// The cache figures with a ping's later expiry, for the row and the pane.
+// The cache figures with a ping's expiry, for the row and the pane.
 export const keptCache = (cache: CacheFigures | null, w: Warm): CacheFigures | null =>
   cache === null || warmExpiry(cache, w) === cache.expiresAt ? cache : { ...cache, expiresAt: warmExpiry(cache, w) }
 
