@@ -854,7 +854,7 @@ test('pings stay counted when the engine reports each renewal moments after the 
   expect(stretch()).toMatchObject({ idleSince: now + 5 * MIN, pings: 0, renewals: 0 })
 })
 
-test('a turn that moves the cache to a shorter lifetime ends the expiry the last ping set', async ($, on) => {
+test('the expiry the last ping set outlives an interrupted turn and ends with an answered request', async ($, on) => {
   const files = savingsFiles(on)
   const start = USAGE_NOW + 5_000
   const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: start + 3 * MIN, isWarm: true, recacheTokens: 300_000 } })
@@ -865,6 +865,12 @@ test('a turn that moves the cache to a shorter lifetime ends the expiry the last
   env.at(start)
   await savingsMeasure($)
   await files.firstWrite
+  // The session still reports the expiry from before the ping, and this turn ends before its first request.
+  env.at(start + MIN)
+  await savingsStart($, 'interrupted')
+  await savingsComplete($, 'interrupted')
+  expect(transcript.get('keptCache')).toMatchObject({ ttl: '1h', stretch: { idleSince: start + MIN, plannedExpiry: start + 60 * MIN } })
+  // The next turn's request moves the cache to a shorter lifetime.
   const turnAt = start + 2 * MIN
   env.at(turnAt)
   await savingsStart($, 'shorter')

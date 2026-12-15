@@ -1139,6 +1139,11 @@ async function trackMainStep($: EngineInterface, generation: number, e: TurnStep
     return compacted ? rest : w
   })))
   if (!result.usage) return
+  // An answered request sets the expiry itself, perhaps with a shorter lifetime than the last ping's.
+  await updateFor(generation, guard => update($, warm, guard(w => {
+    const { warmUntil, ...rest } = w
+    return warmUntil === undefined ? w : rest
+  })))
   const turn = state.value?.turnId === e.turnId ? state.value : undefined
   const u = result.usage
   const ttl = report?.ttl ?? turn?.previous?.ttl ?? turn?.stretch?.ttl
@@ -1345,8 +1350,7 @@ export const register: Register = (on, options) => {
     returningAgents.delete(e.turnId)
     if (e.agentId === undefined) {
       const now = await $.clock.now()
-      // The turn's own request set the expiry now, perhaps with a shorter lifetime than the last ping's.
-      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, why: _, warmUntil: _until, ...w }) => ({
+      await updateFor(generation, guard => update($, warm, guard(({ waitingForTurn, why: _, ...w }) => ({
         ...w, busy: false, idleSince: now, ...(waitingForTurn ? { pingedFor: undefined } : {}),
       }))))
     }
