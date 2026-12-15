@@ -788,6 +788,29 @@ test('a large new suffix neither turns a prefix hit cold nor counts toward a mis
     prices: ['0.234', '0.234', '0.234'], results: ['kept', 'cold', 'cold'] })
 })
 
+test('a ping that writes the cache again counts as its renewal, at the price of the write', async ($, on) => {
+  const files = savingsFiles(on)
+  const start = USAGE_NOW + 5_000
+  const env = savingsSession(on, { isOn: true, cache: { ttl: '1h', expiresAt: start + 3 * MIN, isWarm: true, recacheTokens: 300_000 } })
+  const transcript = new Map<string, unknown>()
+  mockConversationState(on)(transcript)
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: CACHE_WRITE } }))
+  await $.session.start(restartStart)
+  env.at(start)
+  await savingsMeasure($)
+  await files.firstWrite
+  const kept = transcript.get('keptCache')
+  env.at(start + 5 * MIN)
+  await savingsStart($, 'return-after-miss')
+  await savingsStep($, 'return-after-miss')
+  expect({ kept, events: files.events() }).toMatchObject({
+    kept: { expiresAt: start + 60 * MIN, stretch: { pings: 1, renewals: 1, plannedExpiry: start + 60 * MIN } },
+    events: [{ kind: 'ping', held: false, sent: true, usage: { write: 276_132 } }, { kind: 'return', result: 'kept', pings: 1, renewals: 1, saved: 300_000, usd: 2.34 }],
+  })
+  expect((kept as KeptCache).stretch?.stopped).toBeUndefined()
+  expect(files.events()[1]?.pingUsd).toBeGreaterThan(2)
+})
+
 test('a cache hit after a restart and an unanswered fork earns no credit', async ($, on) => {
   const files = savingsFiles(on)
   const env = savingsSession(on, { isOn: true })
@@ -1333,7 +1356,7 @@ test('a hot reload keeps the live map instead of replaying the kept cards', asyn
 })
 
 for (const keepWarm of [false, true]) {
-  test(keepWarm ? 'a kept expiry plans one ping and a miss stops it' : 'the row shows the kept expiry until the engine reports a cache', async ($, on) => {
+  test(keepWarm ? 'a kept expiry plans one ping and a failure stops it' : 'the row shows the kept expiry until the engine reports a cache', async ($, on) => {
     const clock = mock.clock(on, { now: NOW })
     on('command.register', () => ({ value: { command: 'cockpit' } }))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -1350,7 +1373,8 @@ for (const keepWarm of [false, true]) {
     const pings: number[] = []
     on('model.fork', () => {
       pings.push(clock.now())
-      return { value: { isAnswered: true as const, text: 'ok', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 25_000, cache_read_input_tokens: 0 } } }
+      const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+      return { value: { isAnswered: false as const, reason: 'api-error' as const, status: 529, error: 'overloaded' as const, usage } }
     })
     let kept: unknown = { ttl: '1h', expiresAt, requestAt: expiresAt - 60 * MIN, tokens: 25_000 }
     on('state.get', async (_, e, next) => e.plugin === 'cockpit' && e.key === 'keptCache'
@@ -1582,7 +1606,7 @@ test('the drawings stay the same through the redraws of one minute, so the deskt
 })
 
 // Thirteen simulated hours of 5-second ticks take a few seconds.
-test('keep warm: off by default, one switch for the computer, pings an idle session before expiry, stops after 8 idle hours or a miss', { timeoutMs: 30_000 }, async ($, on) => {
+test('keep warm: off by default, one switch for the computer, pings an idle session before expiry, stops after 8 idle hours or two misses in a row', { timeoutMs: 30_000 }, async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const store = new Map<string, unknown>()
   const forks: number[] = []
@@ -1686,13 +1710,30 @@ test('keep warm: off by default, one switch for the computer, pings an idle sess
   expect(forks.length).toBe(2)
   expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
 
-  // A ping that misses the cache stops keep warm for the session; the next idle stretch stays stopped.
+  // A ping that misses writes the cache again and keep warm carries on; one that holds clears the miss.
   forks.length = 0
   read = 0
   await turn('t3')
+  const missedFrom = clock.now()
+  await hours(1)
+  const renewed = await pane()
+  expect(renewed.cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
+  expect(renewed.note).toMatch(/ · renewed 1×$/)
+  read = 300_000
+  await hours(1)
+  read = 0
+  await hours(1)
+  expect(forks.map(t => (t - missedFrom) / MIN)).toEqual([57, 114, 171])
+  expect((await pane()).cache).toMatch(/^until \d\d:\d\d · renews \d\d:\d\d$/)
+
+  // A second miss in a row stops it, also when a turn came between; the next idle stretch stays stopped.
+  await turn('t3a')
   await hours(2)
-  expect(forks.length).toBe(1)
-  expect((await pane()).cache).toMatch(/ · keep warm: stopped after a ping missed the cache$/)
+  expect(forks.length).toBe(4)
+  expect((await pane()).cache).toMatch(/ · keep warm: stopped after two pings in a row missed the cache$/)
+  await turn('t3b')
+  await hours(2)
+  expect(forks.length).toBe(4)
 
   // A ping that fails stops keep warm with its reason, and the toast warns of the expiry; the switch gives it a fresh try.
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })

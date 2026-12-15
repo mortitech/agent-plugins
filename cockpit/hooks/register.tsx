@@ -1047,19 +1047,22 @@ async function ping($: EngineInterface, generation: number, expiry: number, g: G
     const held = !aborted && u !== undefined && pingHeld(u)
     if (base) event = pingEvent(base, ttl, u, held, sent)
     if (!isCurrent(generation)) return
-    const expired = held ? start + LIFETIME[ttl] : undefined
-    const stopped = held || waiting || aborted ? undefined : u && u.cache_creation_input_tokens > 0
-      ? 'stopped after a ping missed the cache'
+    // A ping that misses writes the conversation to the cache again, which renews it too. Two in a row: pings don't help here.
+    const missed = !held && !aborted && u !== undefined && u.cache_creation_input_tokens > 0
+    const renewed = held || (missed && !marked.missed)
+    const expired = renewed ? start + LIFETIME[ttl] : undefined
+    const stopped = renewed || waiting || aborted ? undefined : missed
+      ? 'stopped after two pings in a row missed the cache'
       : `stopped after a ping failed${r.isAnswered ? '' : ` (${r.reason})`}`
     const w = await updateFor(generation, guard => update($, warm, guard(w => w.idleSince !== marked.idleSince ? w : ({ ...w,
       ...(expired !== undefined && !w.busy ? { pings: w.pings + 1, warmUntil: expired } : {}),
-      ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
+      ...(held || missed ? { missed } : {}), ...(waiting ? { waitingForTurn: true as const } : {}), ...(stopped ? { stopped } : {}),
     }))))
     if (!w) return
     if (idleSince === undefined) return
     const cost = event?.usd
     const takePing = (s?: Stretch): Stretch => ({ idleSince, pings: (s?.renewals === undefined ? 0 : s.pings) + Number(sent),
-      renewals: (s?.renewals ?? 0) + Number(sent && held),
+      renewals: (s?.renewals ?? 0) + Number(sent && renewed),
       pingUsd: cost === undefined ? s?.pingUsd : (s?.pingUsd ?? 0) + cost,
       plannedExpiry: stopped || waiting ? undefined : expired ?? s?.plannedExpiry, stopped: stopped ?? s?.stopped, why: s?.why })
     await changeStretch($, generation, start, saved => {
@@ -1081,7 +1084,7 @@ async function setKeepWarm($: EngineInterface, generation: number, isOn: boolean
   await $.store.set(SWITCH, isOn)
   await updateFor(generation, guard => update($, keepWarm, guard(() => isOn)))
   if (isOn) {
-    await updateFor(generation, guard => update($, warm, guard(({ stopped: _, ...w }) => w)))
+    await updateFor(generation, guard => update($, warm, guard(({ stopped: _, missed: _missed, ...w }) => w)))
     await changeStretch($, generation, await $.clock.now(), saved => saved.stretch?.stopped
       ? { ...saved, stretch: { ...saved.stretch, stopped: undefined } } : undefined)
   }

@@ -556,7 +556,7 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(warmPlan(big, idle, undefined, NOW + 43 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
   expect(warmPlan(big, { ...idle, idleSince: NOW - 8 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 8 idle hours' })
   expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 1 idle hour' })
-  expect(warmPlan(big, { ...idle, stopped: 'stopped after a ping missed the cache' }, undefined, NOW)).toEqual({ why: 'stopped after a ping missed the cache' })
+  expect(warmPlan(big, { ...idle, stopped: 'stopped after two pings in a row missed the cache' }, undefined, NOW)).toEqual({ why: 'stopped after two pings in a row missed the cache' })
 
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 400 })).toBe(true)
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 3_000, cache_creation_input_tokens: 297_000 })).toBe(false)
