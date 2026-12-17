@@ -231,9 +231,23 @@ const estimate = (n?: number) => n === undefined ? '' : ` (list est. ${estimated
 const exact = (n: number) => n.toLocaleString('en-US')
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
-const money = (n: number) => n >= 0.005
-// A net under a cent either way: neither a saving nor a loss.
-const even = (n: number) => Math.abs(n) < 0.005
+// The words under the Keep warm switch, one rule per outcome.
+// Line 1, this session's newest long break (an idle stretch longer than the cache's lifetime):
+//   kept, a ping renewed it          → kept warm by N pings ($cost) · <net>
+//   kept, pings sent, none renewed   → stayed warm without a confirmed renewal · N pings ($cost)
+//   kept, no ping                    → stayed warm without pings
+//   compacted, the cache still read  → rewritten after a compaction [· N pings ($cost)]
+//   cold, or compacted reading none  → went cold: <cause> [· N pings ($cost)]
+// Line 2, the week on this computer  → R of B long breaks kept warm · <money>, R the breaks a ping renewed
+//   a ping or saving without prices  → no money: the total would be incomplete
+//   no saving yet                    → pings cost $P, nothing saved yet ("so far" before any break; nothing under a cent)
+//   otherwise                        → <net>, a loss as "pings cost $P, saved only $S"
+// <net>, saving minus ping costs: within a cent of even (rounding could show either sign) → about even after ping costs;
+//   above → saved about $N after ping costs; below → the line's loss words. Never a negative saving or "$0.00".
+function net(saved: number, pings: number, loss: string) {
+  const n = saved - pings
+  return Math.abs(n) < 0.01 ? 'about even after ping costs' : n > 0 ? `saved about ${estimatedUsd(n)} after ping costs` : loss
+}
 // A break's length: 45 min, 2 h 10 min, 44 h.
 function away(min: number) {
   const m = Math.round(min)
@@ -247,7 +261,7 @@ function coldWords(b: Break) {
     case 'stopped': return b.why ? b.why.replace(pausedFor(''), 'paused after ') : 'paused'
     case 'small': return NOT_WORTH_A_PING
     case 'cap': return `past the ${IDLE_CAP[b.ttl ?? '1h'] / 3_600_000}-hour limit`
-    case 'asleep-or-closed': return 'the planned ping never ran (likely sleep or Claude Code closed)'
+    case 'asleep-or-closed': return "the cache wasn't renewed in time (likely sleep or Claude Code closed)"
     case 'prefix-changed': return 'the conversation or its settings changed'
     default: return 'reason unknown'
   }
@@ -258,11 +272,10 @@ function breakLine(b: Break) {
   const parts = [`Last break: ${away(b.idleMin)} away`]
   if (b.result === 'kept' && b.renewals > 0) {
     parts.push(`kept warm by ${pingCost(b)}`)
-    const net = b.usd === undefined ? undefined : b.usd - (b.pingUsd ?? 0)
-    if (net !== undefined) parts.push(money(net) ? `saved about ${estimatedUsd(net)} after ping costs` : even(net) ? 'about even after ping costs' : 'pings cost more than they saved')
+    if (b.usd !== undefined) parts.push(net(b.usd, b.pingUsd ?? 0, 'pings cost more than they saved'))
   } else {
     // A compaction rewrites the conversation; with nothing read from the cache, it had gone cold before.
-    parts.push(b.result === 'kept' ? (b.pings > 0 ? 'stayed warm on its own' : 'stayed warm without pings') : b.result === 'compacted' && !b.cause ? 'rewritten after a compaction' : `went cold: ${coldWords(b)}`)
+    parts.push(b.result === 'kept' ? (b.pings > 0 ? 'stayed warm without a confirmed renewal' : 'stayed warm without pings') : b.result === 'compacted' && !b.cause ? 'rewritten after a compaction' : `went cold: ${coldWords(b)}`)
     if (b.pings > 0) parts.push(pingCost(b))
   }
   return parts.join(' · ')
@@ -270,13 +283,10 @@ function breakLine(b: Break) {
 
 function weekLine(s: Totals, breaks: number) {
   const pings = s.pingUsd ?? 0
-  const net = (s.savedUsd ?? 0) - pings
-  // A model without list prices leaves any dollar total incomplete, so the line gives none.
+  const saved = s.savedUsd ?? 0
   const cost = s.unpriced ? ''
-    : !s.savedCount ? (money(pings) ? `pings cost ${estimatedUsd(pings)}${breaks ? ', nothing saved yet' : ' so far'}` : '')
-    : money(net) ? `saved about ${estimatedUsd(net)} after ping costs`
-    : even(net) ? 'about even after ping costs'
-    : `pings cost ${estimatedUsd(pings)}, saved only ${estimatedUsd(s.savedUsd ?? 0)}`
+    : !s.savedCount ? (pings >= 0.005 ? `pings cost ${estimatedUsd(pings)}${breaks ? ', nothing saved yet' : ' so far'}` : '')
+    : net(saved, pings, `pings cost ${estimatedUsd(pings)}, saved only ${estimatedUsd(saved)}`)
   const parts = [...(breaks ? [`${s.savedCount} of ${plural(breaks, 'long break')} kept warm`] : []), ...(cost ? [cost] : [])]
   return parts.length ? `This week: ${parts.join(' · ')}` : ''
 }
