@@ -233,14 +233,15 @@ const exact = (n: number) => n.toLocaleString('en-US')
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 // The words under the Keep warm switch, one rule per outcome.
 // Line 1, this session's newest long break (an idle stretch longer than the cache's lifetime):
-//   kept, a ping renewed it          → kept warm by N pings ($cost) · <net>
+//   kept, every ping renewed it      → kept warm by N pings ($cost) · <net>
+//   kept, R of N pings renewed it    → kept warm by R of N pings ($cost) · <net>, the cost of all N
 //   kept, pings sent, none renewed   → stayed warm without a confirmed renewal · N pings ($cost)
 //   kept, no ping                    → stayed warm without pings
 //   compacted, the cache still read  → rewritten after a compaction [· N pings ($cost)]
 //   cold, or compacted reading none  → went cold: <cause> [· N pings ($cost)]
 // Line 2, the week on this computer  → R of B long breaks kept warm · <money>, R the breaks a ping renewed
 //   a ping or saving without prices  → no money: the total would be incomplete
-//   no saving yet                    → pings cost $P, nothing saved yet ("so far" before any break; nothing under a cent)
+//   no saving yet                    → pings cost $P, nothing saved yet ("so far" before any break; nothing that rounds to $0.00)
 //   otherwise                        → <net>, a loss as "pings cost $P, saved only $S"
 // <net>, saving minus ping costs: within a cent of even (rounding could show either sign) → about even after ping costs;
 //   above → saved about $N after ping costs; below → the line's loss words. Never a negative saving or "$0.00".
@@ -271,7 +272,7 @@ const pingCost = (b: Break) => b.pings > 0 ? `${plural(b.pings, 'ping')}${b.ping
 function breakLine(b: Break) {
   const parts = [`Last break: ${away(b.idleMin)} away`]
   if (b.result === 'kept' && b.renewals > 0) {
-    parts.push(`kept warm by ${pingCost(b)}`)
+    parts.push(`kept warm by ${b.renewals < b.pings ? `${b.renewals} of ` : ''}${pingCost(b)}`)
     if (b.usd !== undefined) parts.push(net(b.usd, b.pingUsd ?? 0, 'pings cost more than they saved'))
   } else {
     // A compaction rewrites the conversation; with nothing read from the cache, it had gone cold before.

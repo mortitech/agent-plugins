@@ -159,6 +159,9 @@ test("the lines under the switch say what this session's last break did and what
   const near = returnEvent({ ...BASE, id: 'one/near/return' }, { ...stretch, tokens: 79_000, pings: 1, renewals: 1, pingUsd: 0.62206 }, use)
   expect(lines([pingEvent({ ...BASE, id: 'near/ping' }, '1h', { ...split, input_tokens: 141_715 }, true), near]).map(l => l.split(' · ').at(-1)))
     .toEqual(['about even after ping costs', 'about even after ping costs'])
+  // Only the pings that renewed it kept it warm; every ping's cost counts.
+  const partly = returnEvent({ ...BASE, id: 'one/partly/return' }, { ...stretch, pings: 2, renewals: 1, pingUsd: 0.03 }, use)
+  expect(lines([partly])[0]).toBe('Last break: 1 h 30 min away · kept warm by 1 of 2 pings ($0.03) · saved about $0.59 after ping costs')
   const failed = returnEvent({ ...BASE, id: 'one/failed/return' }, { ...stretch, pings: 1, renewals: 0, pingUsd: 0.02 }, use)
   expect(lines([failed])[0]).toBe('Last break: 1 h 30 min away · stayed warm without a confirmed renewal · 1 ping ($0.02)')
   // A break older than the 30 days kept is not shown, even before a write prunes it.
