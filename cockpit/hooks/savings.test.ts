@@ -67,10 +67,10 @@ test('day totals deduct pings in a cold stretch, give no credit without pings, a
   const prev = NOW - 24 * 60 * MIN
   const cold = returnEvent({ ...BASE, at: prev, id: 'cold' }, { ...stretch, idleSince: prev - 90 * MIN, stopped: 'fork missed', pingUsd: 0.05 }, { ...split, cache_read_input_tokens: 0 })
   const ping = pingEvent({ ...BASE, at: prev, id: 'ping' }, '1h', split, false)
-  const noPings = returnEvent({ ...BASE, id: 'kept without pings' }, { ...stretch, pings: 0 }, use)
+  const noPings = returnEvent({ ...BASE, id: 'one/kept/return' }, { ...stretch, pings: 0 }, use)
   expect(returnEvent(BASE, { ...stretch, renewals: 0 }, use)).toMatchObject({ result: 'kept', pings: 1, saved: 0 })
   const days = [cold, ping, noPings,
-    { ...BASE, kind: 'reuse' as const, agent: 'one', family: 'codex' as const, cacheRead: 500, cacheWrite: 0 },
+    { ...BASE, id: 'one/reuse', kind: 'reuse' as const, agent: 'one', family: 'codex' as const, cacheRead: 500, cacheWrite: 0 },
     inTurnEvent({ ...BASE, id: 'step', model: 'other-model' }, 62 * MIN, '1h', { ...use, cache_read_input_tokens: 0 }, 80_000),
     returnEvent({ ...BASE, id: 'old', at: NOW - 30 * 24 * 60 * MIN }, stretch, use),
   ].reduce<Savings>((days, event) => updateSavings(days, event, NOW) ?? days, {})
@@ -89,14 +89,14 @@ test('day totals deduct pings in a cold stretch, give no credit without pings, a
 test('the report includes compaction writes on an older stored day and in the total', () => {
   const day = dayKey(NOW)
   const old = { saved: 0, missed: 42, reuse: 0, kept: 0, cold: 1, inTurn: 0, pings: 0, reused: 0,
-    savedCount: 0, missedCount: 1, causes: { unknown: 1 }, ids: ['older'] }
-  const days = updateSavings({ [day]: old }, { ...BASE, kind: 'return', result: 'compacted', written: 103_507, usd: 0.8073546,
+    savedCount: 0, missedCount: 1, causes: { unknown: 1 }, ids: ['one/older/return'] }
+  const days = updateSavings({ [day]: old }, { ...BASE, id: 'one/turn/return', kind: 'return', result: 'compacted', written: 103_507, usd: 0.8073546,
     usage: { input: 10, read: 0, write: 103_507, output: 5 }, idleMin: 71, pings: 0, renewals: 0 }, NOW) ?? {}
   const report = savingsReport(days, NOW).split('\n')
   expect(report.find(row => row.startsWith(day))).toContain('after compaction 103,507 tok (list est. $0.81)')
   expect(report.at(-1)).toContain('after compaction 103,507 tok (list est. $0.81)')
   expect(report.filter(row => row.includes('after compaction'))).toHaveLength(2)
-  expect(days[day]).toMatchObject({ ...old, ids: ['older', BASE.id], compacted: 103_507, compactedCount: 1, compactedUsd: 0.8073546 })
+  expect(days[day]).toMatchObject({ ...old, ids: ['one/older/return', 'one/turn/return'], compacted: 103_507, compactedCount: 1, compactedUsd: 0.8073546 })
   expect(savingsLines(days, NOW, 'one')).toEqual(['Last break: 1 h 11 min away · rewritten after a compaction', 'This week: 0 of 2 long breaks kept warm'])
 })
 
@@ -120,7 +120,7 @@ test("the lines under the switch say what this session's last break did and what
   const cold = { ...use, cache_read_input_tokens: 0, cache_creation_input_tokens: 80_000 }
   const at = (min: number) => NOW + min * MIN
   const ping = pingEvent({ ...BASE, id: 'ping', at: at(-60) }, '1h', split, true)
-  const kept = returnEvent(BASE, { ...stretch, pings: 2, renewals: 2, pingUsd: 0.14 }, use)
+  const kept = returnEvent({ ...BASE, id: 'one/kept/return' }, { ...stretch, pings: 2, renewals: 2, pingUsd: 0.14 }, use)
   const lines = (events: Parameters<typeof updateSavings>[1][], session = 'one') =>
     savingsLines(events.reduce<Savings>((days, event) => updateSavings(days, event, at(5)) ?? days, {}), at(5), session)
   expect(lines([ping, kept])).toEqual([
@@ -128,24 +128,35 @@ test("the lines under the switch say what this session's last break did and what
     'This week: 1 of 1 long break kept warm · saved about $0.57 after ping costs',
   ])
   // A later break of this session replaces it; another session's break counts in the week only.
-  const capped = returnEvent({ ...BASE, id: 'capped', at: at(1) }, { ...stretch, idleSince: at(1 - 44 * 60), pings: 3, renewals: 3, pingUsd: 0.18 }, cold)
-  const other = returnEvent({ ...BASE, id: 'other', session: 'two', at: at(2) }, { ...stretch, isOn: false, pings: 0 }, cold)
+  const capped = returnEvent({ ...BASE, id: 'one/capped/return', at: at(1) }, { ...stretch, idleSince: at(1 - 44 * 60), pings: 3, renewals: 3, pingUsd: 0.18 }, cold)
+  const other = returnEvent({ ...BASE, id: 'two/other/return', session: 'two', at: at(2) }, { ...stretch, isOn: false, pings: 0 }, cold)
   expect(lines([ping, kept, capped, other])).toEqual([
     'Last break: 44 h away · went cold: past the 16-hour limit · 3 pings ($0.18)',
     'This week: 1 of 3 long breaks kept warm · saved about $0.57 after ping costs',
   ])
   expect(lines([ping, kept, capped, other], 'two')[0]).toBe('Last break: 1 h 32 min away · went cold: Keep warm was off')
-  const paused = returnEvent(BASE, { ...stretch, idleSince: at(-45), stopped: pausedFor('two missed pings'), pingUsd: 0.06 }, cold)
+  const paused = returnEvent({ ...BASE, id: 'one/paused/return' }, { ...stretch, idleSince: at(-45), stopped: pausedFor('two missed pings'), pingUsd: 0.06 }, cold)
   expect(lines([ping, paused])).toEqual([
     'Last break: 45 min away · went cold: paused after two missed pings · 1 ping ($0.06)',
     'This week: 0 of 1 long break kept warm · pings cost $0.06, nothing saved yet',
   ])
   expect(lines([ping])).toEqual(['This week: pings cost $0.06 so far'])
-  const costly = returnEvent(BASE, { ...stretch, tokens: 5_000, pings: 9, renewals: 9, pingUsd: 0.7 }, use)
+  const costly = returnEvent({ ...BASE, id: 'one/costly/return' }, { ...stretch, tokens: 5_000, pings: 9, renewals: 9, pingUsd: 0.7 }, use)
   expect(lines([ping, costly])).toEqual([
     'Last break: 1 h 30 min away · kept warm by 9 pings ($0.70) · pings cost more than they saved',
     'This week: 1 of 1 long break kept warm · pings cost $0.06, saved only $0.04',
   ])
-  const unpriced = returnEvent({ ...BASE, model: 'other-model' }, { ...stretch, renewals: 1 }, use)
+  const unpriced = returnEvent({ ...BASE, id: 'one/unpriced/return', model: 'other-model' }, { ...stretch, renewals: 1 }, use)
   expect(lines([unpriced])).toEqual(['Last break: 1 h 30 min away · kept warm by 1 ping', 'This week: 1 of 1 long break kept warm'])
+  // A ping on a model without prices leaves the week's dollars incomplete: the line gives none.
+  const unpricedPing = pingEvent({ ...BASE, id: 'two/ping', session: 'two', model: 'other-model' }, '1h', split, true)
+  expect(lines([ping, kept, unpricedPing])[1]).toBe('This week: 1 of 1 long break kept warm')
+  const even = returnEvent({ ...BASE, id: 'one/even/return' }, { ...stretch, pings: 1, renewals: 1, pingUsd: 0.62 }, use)
+  expect(lines([even])[0]).toBe('Last break: 1 h 30 min away · kept warm by 1 ping ($0.62) · about even after ping costs')
+  const small = returnEvent({ ...BASE, id: 'one/small/return' }, { ...stretch, tokens: 7_130, pings: 1, renewals: 1 }, use)
+  expect(lines([ping, small])[1]).toBe('This week: 1 of 1 long break kept warm · about even after ping costs')
+  const failed = returnEvent({ ...BASE, id: 'one/failed/return' }, { ...stretch, pings: 1, renewals: 0, pingUsd: 0.02 }, use)
+  expect(lines([failed])[0]).toBe('Last break: 1 h 30 min away · stayed warm on its own · 1 ping ($0.02)')
+  // A break older than the 30 days kept is not shown, even before a write prunes it.
+  expect(savingsLines(updateSavings({}, kept, NOW) ?? {}, NOW + 31 * 24 * 60 * MIN, 'one')).toEqual([])
 })

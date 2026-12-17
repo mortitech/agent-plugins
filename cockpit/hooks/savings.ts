@@ -82,7 +82,7 @@ export type Totals = {
   saved: number; missed: number; reuse: number
   savedUsd?: number; pingUsd?: number; missedUsd?: number; reuseUsd?: number
   kept: number; cold: number; inTurn: number; pings: number; reused: number; savedCount: number; missedCount: number
-  compacted?: number; compactedUsd?: number; compactedCount?: number; noCacheRead?: number; compactedReturns?: number
+  compacted?: number; compactedUsd?: number; compactedCount?: number; noCacheRead?: number; unpriced?: number
   causes: Partial<Record<Cause, number>>
 }
 // Each session's newest long break of the day, for the line under the switch.
@@ -103,6 +103,7 @@ function addEvent(day: Day, event: SavingsEvent) {
   day.ids.push(event.id)
   if (event.kind === 'ping') {
     if (event.sent) day.pings++
+    if (event.sent && event.usd === undefined) day.unpriced = (day.unpriced ?? 0) + 1
     day.pingUsd = addUsd(day.pingUsd, event.usd)
   } else if (event.kind === 'reuse') {
     day.reused++
@@ -127,12 +128,12 @@ function addEvent(day: Day, event: SavingsEvent) {
       day.compacted = (day.compacted ?? 0) + event.written
       day.compactedUsd = addUsd(day.compactedUsd, event.usd)
       day.compactedCount = (day.compactedCount ?? 0) + 1
-      if (event.kind === 'return') day.compactedReturns = (day.compactedReturns ?? 0) + 1
       if (event.cause) day.noCacheRead = (day.noCacheRead ?? 0) + 1
     } else if (event.kind === 'return' && event.saved) {
       day.savedCount++
       day.saved += event.saved
       day.savedUsd = addUsd(day.savedUsd, event.usd)
+      if (event.usd === undefined) day.unpriced = (day.unpriced ?? 0) + 1
     }
   }
 }
@@ -218,7 +219,7 @@ function sum(days: Totals[]) {
   const total = blank()
   for (const day of days) {
     for (const key of ['saved', 'missed', 'reuse', 'kept', 'cold', 'inTurn', 'savedCount', 'missedCount', 'pings', 'reused'] as const) total[key] += day[key]
-    for (const key of ['compacted', 'compactedCount', 'noCacheRead', 'compactedReturns'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
+    for (const key of ['compacted', 'compactedCount', 'noCacheRead', 'unpriced'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
     for (const key of ['savedUsd', 'missedUsd', 'reuseUsd', 'pingUsd', 'compactedUsd'] as const) total[key] = addUsd(total[key], day[key])
     for (const cause of CAUSES) if (day.causes[cause]) total.causes[cause] = (total.causes[cause] ?? 0) + day.causes[cause]
   }
@@ -231,6 +232,8 @@ const exact = (n: number) => n.toLocaleString('en-US')
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 const money = (n: number) => n >= 0.005
+// A net under a cent either way: neither a saving nor a loss.
+const even = (n: number) => Math.abs(n) < 0.005
 // A break's length: 45 min, 2 h 10 min, 44 h.
 function away(min: number) {
   const m = Math.round(min)
@@ -244,8 +247,8 @@ function coldWords(b: Break) {
     case 'stopped': return b.why ? b.why.replace(pausedFor(''), 'paused after ') : 'paused'
     case 'small': return NOT_WORTH_A_PING
     case 'cap': return `past the ${IDLE_CAP[b.ttl ?? '1h'] / 3_600_000}-hour limit`
-    case 'asleep-or-closed': return 'Claude Code was closed or the computer slept'
-    case 'prefix-changed': return 'the model, tools or settings changed'
+    case 'asleep-or-closed': return 'the planned ping never ran (likely sleep or Claude Code closed)'
+    case 'prefix-changed': return 'the conversation or its settings changed'
     default: return 'reason unknown'
   }
 }
@@ -256,23 +259,24 @@ function breakLine(b: Break) {
   if (b.result === 'kept' && b.renewals > 0) {
     parts.push(`kept warm by ${pingCost(b)}`)
     const net = b.usd === undefined ? undefined : b.usd - (b.pingUsd ?? 0)
-    if (net !== undefined) parts.push(money(net) ? `saved about ${estimatedUsd(net)} after ping costs` : 'pings cost more than they saved')
+    if (net !== undefined) parts.push(money(net) ? `saved about ${estimatedUsd(net)} after ping costs` : even(net) ? 'about even after ping costs' : 'pings cost more than they saved')
   } else {
     // A compaction rewrites the conversation; with nothing read from the cache, it had gone cold before.
-    parts.push(b.result === 'kept' ? 'stayed warm without pings' : b.result === 'compacted' && !b.cause ? 'rewritten after a compaction' : `went cold: ${coldWords(b)}`)
+    parts.push(b.result === 'kept' ? (b.pings > 0 ? 'stayed warm on its own' : 'stayed warm without pings') : b.result === 'compacted' && !b.cause ? 'rewritten after a compaction' : `went cold: ${coldWords(b)}`)
     if (b.pings > 0) parts.push(pingCost(b))
   }
   return parts.join(' · ')
 }
 
-function weekLine(s: Totals) {
-  const breaks = s.kept + s.cold + (s.compactedReturns ?? 0)
+function weekLine(s: Totals, breaks: number) {
   const pings = s.pingUsd ?? 0
   const net = (s.savedUsd ?? 0) - pings
-  const cost = !s.savedCount ? (money(pings) ? `pings cost ${estimatedUsd(pings)}${breaks ? ', nothing saved yet' : ' so far'}` : '')
-    : s.savedUsd === undefined ? ''
+  // A model without list prices leaves any dollar total incomplete, so the line gives none.
+  const cost = s.unpriced ? ''
+    : !s.savedCount ? (money(pings) ? `pings cost ${estimatedUsd(pings)}${breaks ? ', nothing saved yet' : ' so far'}` : '')
     : money(net) ? `saved about ${estimatedUsd(net)} after ping costs`
-    : `pings cost ${estimatedUsd(pings)}, saved only ${estimatedUsd(s.savedUsd)}`
+    : even(net) ? 'about even after ping costs'
+    : `pings cost ${estimatedUsd(pings)}, saved only ${estimatedUsd(s.savedUsd ?? 0)}`
   const parts = [...(breaks ? [`${s.savedCount} of ${plural(breaks, 'long break')} kept warm`] : []), ...(cost ? [cost] : [])]
   return parts.length ? `This week: ${parts.join(' · ')}` : ''
 }
@@ -281,9 +285,11 @@ function weekLine(s: Totals) {
 export function savingsLines(days: Savings, now: number, session?: string) {
   const monday = dayKey(now, -((new Date(now).getDay() + 6) % 7))
   const week = Object.entries(days).filter(([day]) => day >= monday && day <= dayKey(now)).map(([, value]) => value)
-  const last = session === undefined ? undefined : Object.values(days).flatMap(day => day.breaks?.[session] ?? [])
-    .reduce<Break | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined)
-  return [...(last ? [breakLine(last)] : []), weekLine(sum(week))].filter(Boolean)
+  // Each return event's id ends in /return, also in day records older than the per-session breaks.
+  const breaks = week.reduce((n, day) => n + day.ids.filter(id => id.endsWith('/return')).length, 0)
+  const last = session === undefined ? undefined : Object.entries(days).filter(([day]) => day >= dayKey(now, -29))
+    .flatMap(([, day]) => day.breaks?.[session] ?? []).reduce<Break | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined)
+  return [...(last ? [breakLine(last)] : []), weekLine(sum(week), breaks)].filter(Boolean)
 }
 
 export function savingsReport(days: Savings, now: number) {
