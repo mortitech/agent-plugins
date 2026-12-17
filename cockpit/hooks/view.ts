@@ -108,6 +108,7 @@ const LEAD = { '1h': 3 * MINUTE, '5m': MINUTE }
 export const IDLE_CAP = { '1h': 16 * 60 * MINUTE, '5m': 60 * MINUTE }
 export const MIN_CONTEXT = 20_000
 export const pausedFor = (why: string) => `paused until your next message: ${why}`
+export const NOT_WORTH_A_PING = `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping`
 
 // When the cache expires. The latest request decides: the engine's figure, or a ping's while no later request has been answered.
 // The engine gives no expiry when its last request cached nothing. That is the later one too, as a ping needs a warm cache.
@@ -127,7 +128,7 @@ export function warmPlan(cache: CacheFigures | null, w: Warm, contextTokens: num
   if (w.waitingForTurn || w.idleSince === undefined) return { why: 'starts after Claude replies' }
   const expiry = warmExpiry(cache, w)
   if (cache === null || expiry === undefined || expiry <= now) return { why: COLD }
-  if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping` }
+  if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: NOT_WORTH_A_PING }
   const at = expiry - LEAD[cache.ttl]
   if (at - w.idleSince >= IDLE_CAP[cache.ttl]) return { why: pausedFor(cache.ttl === '1h' ? '16 idle hours' : '1 idle hour') }
   return { at, expiry }

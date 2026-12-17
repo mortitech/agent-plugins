@@ -9,7 +9,7 @@ import { COLORS, glyphBar, sessionBody } from './rows'
 import { antigravityModel, findRuns, outputKey, parseLaunchers, stem, UUID } from './shell'
 import type { Found, Launchers, Shell } from './shell'
 import { readSaving, requestUsd, usageTotals } from './prices'
-import { inTurnEvent, pingEvent, recordSavings, returnEvent, savingsLine, savingsReport, savingsValue } from './savings'
+import { inTurnEvent, pingEvent, recordSavings, returnEvent, savingsLines, savingsReport, savingsValue } from './savings'
 import {
   agentParts,
   agentExpiry,
@@ -1502,7 +1502,8 @@ export const register: Register = (on, options) => {
     const w = await read($, warm)
     const isOn = await read($, keepWarm)
     const kept = keptCache(g?.cache ?? null, w)
-    const savedLine = savingsLine(savingsValue(await $.store.get('savings').catch(() => undefined)), now, e.props.bodyColumns)
+    const savedLines = savingsLines(savingsValue(await $.store.get('savings').catch(() => undefined)), now,
+      await $.session.id().catch(() => undefined))
     const plan = planWarm(g, w, now)
     const renewal: Renewal = { isOn, ...(isOn && 'at' in plan ? { at: plan.at } : {}), ...(isOn && 'why' in plan ? { why: plan.why } : {}) }
     const figures: SessionProps = {
@@ -1677,7 +1678,8 @@ export const register: Register = (on, options) => {
               </Button>
             )}
           </Box>
-          {savedLine && <Text dimColor wrap="truncate-end">{savedLine}</Text>}
+          {/* They wrap: in a narrow pane the end of each line, the money or the reason, is what matters. */}
+          {savedLines.map(line => <Text dimColor wrap="wrap">{line}</Text>)}
           {e.surface === 'desktop' && 'Client' in els && !faulted.has('gauges') ? (
             <els.Client key="gauges" module="./gauges.tsx" props={figures} width="100%" />
           ) : (

@@ -1,7 +1,7 @@
 import type { EngineInterface, ModelUsage, PromptCacheMissCause, TurnUsage } from 'claude-code'
 import type { CacheFigures, ReturnStretch, TokenTotals } from '../types'
 import { estimatedUsd, readSaving, requestUsd, usageTotals, writePremium, writeTokens } from './prices'
-import { IDLE_CAP, MIN_CONTEXT, tokens } from './view'
+import { IDLE_CAP, MIN_CONTEXT, NOT_WORTH_A_PING, pausedFor } from './view'
 
 type Tier = CacheFigures['ttl']
 type Usage = ModelUsage & Partial<TurnUsage>
@@ -82,10 +82,12 @@ export type Totals = {
   saved: number; missed: number; reuse: number
   savedUsd?: number; pingUsd?: number; missedUsd?: number; reuseUsd?: number
   kept: number; cold: number; inTurn: number; pings: number; reused: number; savedCount: number; missedCount: number
-  compacted?: number; compactedUsd?: number; compactedCount?: number; noCacheRead?: number
+  compacted?: number; compactedUsd?: number; compactedCount?: number; noCacheRead?: number; compactedReturns?: number
   causes: Partial<Record<Cause, number>>
 }
-type Day = Totals & { ids: string[] }
+// Each session's newest long break of the day, for the line under the switch.
+type Break = { at: number; idleMin: number; result: Outcome['result']; cause?: Cause; why?: string; ttl?: Tier; pings: number; renewals: number; pingUsd?: number; usd?: number }
+type Day = Totals & { ids: string[]; breaks?: Record<string, Break> }
 export type Savings = Record<string, Day>
 const KEY = 'savings'
 const ATTEMPTS = 16
@@ -107,6 +109,12 @@ function addEvent(day: Day, event: SavingsEvent) {
     day.reuse += event.cacheRead
     day.reuseUsd = addUsd(day.reuseUsd, event.usd)
   } else {
+    const last = event.kind === 'return' ? day.breaks?.[event.session] : undefined
+    if (event.kind === 'return' && (!last || event.at >= last.at)) {
+      const { at, idleMin, result, ttl, pings, renewals, pingUsd } = event
+      day.breaks = { ...day.breaks, [event.session]: { at, idleMin, result, ttl, pings, renewals, pingUsd,
+        ...(event.result === 'kept' ? { usd: event.usd } : { cause: event.cause, why: event.why }) } }
+    }
     if (event.kind === 'in-turn') day.inTurn++
     else if (event.result === 'kept') day.kept++
     else if (event.result === 'cold') day.cold++
@@ -119,6 +127,7 @@ function addEvent(day: Day, event: SavingsEvent) {
       day.compacted = (day.compacted ?? 0) + event.written
       day.compactedUsd = addUsd(day.compactedUsd, event.usd)
       day.compactedCount = (day.compactedCount ?? 0) + 1
+      if (event.kind === 'return') day.compactedReturns = (day.compactedReturns ?? 0) + 1
       if (event.cause) day.noCacheRead = (day.noCacheRead ?? 0) + 1
     } else if (event.kind === 'return' && event.saved) {
       day.savedCount++
@@ -209,7 +218,7 @@ function sum(days: Totals[]) {
   const total = blank()
   for (const day of days) {
     for (const key of ['saved', 'missed', 'reuse', 'kept', 'cold', 'inTurn', 'savedCount', 'missedCount', 'pings', 'reused'] as const) total[key] += day[key]
-    for (const key of ['compacted', 'compactedCount', 'noCacheRead'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
+    for (const key of ['compacted', 'compactedCount', 'noCacheRead', 'compactedReturns'] as const) total[key] = (total[key] ?? 0) + (day[key] ?? 0)
     for (const key of ['savedUsd', 'missedUsd', 'reuseUsd', 'pingUsd', 'compactedUsd'] as const) total[key] = addUsd(total[key], day[key])
     for (const cause of CAUSES) if (day.causes[cause]) total.causes[cause] = (total.causes[cause] ?? 0) + day.causes[cause]
   }
@@ -220,14 +229,61 @@ const netUsd = ({ savedUsd, pingUsd }: Totals) => addUsd(savedUsd, pingUsd === u
 const estimate = (n?: number) => n === undefined ? '' : ` (list est. ${estimatedUsd(n)})`
 const exact = (n: number) => n.toLocaleString('en-US')
 
-export function savingsLine(days: Savings, now: number, columns: number) {
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+const money = (n: number) => n >= 0.005
+// A break's length: 45 min, 2 h 10 min, 44 h.
+function away(min: number) {
+  const m = Math.round(min)
+  const h = Math.floor(m / 60)
+  return m < 60 ? `${m} min` : h >= 10 || m % 60 === 0 ? `${h} h` : `${h} h ${m % 60} min`
+}
+// Why a break went cold, in plain words.
+function coldWords(b: Break) {
+  switch (b.cause) {
+    case 'off': return 'Keep warm was off'
+    case 'stopped': return b.why ? b.why.replace(pausedFor(''), 'paused after ') : 'paused'
+    case 'small': return NOT_WORTH_A_PING
+    case 'cap': return `past the ${IDLE_CAP[b.ttl ?? '1h'] / 3_600_000}-hour limit`
+    case 'asleep-or-closed': return 'Claude Code was closed or the computer slept'
+    case 'prefix-changed': return 'the model, tools or settings changed'
+    default: return 'reason unknown'
+  }
+}
+const pingCost = (b: Break) => b.pings > 0 ? `${plural(b.pings, 'ping')}${b.pingUsd === undefined ? '' : ` (${estimatedUsd(b.pingUsd)})`}` : ''
+
+function breakLine(b: Break) {
+  const parts = [`Last break: ${away(b.idleMin)} away`]
+  if (b.result === 'kept' && b.renewals > 0) {
+    parts.push(`kept warm by ${pingCost(b)}`)
+    const net = b.usd === undefined ? undefined : b.usd - (b.pingUsd ?? 0)
+    if (net !== undefined) parts.push(money(net) ? `saved about ${estimatedUsd(net)} after ping costs` : 'pings cost more than they saved')
+  } else {
+    // A compaction rewrites the conversation; with nothing read from the cache, it had gone cold before.
+    parts.push(b.result === 'kept' ? 'stayed warm without pings' : b.result === 'compacted' && !b.cause ? 'rewritten after a compaction' : `went cold: ${coldWords(b)}`)
+    if (b.pings > 0) parts.push(pingCost(b))
+  }
+  return parts.join(' · ')
+}
+
+function weekLine(s: Totals) {
+  const breaks = s.kept + s.cold + (s.compactedReturns ?? 0)
+  const pings = s.pingUsd ?? 0
+  const net = (s.savedUsd ?? 0) - pings
+  const cost = !s.savedCount ? (money(pings) ? `pings cost ${estimatedUsd(pings)}${breaks ? ', nothing saved yet' : ' so far'}` : '')
+    : s.savedUsd === undefined ? ''
+    : money(net) ? `saved about ${estimatedUsd(net)} after ping costs`
+    : `pings cost ${estimatedUsd(pings)}, saved only ${estimatedUsd(s.savedUsd)}`
+  const parts = [...(breaks ? [`${s.savedCount} of ${plural(breaks, 'long break')} kept warm`] : []), ...(cost ? [cost] : [])]
+  return parts.length ? `This week: ${parts.join(' · ')}` : ''
+}
+
+// The two lines under the Keep warm switch: this session's last long break, and this week on this computer.
+export function savingsLines(days: Savings, now: number, session?: string) {
   const monday = dayKey(now, -((new Date(now).getDay() + 6) % 7))
   const week = Object.entries(days).filter(([day]) => day >= monday && day <= dayKey(now)).map(([, value]) => value)
-  if (!week.some(day => day.kept || day.cold || day.inTurn || day.pings || day.pingUsd)) return ''
-  const s = sum(week)
-  const compact = (n: number) => n >= 1000 ? `~${tokens(n)}` : String(n)
-  const line = `this week: saved ${compact(s.saved)} tok${estimate(netUsd(s))} · missed ${compact(s.missed)} tok${estimate(s.missedUsd)}`
-  return columns < 1 ? '' : line.length > columns ? `${line.slice(0, columns - 1)}…` : line
+  const last = session === undefined ? undefined : Object.values(days).flatMap(day => day.breaks?.[session] ?? [])
+    .reduce<Break | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined)
+  return [...(last ? [breakLine(last)] : []), weekLine(sum(week))].filter(Boolean)
 }
 
 export function savingsReport(days: Savings, now: number) {

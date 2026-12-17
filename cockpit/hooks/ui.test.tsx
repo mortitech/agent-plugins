@@ -516,7 +516,7 @@ test('a timed ping and kept return are logged, and savings is display-only in th
   on('model.fork', () => ({ value: { isAnswered: true, text: 'ok', usage: CACHE_READ } }))
   await $.session.start(restartStart)
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 36 } })
-  expect(await pane.find({ type: 'Text', text: /^this week/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /^(This week|Last break)/ })).toBeUndefined()
   env.at(USAGE_NOW + 5_000)
   await savingsMeasure($)
   await files.firstWrite
@@ -532,7 +532,9 @@ test('a timed ping and kept return are logged, and savings is display-only in th
   await savingsComplete($, 'return')
   expect(files.events()[1]).toMatchObject({ kind: 'return', result: 'kept', session: 'one', pings: 1, usd: 2.34 })
   expect(files.events()[1]?.pingUsd?.toFixed(5)).toBe('0.06012')
-  expect((await pane.find({ type: 'Text', text: /^this week.*…$/ }))?.props).toMatchObject({ dimColor: true, wrap: 'truncate-end' })
+  expect((await pane.find({ type: 'Text', text: /^Last break: \d.* away · kept warm by 1 ping \(\$0\.06\) · saved about \$2\.28 after ping costs$/ }))?.props)
+    .toMatchObject({ dimColor: true, wrap: 'wrap' })
+  expect(await pane.find({ type: 'Text', text: 'This week: 1 of 1 long break kept warm · saved about $2.28 after ping costs' })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: 'Renews an idle session\'s cache before it expires' })).toBeDefined()
   const report = await $.command.run({ command: 'cockpit', args: 'savings', origin: { kind: 'composer' }, presentation: { columns: 80, isFullscreen: false } })
   expect(env.hint()).toBe('[savings]')
@@ -3460,6 +3462,7 @@ test('a desktop gauge without Client uses strong red while the terminal uses its
           ui: { resolve: () => ({ Box, Button, Text }) },
           clock: { now: async () => NOW },
           store: { get: async () => undefined },
+          session: { id: async () => 'one' },
           state: { get: async ({ key }: { key: string }) => ({ value: key === 'gauges' ? { model: 'claude-opus-5-5', cache: null, contextTokens: 92_000, contextWindow: 100_000, limits: [] } : undefined }) },
         } as unknown as EngineInterface
         return hook(engine, e)
