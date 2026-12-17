@@ -7,7 +7,23 @@ export type CacheFigures = {
   recacheTokens?: number
 }
 
-export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number }
+export type Stretch = {
+  idleSince: number
+  pings: number
+  renewals?: number
+  pingUsd?: number
+  plannedExpiry?: number
+  stopped?: string
+  why?: string
+}
+export type KeptCache = { ttl: CacheFigures['ttl']; expiresAt?: number; requestAt: number; tokens?: number; idleSince?: number; stretch?: Stretch }
+
+export type ReturnStretch = Stretch & { isOn: boolean; tokens?: number; ttl?: CacheFigures['ttl']; expired?: boolean }
+export type MainTurn = { turnId: string; stretch?: ReturnStretch; previous?: { index: number; at: number; ttl?: CacheFigures['ttl']; tokens: number } }
+export type ResumeCache = { idleSince: number; tokens?: number; expired?: boolean }
+export type TokenTotals = { input: number; read: number; write: number; output: number }
+export type AgentCost = { usd: number; source: 'engine' | 'list' }
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 
 // One plan usage window (the engine's SessionRateLimit).
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
@@ -27,8 +43,8 @@ export type Gauges = {
 }
 
 // Keep warm in this session: whether Claude is working, since when it sits idle, the pings of this idle stretch,
-// the expiry the last good ping set, the expiry already pinged for, and why it stopped.
-export type Warm = { busy: boolean; idleSince?: number; pings: number; warmUntil?: number; pingedFor?: number; waitingForTurn?: true; stopped?: string }
+// the last ping that renewed the cache (its start and the expiry it set), the expiry already pinged for, whether the last ping missed, and why it stopped.
+export type Warm = { busy: boolean; idleSince?: number; pings: number; renewed?: { at: number; until: number }; pingedFor?: number; waitingForTurn?: true; missed?: boolean; stopped?: string; why?: string; compactedAt?: number }
 
 // One agent on the map: a Claude subagent from the engine's list, or a Codex run Claude started in a shell.
 export type Agent = {
@@ -50,6 +66,10 @@ export type Agent = {
   launchModel?: string
   launchEffort?: string
   launchSession?: string
+  sandbox?: SandboxMode
+  bypassSandbox?: true
+  approveForMe?: true
+  resumeSession?: string
   resolvedModel?: string
   logShared?: true
   outputPath?: string
@@ -89,12 +109,15 @@ export type Agent = {
   lastAt?: number
   ttl?: '5m' | '1h'
   contextTokens?: number
+  tokens?: TokenTotals
+  cost?: AgentCost
   asked?: string
 }
 
 export type KeptCard = Pick<Agent, 'id' | 'parentId' | 'family' | 'type' | 'model' | 'effort' | 'label' | 'status'
   | 'startedAt' | 'endedAt' | 'guessed' | 'lastAt' | 'ttl' | 'contextTokens' | 'session' | 'resumable'
-  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel'> & { open?: boolean }
+  | 'exitCode' | 'asked' | 'launchModel' | 'launchEffort' | 'resolvedModel' | 'tokens' | 'cost'
+  | 'sandbox' | 'bypassSandbox' | 'approveForMe' | 'resumeSession'> & { open?: boolean }
 export type KeptMap = { entries: KeptCard[]; finishedShown: number }
 
 // A scheduled wake of this session: a cron task or a one-shot wakeup.
@@ -120,6 +143,8 @@ declare module 'claude-code' {
       finishedShown: number
       keptMap: KeptMap
       keptCache: KeptCache
+      resumeCache: ResumeCache | null
+      mainTurn: MainTurn | null
       history: Agent[]
     }
   }

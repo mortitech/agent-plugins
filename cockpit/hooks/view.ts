@@ -1,6 +1,7 @@
 import type { ModelUsage } from 'claude-code'
 
 import type { Agent, CacheFigures, Limit, Wake, Warm } from '../types'
+import { estimatedUsd } from './prices'
 import { antigravityModel, UUID } from './shell'
 
 export type Tone = 'success' | 'warning' | 'error' | 'inactive'
@@ -19,7 +20,7 @@ export const clockTime = (ms: number) => {
   return `${two(d.getHours())}:${two(d.getMinutes())}`
 }
 // A token count in k or M, to the nearest unit, or up where it is a bound (Math.ceil).
-const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n / 100_000) / 10}M` : n >= 1000 ? `${round(n / 1000)}k` : String(n))
+export const tokens = (n: number, round = Math.round) => (n >= 1_000_000 ? `${round(n / 100_000) / 10}M` : n >= 1000 ? `${round(n / 1000)}k` : String(n))
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export const firstLine = (s: string) => (s.split('\n', 1)[0] ?? '').trim()
 
@@ -82,7 +83,9 @@ export function contextRow(used: number, window: number, compactAt?: number | nu
   const pct = Math.round((used / window) * 100)
   const compacts = compactAt === null ? 'auto-compact off' : compactAt === undefined ? undefined : `compacts at ${tokens(compactAt)}`
   const detail = [`${tokens(used)} / ${tokens(window)}`, compacts].filter(Boolean).join(' · ')
-  return { key: 'context', label: 'Context', share: pct / 100, tone: percentTone(pct), detail }
+  // The tick marks where auto-compact empties the context, as the cache bar's marks its renewal.
+  const tick = typeof compactAt === 'number' ? Math.min(1, compactAt / window) : undefined
+  return { key: 'context', label: 'Context', share: pct / 100, tone: percentTone(pct), detail, ...(tick === undefined ? {} : { tick }) }
 }
 
 // The line under the Keep warm switch: what it does, and how often it renewed the cache this idle stretch.
@@ -100,17 +103,18 @@ export const toastDue = (cache: CacheFigures | null, now: number, warnedFor?: nu
 // Keep warm: one cache read shortly before an idle session's cache expires renews it at a small share of a re-cache.
 export const KEEP_ALIVE = 'Keep-alive check from the cockpit plugin. Reply with the single word ok. You have no tools; answer straight away without thinking it over.'
 const LEAD = { '1h': 3 * MINUTE, '5m': MINUTE }
-// How long an idle stretch is kept warm: past it, the pings would cost more than the re-cache they save.
+// How long an idle stretch is kept warm, so that its pings cost less than the one re-cache they save.
 // On Opus 5.5 and Sonnet 5.5 a 1-hour read costs about 1/40 of its re-cache; a 5-minute one is read every 4 minutes, so it stops sooner.
-export const IDLE_CAP = { '1h': 8 * 60 * MINUTE, '5m': 60 * MINUTE }
+export const IDLE_CAP = { '1h': 16 * 60 * MINUTE, '5m': 60 * MINUTE }
 export const MIN_CONTEXT = 20_000
+export const pausedFor = (why: string) => `paused until your next message: ${why}`
+export const NOT_WORTH_A_PING = `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping`
 
-// When the cache expires: the engine's figure, or a ping's if that is later.
-export const warmExpiry = (cache: CacheFigures | null, w: Warm) => {
-  const at = Math.max(cache?.expiresAt ?? 0, w.warmUntil ?? 0)
-  return at === 0 ? undefined : at
-}
-// The cache figures with a ping's later expiry, for the row and the pane.
+// When the cache expires. The latest request decides: the engine's figure, or a ping's while no later request has been answered.
+// The engine gives no expiry when its last request cached nothing. That is the later one too, as a ping needs a warm cache.
+export const warmExpiry = (cache: CacheFigures | null, { renewed }: Warm) =>
+  renewed && cache?.expiresAt !== undefined && cache.expiresAt - LIFETIME[cache.ttl] < renewed.at ? renewed.until : cache?.expiresAt
+// The cache figures with a ping's expiry, for the row and the pane.
 export const keptCache = (cache: CacheFigures | null, w: Warm): CacheFigures | null =>
   cache === null || warmExpiry(cache, w) === cache.expiresAt ? cache : { ...cache, expiresAt: warmExpiry(cache, w) }
 
@@ -124,9 +128,9 @@ export function warmPlan(cache: CacheFigures | null, w: Warm, contextTokens: num
   if (w.waitingForTurn || w.idleSince === undefined) return { why: 'starts after Claude replies' }
   const expiry = warmExpiry(cache, w)
   if (cache === null || expiry === undefined || expiry <= now) return { why: COLD }
-  if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: `under ${MIN_CONTEXT / 1000}k tokens, not worth a ping` }
+  if ((cache.recacheTokens ?? contextTokens ?? 0) < MIN_CONTEXT) return { why: NOT_WORTH_A_PING }
   const at = expiry - LEAD[cache.ttl]
-  if (at - w.idleSince >= IDLE_CAP[cache.ttl]) return { why: `stopped after ${cache.ttl === '1h' ? '8 idle hours' : '1 idle hour'}` }
+  if (at - w.idleSince >= IDLE_CAP[cache.ttl]) return { why: pausedFor(cache.ttl === '1h' ? '16 idle hours' : '1 idle hour') }
   return { at, expiry }
 }
 export const pingDue = (plan: WarmPlan, w: Warm, now: number) => 'at' in plan && now >= plan.at && w.pingedFor !== plan.expiry
@@ -218,25 +222,57 @@ export function withHeader(r: Agent, head: ReturnType<typeof codexHeader>): Agen
 // When a Codex session started, from its id where that is a UUIDv7 (its first 48 bits, milliseconds since the epoch).
 export const sessionStart = (id: string) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id) ? parseInt(id.replace(/-/g, '').slice(0, 12), 16) : undefined)
 
-// A Codex session file's last model request between `from` and `until` (the run's start and end: an earlier run and
-// a later resume write in the same file), from the token count it logs after each: when it was logged, after the
-// response, so later than the request began (the map marks the time it gives with ~), and its context, its input and
-// output.
-export function codexLastRequest(tail: string, from: number, until: number): { lastAt?: number; contextTokens?: number } {
-  const lines = tail.split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i] ?? ''
+type CodexUsage = { input_tokens: number; cached_input_tokens: number; output_tokens: number }
+type CodexRequest = { lastAt: number; contextTokens: number }
+function codexUsage(value: unknown): CodexUsage | undefined {
+  if (!value || typeof value !== 'object') return
+  const { input_tokens, cached_input_tokens, output_tokens } = value as Partial<CodexUsage>
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (count(input_tokens) && count(cached_input_tokens) && count(output_tokens) && cached_input_tokens <= input_tokens)
+    return { input_tokens, cached_input_tokens, output_tokens }
+}
+
+export function codexRunUsage(text: string, from: number, until: number, whole: boolean) {
+  let baseline = whole ? { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } : undefined
+  let latest = baseline
+  let last: CodexUsage | undefined
+  let first: { at: number; cacheRead: number } | undefined
+  let lastRequest: CodexRequest | undefined
+  let previousRequest: CodexRequest | undefined
+  for (const line of text.split('\n')) {
     if (!line.includes('"token_count"')) continue
     try {
-      const e = JSON.parse(line)
-      const u = e.payload?.info?.last_token_usage
-      const at = Date.parse(e.timestamp)
-      if (u && at >= from && at <= until) return { lastAt: at, contextTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0) }
-    } catch {
-      // The tail's first line may start mid-line.
-    }
+      const event = JSON.parse(line)
+      if (event.payload?.type !== 'token_count') continue
+      const at = Date.parse(event.timestamp)
+      if (!Number.isFinite(at) || at > until) continue
+      const total = codexUsage(event.payload.info?.total_token_usage)
+      if (!total) continue
+      const before = latest
+      if (before && (total.input_tokens < before.input_tokens || total.output_tokens < before.output_tokens)) continue
+      latest = total
+      if (at < from) baseline = total
+      else last = total
+      // Repeated totals can be emitted without a request, including at the start of a failed resume.
+      if (!before || (total.input_tokens === before.input_tokens && total.output_tokens === before.output_tokens)) continue
+      const usage = codexUsage(event.payload.info?.last_token_usage)
+      const contextTokens = usage ? usage.input_tokens + usage.output_tokens
+        : (total.input_tokens - before.input_tokens) + (total.output_tokens - before.output_tokens)
+      const request = { lastAt: at, contextTokens }
+      if (at < from) previousRequest = request
+      else {
+        lastRequest = request
+        const read = usage?.cached_input_tokens ?? total.cached_input_tokens - before.cached_input_tokens
+        if (!first && read >= 0) first = { at, cacheRead: read }
+      }
+    } catch { /* A tail can start mid-record. */ }
   }
-  return {}
+  const requests = { first, lastRequest, previousRequest }
+  if (!last || !baseline) return { baseline: baseline !== undefined, ...requests, tokens: undefined }
+  const read = last.cached_input_tokens - baseline.cached_input_tokens
+  const input = last.input_tokens - baseline.input_tokens - read
+  const output = last.output_tokens - baseline.output_tokens
+  return { baseline: true, ...requests, tokens: read >= 0 && input >= 0 && output >= 0 ? { input, read, write: 0, output } : undefined }
 }
 
 // A model's name as a session file gives it: a plain id, as the header's.
@@ -292,7 +328,7 @@ export function sessionTail(family: 'codex' | 'claude', tail: string, from: numb
   return out
 }
 
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 // A quoted string's text, its escapes read as JSON's; left as written when they are not.
 const unquoted = (s: string) => {
   try {
@@ -378,14 +414,20 @@ export const kindOf = (a: Agent) => (a.family === 'claude' && a.type !== 'Claude
 // session's tier `ttl` for a Claude agent and an hour for a Codex run. With its last context size: a Claude agent's
 // figure counts all its output on top of its last input, so it is at most that (≤).
 export type Warmth = { text: string; textWithoutContext: string; state: 'warm' | 'cooling' | 'cold' | 'gone' }
+export function agentExpiry(a: Agent, ttl: CacheFigures['ttl'] = '1h') {
+  if (!isEnded(a) || a.family === 'antigravity') return undefined
+  const from = a.lastAt ?? (a.resumeSession === undefined ? a.endedAt : undefined)
+  const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
+  return from === undefined ? undefined : { until: from + LIFETIME[tier], tier }
+}
+
 export function warmth(a: Agent, now: number, ttl: CacheFigures['ttl'] = '1h'): Warmth | undefined {
   if (!isEnded(a) || a.family === 'antigravity') return undefined
   if (a.resumable === false) return { text: 'not resumable', textWithoutContext: 'not resumable', state: 'gone' }
-  const from = a.lastAt ?? a.endedAt
-  if (from === undefined) return undefined
+  const expiry = agentExpiry(a, ttl)
+  if (!expiry) return undefined
   const isExact = a.lastAt !== undefined && a.ttl !== undefined
-  const tier = a.ttl ?? (a.family === 'codex' ? '1h' : ttl)
-  const until = from + LIFETIME[tier]
+  const { tier, until } = expiry
   const ctx = a.contextTokens ? ` · ${a.family === 'claude' ? `≤${tokens(a.contextTokens, Math.ceil)}` : tokens(a.contextTokens)} ctx` : ''
   if (until <= now) return { text: `cold${ctx}`, textWithoutContext: 'cold', state: 'cold' }
   // Its last minutes, while a resume still finds the cache: 10 of an hour's cache, 1 of a 5-minute one.
@@ -413,8 +455,20 @@ export function resumeHint(a: Agent): string | undefined {
     return ['agy --conversation', a.session, model && `--model ${model}`, a.launchEffort && `--effort ${a.launchEffort}`].filter(Boolean).join(' ')
   }
   return isCodex
-    ? ['codex exec resume', a.session, a.model && `-m ${a.model}`, a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
+    ? ['codex', a.sandbox && `--sandbox ${a.sandbox}`, a.approveForMe && '--approve-for-me',
+      a.bypassSandbox && '--dangerously-bypass-approvals-and-sandbox', 'exec resume', a.session, a.model && `-m ${a.model}`,
+      a.effort && `-c model_reasoning_effort="${a.effort}"`].filter(Boolean).join(' ')
     : ['claude -p --resume', a.session, a.model && `--model ${a.model}`, a.effort && `--effort ${a.effort}`].filter(Boolean).join(' ')
+}
+
+export function agentTokenLines(a: Agent, columns = Infinity) {
+  if (!a.tokens || a.family === 'antigravity') return []
+  const { input, read, write, output } = a.tokens
+  const n = (value: number) => value.toLocaleString('en-US')
+  const pair = (left: string, right: string) => left.length + right.length + 3 <= columns ? [`${left} · ${right}`] : [left, right]
+  const lines = [...pair(`${n(input)} input`, `${n(read)} cache read`), ...pair(`${n(write)} cache write`, `${n(output)} output`)]
+  if (a.cost) lines.push(`${a.cost.source === 'engine' ? 'Engine estimate' : 'List price estimate'} ${estimatedUsd(a.cost.usd)}`)
+  return lines
 }
 
 // One agent's line on the map in parts: family, model and effort (the warning tone where the launch asked for another),
@@ -658,6 +712,7 @@ export function rowSvg(r: Shown, now: number, width: number, tl?: Timeline, ttl?
         [{ text: a.label }],
         [{ text: ended ? (a.exitCode === undefined ? '' : `exit ${a.exitCode}`) : (a.activity ?? '') }],
         cache ? [cache] : [],
+        ...agentTokenLines(a, Math.floor((w - 38) / GLYPH.s)).map(text => [{ text, dim: true as const }]),
         [{ text: hint ?? '' }],
         [{ text: a.outputPath ? `output ${a.outputPath}` : '' }],
       ]

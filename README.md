@@ -26,13 +26,16 @@ The prompt cache draining to its expiry, the context filling up, the plan's usag
 **A pane beside the chat.** `/cockpit` or the Cockpit button opens it. It shows the session's figures first, then its agents:
 
 - **Cache:** minutes left before the prompt cache expires, when it renews, and how much of the last turn's prompt it served.
-- **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts.
+- **Context:** how full the window is that auto-compact empties, counted the way `/context` counts it, and where it compacts, which a tick on the bar marks.
 - **Plan:** each usage window of your plan, and when it resets.
 - **Wakes:** the times Claude has scheduled itself to check back.
-- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex, Claude CLI and Antigravity CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents, Codex and Antigravity runs also show their current step. In a wide pane, a timeline sits beside the tree.
-- **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again.
+- **Agents:** every agent Claude runs, as a live tree under the session: its own subagents, and the Codex, Claude CLI and Antigravity CLI runs it starts, also through scripts. Each shows its model, effort, status and running time; subagents, Codex and Antigravity runs also show their current step. Open a subagent or Codex card to see its input, cache read, cache write and output token totals when available. In a wide pane, a timeline sits beside the tree.
+- **Keep warm:** an optional switch that renews an idle session's cache before it expires, so your next message doesn't pay to cache the whole conversation again. Two lines under the switch show this session's last long break (kept warm and what it saved, or why it went cold) and the week on this computer: how many long breaks were kept warm and what that saved after ping costs. A long break is an idle stretch longer than the cache's lifetime. `/cockpit savings` breaks down the last 14 days, including ping costs, missed cache writes and savings from reusing finished agents. Dollar figures are list-price estimates. Your subscription covers usage within its plan. The event log stays on your computer.
+- **Warm reuse:** the `warm_agents` tool lists finished agents whose caches are expected to be warm, with their context size and how to continue them. Tell a returning agent what changed in its files.
 
 It draws at the pane's width on the desktop, with smooth live bars. In the terminal, VS Code and the phone apps, the same figures are drawn in text, each bar's filled part in its colour and the rest dimmed. If the desktop fails to load the live bars or the switch, the pane shows them as text and tries again a minute later, up to three times.
+
+The pane's footer shows the version and adds `dev`, the branch and the commit when cockpit runs from its own git checkout.
 
 ## Install
 
@@ -90,7 +93,9 @@ A shell command that runs a script is read the way the shell would run it. The c
 
 A command may write the launcher it runs. So the cockpit reads a call's scripts again every few seconds for half a minute, and once more when a foreground call returns, and when the runs they start have changed, it changes the call's cards to match: a new launcher's runs appear, and a rewritten one's card shows its new run. When a background task ends within that half minute, its scripts are read a last time, so its cards show the runs it started, with its end. A launcher another call runs later counts as that call's from then on. A launcher written later than the half minute is not read, and a plugin reload stops the reading for the calls it was following. A run that ended before a reload keeps what the cockpit had read of it, as a later run may have written over its output file since.
 
-Some cases are not followed: `eval` and scripts in languages other than shell (such as a Node launcher). A run they start doesn't show. A shell function's runs show once, where the function is defined, however often it is called. A run the command detaches with a trailing `&`, with or without `nohup`, is marked done when the shell call returns; run it as a background task instead to follow it to its end.
+If you use your own launcher scripts, set **Launchers** under Cockpit in `/config`. Enter comma-separated file names and families, for example `build-notes.mjs=antigravity, check-index.py=codex`. The families are `codex`, `antigravity` and `claude`. The file name match ignores case. The card shows the model and effort passed to the launcher, and there is no session or log to open from the card. Leave the field blank to use the built-in detection alone.
+
+Cockpit does not follow `eval` or read the contents of non-shell launchers. A shell function's runs show once, where the function is defined, however often it is called. A run the command detaches with a trailing `&`, with or without `nohup`, is marked done when the shell call returns; run it as a background task instead to follow it to its end.
 
 </details>
 
@@ -104,10 +109,10 @@ The prompt cache lapses when a session sits idle past its lifetime (1 hour or 5 
 - **Switching it:** click the Keep warm switch at the top of the pane; after a click, Return or Space also flips it on the desktop. It is off by default and is one setting for the computer: turning it on covers every session there, and turning it off stops all of them within seconds.
 - **What it shows:** the line under the switch says how often it has renewed the cache in this idle stretch. The cache's details say when it renews next, or why it waits, and a tick on the cache bar marks that point.
 - **When it pings:** only while Claude is idle, and only for a conversation of 20k tokens or more.
-- **When it stops:** after 8 idle hours (1 idle hour for a 5-minute cache), or once a ping fails to read the cache. Past that point the pings would cost more than the re-cache they save.
-- **Cost:** each ping is billed as a cache read of the conversation, a small share of what caching it again costs, plus a one-word reply.
+- **When it pauses:** after 16 idle hours (1 idle hour for a 5-minute cache), or once a ping fails or two in a row miss the cache. Your next message starts it again. Switching it off and on also gives it a fresh try after a failed ping or two misses, but not past the idle limit. A single miss doesn't pause it: that ping caches the conversation again, and Keep warm carries on from there.
+- **Cost:** each ping is billed as a cache read of the conversation, a small share of what caching it again costs, plus a one-word reply. A ping that misses is billed as caching it again.
 
-When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits and stop rules.
+When you return to a conversation after a restart, the cache row counts down from its last known expiry until the session reports a new one. Keep warm uses that expiry too, with the same idle limits.
 
 </details>
 

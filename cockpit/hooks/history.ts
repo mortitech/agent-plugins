@@ -25,7 +25,8 @@ const STATUS = new Set(['pending', 'running', 'waiting', 'idle', 'completed', 'f
 function card(value: unknown): KeptCard | undefined {
   if (!record(value)) return undefined
   const { id: key, parentId, family, type, model, effort, label, status, startedAt, endedAt, guessed: estimate,
-    lastAt, ttl: tier, contextTokens, session, resumable, exitCode, asked, launchModel, launchEffort, resolvedModel, open } = value
+    lastAt, ttl: tier, contextTokens, session, resumable, exitCode, asked, launchModel, launchEffort, resolvedModel, open,
+    tokens, cost, sandbox, bypassSandbox, approveForMe, resumeSession } = value
   if (!id(key) || !optional(parentId, id) || parentId === key ||
       (family !== 'claude' && family !== 'codex' && family !== 'antigravity') ||
       !text(type) || !text(label) || !text(status) || !STATUS.has(status) ||
@@ -35,7 +36,15 @@ function card(value: unknown): KeptCard | undefined {
       !optional(estimate, guessed) || !optional(tier, ttl) || !optional(contextTokens, count) ||
       !optional(session, sessionId) || !optional(resumable, noResume) || !optional(exitCode, integer) || !optional(open, bool)) return undefined
   return { id: key, parentId, family, type, model, effort, label, status, startedAt, endedAt, guessed: estimate,
-    lastAt, ttl: tier, contextTokens, session, resumable, exitCode, asked, launchModel, launchEffort, resolvedModel, open }
+    lastAt, ttl: tier, contextTokens, session, resumable, exitCode, asked, launchModel, launchEffort, resolvedModel, open,
+    ...(family !== 'antigravity' && record(tokens) && count(tokens.input) && count(tokens.read) && count(tokens.write) && count(tokens.output)
+      ? { tokens: { input: tokens.input, read: tokens.read, write: tokens.write, output: tokens.output } } : {}),
+    ...(family === 'claude' && record(cost) && typeof cost.usd === 'number' && Number.isFinite(cost.usd) && cost.usd >= 0
+      && (cost.source === 'list' || cost.source === 'engine') ? { cost: { source: cost.source, usd: cost.usd } } : {}),
+    ...(sandbox === 'read-only' || sandbox === 'workspace-write' || sandbox === 'danger-full-access' ? { sandbox } : {}),
+    ...(bypassSandbox === true ? { bypassSandbox } : {}), ...(approveForMe === true ? { approveForMe } : {}),
+    ...(family === 'codex' && sessionId(resumeSession) ? { resumeSession } : {}),
+  }
 }
 
 const recent = (entry: KeptCard) => entry.endedAt ?? entry.lastAt ?? entry.startedAt
@@ -100,9 +109,17 @@ export function restoreMap(value: unknown) {
 
 export function restoreCache(value: unknown, now: number): KeptCache | undefined {
   if (!record(value)) return undefined
-  const { ttl: tier, expiresAt, requestAt, tokens, idleSince } = value
+  const { ttl: tier, expiresAt, requestAt, tokens, idleSince, stretch } = value
   if (!ttl(tier) || !time(requestAt) || requestAt > now || !optional(expiresAt, time) || !optional(tokens, count)) return undefined
   if (!optional(idleSince, time) || (idleSince !== undefined && idleSince > requestAt)) return undefined
   if (expiresAt !== undefined && expiresAt !== requestAt + LIFETIME[tier]) return undefined
-  return { ttl: tier, expiresAt, requestAt, tokens, idleSince }
+  const result: KeptCache = { ttl: tier, expiresAt, requestAt, tokens, idleSince }
+  if (record(stretch) && time(stretch.idleSince) && stretch.idleSince <= now && count(stretch.pings)
+      && optional(stretch.plannedExpiry, time) && optional(stretch.stopped, text)
+      && (stretch.pingUsd === undefined || (typeof stretch.pingUsd === 'number' && Number.isFinite(stretch.pingUsd) && stretch.pingUsd >= 0))) {
+    const renewals = count(stretch.renewals) && stretch.renewals <= stretch.pings ? stretch.renewals : undefined
+    result.stretch = { idleSince: stretch.idleSince, pings: stretch.pings, renewals, pingUsd: stretch.pingUsd,
+      plannedExpiry: stretch.plannedExpiry, stopped: stretch.stopped, why: text(stretch.why) ? stretch.why : undefined }
+  }
+  return result
 }

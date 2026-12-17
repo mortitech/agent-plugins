@@ -12,7 +12,7 @@ import {
   codexActivity,
   codexHeader,
   sharedLogFamily,
-  codexLastRequest,
+  codexRunUsage,
   contextRow,
   glyphs,
   groups,
@@ -137,9 +137,11 @@ test('keep warm shows on the cache: when it renews, the tick there on the bar, o
 })
 
 test('the context fills the window auto-compact empties, as /context counts it; the plan names each window', async () => {
-  expect(contextRow(351_700, 400_000, 387_000)).toEqual({ key: 'context', label: 'Context', share: 0.88, tone: 'warning', detail: '352k / 400k · compacts at 387k' })
+  expect(contextRow(351_700, 400_000, 387_000)).toEqual({ key: 'context', label: 'Context', share: 0.88, tone: 'warning', detail: '352k / 400k · compacts at 387k', tick: 0.9675 })
   expect(contextRow(351_700, 1_000_000, null).detail).toBe('352k / 1M · auto-compact off')
+  expect(contextRow(351_700, 1_000_000, null)).not.toHaveProperty('tick')
   expect(contextRow(380_000, 400_000).detail).toBe('380k / 400k')
+  expect(contextRow(380_000, 400_000)).not.toHaveProperty('tick')
   expect(contextRow(380_000, 400_000).tone).toBe('error')
   const week = limitRow({ kind: 'seven_day', percentUsed: 40, resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString() }, NOW)
   expect([week.label, week.share, week.tone]).toEqual(['Plan · 7 days', 0.4, 'success'])
@@ -315,20 +317,26 @@ test("a Codex run's header names its session; another model than the launch aske
 })
 
 test("a Codex session file's last token count gives its last request's time and context; its id gives the day it started", async () => {
+  const row = (timestamp: string, input: number, output: number, totalInput: number, totalOutput: number) => JSON.stringify({
+    timestamp, type: 'event_msg', payload: { type: 'token_count', info: {
+      last_token_usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output },
+      total_token_usage: { input_tokens: totalInput, cached_input_tokens: 0, output_tokens: totalOutput },
+    } },
+  })
   const tail = [
     'ial line cut by the read","payload":{}}',
-    JSON.stringify({ timestamp: '2026-12-06T12:20:00.000Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10_000, output_tokens: 100 } } } }),
-    JSON.stringify({ timestamp: '2026-12-06T12:25:59.648Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 34_269, output_tokens: 109 } } } }),
+    row('2026-12-06T12:20:00.000Z', 10_000, 100, 10_000, 100),
+    row('2026-12-06T12:25:59.648Z', 34_269, 109, 44_269, 209),
     '{"timestamp":"2026-12-06T12:26:01.000Z","type":"event_msg","payload":{"type":"task_complete"}}',
     '',
   ].join('\n')
-  expect(codexLastRequest(tail, 0, Infinity)).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
+  expect(codexRunUsage(tail, 0, Infinity, true).lastRequest).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 25, 59, 648), contextTokens: 34_378 })
   // A later resume writes on in the same file: a card takes only what its own run logged, up to its end.
-  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 22))).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
-  expect(codexLastRequest(tail, 0, Date.UTC(2026, 11, 6, 12, 10))).toEqual({})
+  expect(codexRunUsage(tail, 0, Date.UTC(2026, 11, 6, 12, 22), true).lastRequest).toEqual({ lastAt: Date.UTC(2026, 11, 6, 12, 20), contextTokens: 10_100 })
+  expect(codexRunUsage(tail, 0, Date.UTC(2026, 11, 6, 12, 10), true).lastRequest).toBeUndefined()
   // A resume that ends before it logs a count does not take the earlier run's.
-  expect(codexLastRequest(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22))).toEqual({})
-  expect(codexLastRequest('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity)).toEqual({})
+  expect(codexRunUsage(tail, Date.UTC(2026, 11, 6, 12, 21), Date.UTC(2026, 11, 6, 12, 22), true).lastRequest).toBeUndefined()
+  expect(codexRunUsage('{"type":"event_msg","payload":{"type":"token_count","info":null}}', 0, Infinity, true).lastRequest).toBeUndefined()
   expect(sessionStart('01a24b4d-dd22-7000-8000-000000000001')).toBe(Date.UTC(2026, 11, 6, 12, 22, 3, 810))
   expect(sessionStart('5b0c3f2e-1d2a-4c5b-9e8f-0a1b2c3d4e5f')).toBe(undefined)
 })
@@ -527,7 +535,7 @@ test('activity and wakes', async () => {
   expect(wakeWhen({ id: '5', schedule: '0 9 * * 1-5', recurring: true, prompt: 'x' })).toBe('0 9 * * 1-5')
 })
 
-test('keep warm pings an idle, large, warm cache 3 minutes before it expires, once per expiry, for up to 8 idle hours', () => {
+test('keep warm pings an idle, large, warm cache 3 minutes before it expires, once per expiry, for up to 16 idle hours', () => {
   const big = { ...warm, recacheTokens: 300_000 }
   const idle = { busy: false, pings: 0, idleSince: NOW }
   const plan = warmPlan(big, idle, undefined, NOW)
@@ -536,19 +544,24 @@ test('keep warm pings an idle, large, warm cache 3 minutes before it expires, on
   expect(pingDue(plan, idle, NOW + 39 * MIN)).toBe(true)
   expect(pingDue(plan, { ...idle, pingedFor: NOW + 42 * MIN }, NOW + 40 * MIN)).toBe(false)
 
-  // A ping's later expiry wins over the engine's, in the plan and in what the row shows.
-  const pinged = { ...idle, warmUntil: NOW + 99 * MIN }
+  // The latest request decides the expiry, in the plan and in what the row shows: here a ping's, then a later one with a shorter lifetime.
+  const pinged = { ...idle, renewed: { at: NOW + 39 * MIN, until: NOW + 99 * MIN } }
   expect(warmPlan(big, pinged, undefined, NOW)).toEqual({ at: NOW + 96 * MIN, expiry: NOW + 99 * MIN })
   expect(keptCache(big, pinged)?.expiresAt).toBe(NOW + 99 * MIN)
   expect(keptCache(big, idle)).toBe(big)
+  const shorter = { ...big, ttl: '5m' as const, expiresAt: NOW + 46 * MIN }
+  expect(keptCache(shorter, pinged)).toBe(shorter)
+  const uncached = { ttl: '1h' as const, isWarm: false, recacheTokens: 300_000 }
+  expect(keptCache(uncached, pinged)).toBe(uncached)
+  expect(warmPlan(uncached, pinged, undefined, NOW + 40 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
 
   expect(warmPlan(big, { ...idle, busy: true }, undefined, NOW)).toEqual({ why: 'waiting while Claude works' })
   expect(warmPlan(big, { busy: false, pings: 0 }, undefined, NOW)).toEqual({ why: 'starts after Claude replies' })
   expect(warmPlan(warm, idle, 12_000, NOW)).toEqual({ why: 'under 20k tokens, not worth a ping' })
   expect(warmPlan(big, idle, undefined, NOW + 43 * MIN)).toEqual({ why: 'the cache is cold; the next message warms it' })
-  expect(warmPlan(big, { ...idle, idleSince: NOW - 8 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 8 idle hours' })
-  expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'stopped after 1 idle hour' })
-  expect(warmPlan(big, { ...idle, stopped: 'stopped after a ping missed the cache' }, undefined, NOW)).toEqual({ why: 'stopped after a ping missed the cache' })
+  expect(warmPlan(big, { ...idle, idleSince: NOW - 16 * 60 * MIN + 39 * MIN }, undefined, NOW)).toEqual({ why: 'paused until your next message: 16 idle hours' })
+  expect(warmPlan({ ...big, ttl: '5m', expiresAt: NOW + 4 * MIN }, { ...idle, idleSince: NOW - 57 * MIN }, undefined, NOW)).toEqual({ why: 'paused until your next message: 1 idle hour' })
+  expect(warmPlan(big, { ...idle, stopped: 'paused until your next message: two missed pings' }, undefined, NOW)).toEqual({ why: 'paused until your next message: two missed pings' })
 
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 300_000, cache_creation_input_tokens: 400 })).toBe(true)
   expect(pingHeld({ input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 3_000, cache_creation_input_tokens: 297_000 })).toBe(false)
